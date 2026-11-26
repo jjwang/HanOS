@@ -71,6 +71,7 @@
 #define TRB_STATUS          4
 #define TRB_LINK            6
 #define TRB_ENABLE_SLOT     9
+#define TRB_DISABLE_SLOT    10
 #define TRB_ADDRESS_DEVICE  11
 #define TRB_CONFIGURE_EP    12
 #define TRB_RESET_EP        14
@@ -227,6 +228,9 @@ static struct {
     uint32_t data_cap;
     uint32_t tag;
     uint32_t sectors;           /* 512-byte sectors on the device */
+    uint8_t port;               /* root port the device sits on */
+    uint8_t speed;              /* USB speed for re-addressing */
+    uint8_t cfg_value;          /* bConfigurationValue */
 } msc;
 
 static bool xhci_inited;
@@ -373,18 +377,6 @@ static uint32_t send_command(uint8_t slot, uint32_t type, uint64_t param,
     asm volatile ("mfence":::"memory");
     ring_doorbell(0, 0);
     return wait_command(slot_out);
-}
-
-/* Reset one endpoint: clears a halt and restarts its data toggle. */
-static uint32_t reset_endpoint(uint8_t slot, uint8_t dci)
-{
-    ring_enqueue(cmd_ring, &cmd_enq, &cmd_cycle, cmd_ring_phys, 0, 0,
-                 (TRB_RESET_EP << 10) | ((uint32_t) dci << 16)
-                 | ((uint32_t) slot << 24));
-
-    asm volatile ("mfence":::"memory");
-    ring_doorbell(0, 0);
-    return wait_command(NULL);
 }
 
 /* Control transfer on EP0. Returns the completion code. */
@@ -681,20 +673,63 @@ static bool msc_configure(uint8_t slot, uint8_t out_dci, uint16_t out_pkt,
 
 /* BOT error recovery: reset the device, clear the bulk endpoint halts and
  * restart the endpoints so a stalled command does not wedge the pipe. */
+static bool msc_scsi_ready(void);
+static bool msc_read_capacity(void);
+
 static void msc_recover(void)
 {
-    uint8_t out_addr = (uint8_t) ((msc.out_dci >> 1)
-                                  | ((msc.out_dci & 1) ? 0x80 : 0));
-    uint8_t in_addr = (uint8_t) ((msc.in_dci >> 1)
-                                 | ((msc.in_dci & 1) ? 0x80 : 0));
+    if (msc.port == 0)
+        return;
 
-    control_xfer(msc.slot, 0x21, 0xFF, 0, 0, 0, 0);
-    control_xfer(msc.slot, 0x02, 0x01, 0, out_addr, 0, 0);
-    control_xfer(msc.slot, 0x02, 0x01, 0, in_addr, 0, 0);
-    reset_endpoint(msc.slot, msc.out_dci);
-    reset_endpoint(msc.slot, msc.in_dci);
+    /* Free the old slot and reset only this port. Other devices on the bus
+     * keep their slots and endpoints. */
+    (void) send_command(msc.slot, TRB_DISABLE_SLOT, 0, NULL);
+    msc.ready = false;
+
+    uint8_t speed = msc.speed;
+
+    if (!port_reset(msc.port, &speed))
+        return;
+    pit_wait(100);
+
+    memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+    ep0_enq = 0;
+    ep0_cycle = 1;
+
+    uint8_t slot = 0;
+
+    if (send_command(0, TRB_ENABLE_SLOT, 0, &slot) != CC_SUCCESS
+        || slot == 0)
+        return;
+
+    xhci_dev_ctx_t *dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
+
+    if (dev_ctx == NULL)
+        return;
+    if (address_device(slot, msc.port, speed, dev_ctx) != CC_SUCCESS)
+        return;
+    pit_wait(50);
+    if (control_xfer_retry(slot, 0x00, 9, msc.cfg_value, 0, 0, 0)
+        != CC_SUCCESS)
+        return;
+
+    msc.slot = slot;
+    msc.out_enq = 0;
+    msc.out_cycle = 1;
+    msc.in_enq = 0;
+    msc.in_cycle = 1;
+    memset(msc.out_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+    memset(msc.in_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+
+    if (!msc_configure(slot, msc.out_dci, msc.out_pkt, msc.out_ring_phys,
+                       msc.in_dci, msc.in_pkt, msc.in_ring_phys))
+        return;
+    if (msc_scsi_ready() && msc_read_capacity()) {
+        msc.ready = true;
+        klogi("USB: mass storage recovered on port %u (slot %u)\n",
+              (uint32_t) msc.port, (uint32_t) slot);
+    }
 }
-
 /* Bulk-Only Transport: CBW (out), optional data, CSW (in). The data buffer is
  * the shared bounce buffer at msc.data_phys. Each stage is doorbelled and waited
  * for on its own, because the controller stops fetching a ring once a transfer
@@ -1304,6 +1339,9 @@ void usb_hid_init(void)
             }
 
             msc.slot = slot;
+            msc.port = port;
+            msc.speed = speed;
+            msc.cfg_value = cfg_value;
             msc.out_dci = (uint8_t) (2 * (msc_out_addr & 0x0f));
             msc.in_dci = (uint8_t) (2 * (msc_in_addr & 0x0f) + 1);
             msc.out_pkt = msc_out_pkt;
