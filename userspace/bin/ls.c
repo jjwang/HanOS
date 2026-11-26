@@ -321,6 +321,27 @@ int32_t main(int32_t argc, char *argv[])
     use_color = isatty(STDOUT_FILENO);
 
     for (int32_t i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--") == 0) {
+            for (int32_t k = i + 1; k < argc; k++) {
+                if (npaths < 64)
+                    paths[npaths++] = argv[k];
+            }
+            break;
+        }
+        if (strncmp(argv[i], "--color", 7) == 0
+            && (argv[i][7] == '\0' || argv[i][7] == '=')) {
+            const char *when = (argv[i][7] == '=') ? argv[i] + 8 : "always";
+
+            if (strcmp(when, "always") == 0 || strcmp(when, "yes") == 0
+                || strcmp(when, "force") == 0)
+                use_color = 1;
+            else if (strcmp(when, "never") == 0 || strcmp(when, "no") == 0
+                     || strcmp(when, "none") == 0)
+                use_color = 0;
+            else
+                use_color = isatty(STDOUT_FILENO);
+            continue;
+        }
         if (argv[i][0] == '-' && argv[i][1] != '\0') {
             for (int32_t j = 1; argv[i][j] != '\0'; j++) {
                 if (argv[i][j] == 'a')
