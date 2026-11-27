@@ -231,7 +231,23 @@ static struct {
     uint8_t port;               /* root port the device sits on */
     uint8_t speed;              /* USB speed for re-addressing */
     uint8_t cfg_value;          /* bConfigurationValue */
+    uint8_t iface;              /* mass-storage bInterfaceNumber */
 } msc;
+
+/* The block path issues MSC commands from several processes; one BOT pipe
+ * cannot interleave. Serialise with a sleeping mutex (busy flag). */
+static volatile int msc_busy;
+
+static void msc_lock(void)
+{
+    while (__atomic_test_and_set(&msc_busy, __ATOMIC_ACQUIRE))
+        sched_sleep(1);
+}
+
+static void msc_unlock(void)
+{
+    __atomic_clear(&msc_busy, __ATOMIC_RELEASE);
+}
 
 static bool xhci_inited;
 
@@ -377,6 +393,18 @@ static uint32_t send_command(uint8_t slot, uint32_t type, uint64_t param,
     asm volatile ("mfence":::"memory");
     ring_doorbell(0, 0);
     return wait_command(slot_out);
+}
+
+/* Reset one endpoint (clears halt, resets the data toggle). */
+static uint32_t reset_endpoint(uint8_t slot, uint8_t dci)
+{
+    ring_enqueue(cmd_ring, &cmd_enq, &cmd_cycle, cmd_ring_phys, 0, 0,
+                 (TRB_RESET_EP << 10) | ((uint32_t) dci << 16)
+                 | ((uint32_t) slot << 24));
+
+    asm volatile ("mfence":::"memory");
+    ring_doorbell(0, 0);
+    return wait_command(NULL);
 }
 
 /* Control transfer on EP0. Returns the completion code. */
@@ -676,7 +704,7 @@ static bool msc_configure(uint8_t slot, uint8_t out_dci, uint16_t out_pkt,
 static bool msc_scsi_ready(void);
 static bool msc_read_capacity(void);
 
-static void msc_recover(void)
+static void msc_recover_full(void)
 {
     if (msc.port == 0)
         return;
@@ -685,6 +713,17 @@ static void msc_recover(void)
      * keep their slots and endpoints. */
     (void) send_command(msc.slot, TRB_DISABLE_SLOT, 0, NULL);
     msc.ready = false;
+
+    /* A wedged USB3 stick may ignore RxDetect. Power-cycle just this port so
+     * the device is reset from scratch, then re-detect it. */
+    uint32_t psc = mmio_rd(op_base + OP_PORTSC(msc.port));
+    uint32_t keep = psc & (PORTSC_PP | (1u << 25) | (1u << 26)
+                           | (1u << 27) | (1u << 30));
+
+    mmio_wr(op_base + OP_PORTSC(msc.port), keep & ~PORTSC_PP);
+    pit_wait(100);
+    mmio_wr(op_base + OP_PORTSC(msc.port), keep | PORTSC_PP);
+    pit_wait(300);
 
     uint8_t speed = msc.speed;
 
@@ -697,20 +736,26 @@ static void msc_recover(void)
     ep0_cycle = 1;
 
     uint8_t slot = 0;
+    uint32_t cc = send_command(0, TRB_ENABLE_SLOT, 0, &slot);
 
-    if (send_command(0, TRB_ENABLE_SLOT, 0, &slot) != CC_SUCCESS
-        || slot == 0)
+    klogi("USB: msc recover port=%u speed=%u cfg=%u enable=%u slot=%u\n",
+          (uint32_t) msc.port, (uint32_t) speed, (uint32_t) msc.cfg_value,
+          (uint32_t) cc, (uint32_t) slot);
+    if (cc != CC_SUCCESS || slot == 0)
         return;
 
     xhci_dev_ctx_t *dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
 
     if (dev_ctx == NULL)
         return;
-    if (address_device(slot, msc.port, speed, dev_ctx) != CC_SUCCESS)
+    cc = address_device(slot, msc.port, speed, dev_ctx);
+    klogi("USB: msc recover address cc=%u\n", (uint32_t) cc);
+    if (cc != CC_SUCCESS)
         return;
     pit_wait(50);
-    if (control_xfer_retry(slot, 0x00, 9, msc.cfg_value, 0, 0, 0)
-        != CC_SUCCESS)
+    cc = control_xfer_retry(slot, 0x00, 9, msc.cfg_value, 0, 0, 0);
+    klogi("USB: msc recover setconfig cc=%u\n", (uint32_t) cc);
+    if (cc != CC_SUCCESS)
         return;
 
     msc.slot = slot;
@@ -724,10 +769,16 @@ static void msc_recover(void)
     if (!msc_configure(slot, msc.out_dci, msc.out_pkt, msc.out_ring_phys,
                        msc.in_dci, msc.in_pkt, msc.in_ring_phys))
         return;
-    if (msc_scsi_ready() && msc_read_capacity()) {
-        msc.ready = true;
-        klogi("USB: mass storage recovered on port %u (slot %u)\n",
+    {
+        bool rdy = msc_scsi_ready();
+        bool cap = rdy && msc_read_capacity();
+
+        klogi("USB: msc recover scsi ready=%d cap=%d\n", (int) rdy, (int) cap);
+        if (rdy && cap) {
+            msc.ready = true;
+            klogi("USB: mass storage recovered on port %u (slot %u)\n",
               (uint32_t) msc.port, (uint32_t) slot);
+        }
     }
 }
 /* Bulk-Only Transport: CBW (out), optional data, CSW (in). The data buffer is
@@ -748,10 +799,45 @@ static void msc_wait_events(uint32_t want)
     }
 }
 
+/* Lightweight recovery modelled on usb-storage: Bulk-Only reset, clear both
+ * endpoint halts, reset the endpoints and re-point the rings, then let the
+ * caller retry the same command. No port reset or device re-enumeration. */
+static void msc_recover_lite(void)
+{
+    if (msc.port == 0)
+        return;
+
+    uint8_t out_addr = (uint8_t) ((msc.out_dci >> 1)
+                                  | ((msc.out_dci & 1) ? 0x80 : 0));
+    uint8_t in_addr = (uint8_t) ((msc.in_dci >> 1)
+                                 | ((msc.in_dci & 1) ? 0x80 : 0));
+
+    control_xfer(msc.slot, 0x21, 0xFF, 0, msc.iface, 0, 0);  /* BOT reset */
+    control_xfer(msc.slot, 0x02, 0x01, 0, out_addr, 0, 0); /* clear halt OUT */
+    control_xfer(msc.slot, 0x02, 0x01, 0, in_addr, 0, 0);  /* clear halt IN */
+
+    reset_endpoint(msc.slot, msc.out_dci);
+    reset_endpoint(msc.slot, msc.in_dci);
+
+    msc.out_enq = 0;
+    msc.out_cycle = 1;
+    msc.in_enq = 0;
+    msc.in_cycle = 1;
+    memset(msc.out_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+    memset(msc.in_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+
+    if (!msc_configure(msc.slot, msc.out_dci, msc.out_pkt, msc.out_ring_phys,
+                       msc.in_dci, msc.in_pkt, msc.in_ring_phys))
+        return;
+    if (msc_scsi_ready() && msc_read_capacity())
+        klogi("USB: msc endpoint recovered\n");
+}
+
 static bool msc_bot_once(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
                          bool in)
 {
     uint8_t *cbw = msc.cbw;
+    uint32_t tag = msc.tag;
 
     memset(cbw, 0, 31);
     cbw[0] = 0x55;              /* "USBC" */
@@ -819,22 +905,36 @@ static bool msc_bot_once(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
         return false;
     }
 
-    return msc.csw[0] == 0x55 && msc.csw[1] == 0x53 && msc.csw[2] == 0x42
-        && msc.csw[3] == 0x53 && msc.csw[12] == 0;
+    if (!(msc.csw[0] == 0x55 && msc.csw[1] == 0x53 && msc.csw[2] == 0x42
+          && msc.csw[3] == 0x53))
+        return false;
+
+    uint32_t ctag = (uint32_t) msc.csw[4] | ((uint32_t) msc.csw[5] << 8)
+        | ((uint32_t) msc.csw[6] << 16) | ((uint32_t) msc.csw[7] << 24);
+
+    if (ctag != tag) {
+        klogw("USB: msc csw tag %08x != cbw %08x\n", (uint32_t) ctag,
+              (uint32_t) tag);
+        return false;
+    }
+    return msc.csw[12] == 0;
 }
 
 /* Retry a command after the BOT error recovery. */
 static bool msc_bot(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
                     bool in)
 {
-    for (int32_t attempt = 0; attempt < 3; attempt++) {
+    for (int32_t attempt = 0; attempt < 4; attempt++) {
         if (msc_bot_once(cb, cb_len, data_len, in))
             return true;
 
         klogw("USB: msc op %02x len %u attempt %ld failed csw %02x%02x st %u\n",
               cb[0], data_len, (int64_t) attempt, msc.csw[0], msc.csw[1],
               msc.csw[12]);
-        msc_recover();
+        if (attempt < 2)
+            msc_recover_lite();
+        else
+            msc_recover_full();
     }
 
     return false;
@@ -931,9 +1031,14 @@ bool usb_msc_read(uint32_t lba, uint32_t count, void *buf)
         return ehci_msc_read(lba, count, buf);
     if (count == 0 || count * 512 > msc.data_cap)
         return false;
-    if (!msc_read10(lba, (uint16_t) count))
+
+    msc_lock();
+    if (!msc_read10(lba, (uint16_t) count)) {
+        msc_unlock();
         return false;
+    }
     memcpy(buf, msc.data, (size_t) count * 512);
+    msc_unlock();
     return true;
 }
 
@@ -943,8 +1048,13 @@ bool usb_msc_write(uint32_t lba, uint32_t count, const void *buf)
         return ehci_msc_write(lba, count, buf);
     if (count == 0 || count * 512 > msc.data_cap)
         return false;
+
+    msc_lock();
     memcpy(msc.data, buf, (size_t) count * 512);
-    return msc_write10(lba, (uint16_t) count);
+    bool ok = msc_write10(lba, (uint16_t) count);
+
+    msc_unlock();
+    return ok;
 }
 
 /* Route the USB2 ports to xHCI. The Lynx Point BIOS leaves them on EHCI by
@@ -1272,6 +1382,7 @@ void usb_hid_init(void)
         bool found = false;
         bool have_msc = false;
         uint8_t msc_sub = 0, msc_proto = 0;
+        uint8_t msc_iface = 0;
         uint8_t msc_out_addr = 0, msc_in_addr = 0;
         uint16_t msc_out_pkt = 0, msc_in_pkt = 0;
         uint8_t msc_out_burst = 0, msc_in_burst = 0;
@@ -1297,6 +1408,7 @@ void usb_hid_init(void)
                 if (have_msc) {
                     msc_sub = desc[off + 6];
                     msc_proto = desc[off + 7];
+                    msc_iface = desc[off + 2];
                 }
             } else if (dtype == 5) {    /* endpoint */
                 uint8_t addr = desc[off + 2];
@@ -1342,6 +1454,7 @@ void usb_hid_init(void)
             msc.port = port;
             msc.speed = speed;
             msc.cfg_value = cfg_value;
+            msc.iface = msc_iface;
             msc.out_dci = (uint8_t) (2 * (msc_out_addr & 0x0f));
             msc.in_dci = (uint8_t) (2 * (msc_in_addr & 0x0f) + 1);
             msc.out_pkt = msc_out_pkt;
