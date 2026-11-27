@@ -15,6 +15,7 @@
 #include <sys/random.h>
 #include <termios.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <passwd.h>
 #include <sha256.h>
@@ -98,54 +99,75 @@ bool pw_name_by_uid(uint32_t uid, char *out, size_t out_len)
     return false;
 }
 
+static void shadow_backoff(void)
+{
+    struct timespec ts = { 0, 100 * 1000 * 1000 };
+
+    nanosleep(&ts, NULL);
+}
+
 bool pw_shadow_get(const char *user, char *hash, size_t hash_len)
 {
-    FILE *f;
-    char line[256];
     size_t ulen = strlen(user);
-    bool found = false;
 
     if (hash_len == 0)
         return false;
     hash[0] = '\0';
 
-    f = fopen(PW_SHADOW_PATH, "r");
-    if (f == NULL)
-        return false;
+    /* /data can drop a transfer right after boot while the driver recovers.
+     * Retry the open instead of treating it as a missing shadow file. */
+    for (int32_t attempt = 0; attempt < 6; attempt++) {
+        FILE *f = fopen(PW_SHADOW_PATH, "r");
+        char line[256];
+        bool found = false;
 
-    while (fgets(line, sizeof(line), f) != NULL) {
-        char *nl = strchr(line, '\n');
-        const char *h;
-        const char *e;
-        size_t n;
-
-        if (nl != NULL)
-            *nl = '\0';
-        if (strncmp(line, user, ulen) != 0 || line[ulen] != ':')
+        if (f == NULL) {
+            shadow_backoff();
             continue;
-        h = line + ulen + 1;
-        e = strchr(h, ':');
-        n = (e != NULL) ? (size_t) (e - h) : strlen(h);
-        if (n >= hash_len)
-            n = hash_len - 1;
-        memcpy(hash, h, n);
-        hash[n] = '\0';
-        found = true;
-        break;
+        }
+
+        while (fgets(line, sizeof(line), f) != NULL) {
+            char *nl = strchr(line, '\n');
+            const char *h;
+            const char *e;
+            size_t n;
+
+            if (nl != NULL)
+                *nl = '\0';
+            if (strncmp(line, user, ulen) != 0 || line[ulen] != ':')
+                continue;
+            h = line + ulen + 1;
+            e = strchr(h, ':');
+            n = (e != NULL) ? (size_t) (e - h) : strlen(h);
+            if (n >= hash_len)
+                n = hash_len - 1;
+            memcpy(hash, h, n);
+            hash[n] = '\0';
+            found = true;
+            break;
+        }
+        fclose(f);
+        return found;
     }
-    fclose(f);
-    return found;
+    return false;
 }
 
 bool pw_shadow_set(const char *user, const char *hash)
 {
-    char buf[PW_SHADOW_MAX];
-    size_t used = 0;
     size_t ulen = strlen(user);
-    bool done = false;
-    FILE *f = fopen(PW_SHADOW_PATH, "r");
 
-    if (f != NULL) {
+    for (int32_t attempt = 0; attempt < 6; attempt++) {
+        char buf[PW_SHADOW_MAX];
+        size_t used = 0;
+        bool done = false;
+        FILE *f = fopen(PW_SHADOW_PATH, "r");
+
+        if (f == NULL) {
+            /* Do not overwrite an unreadable shadow with a single line. */
+            shadow_backoff();
+            continue;
+        }
+
         char line[256];
 
         while (fgets(line, sizeof(line), f) != NULL) {
@@ -169,23 +191,28 @@ bool pw_shadow_set(const char *user, const char *hash)
             }
         }
         fclose(f);
+
+        if (!done) {
+            int w = snprintf(buf + used, sizeof(buf) - used,
+                             "%s:%s:0:0:99999:7:::\n", user, hash);
+
+            if (w > 0 && used + (size_t) w < sizeof(buf))
+                used += (size_t) w;
+        }
+
+        f = fopen(PW_SHADOW_PATH, "w");
+        if (f == NULL) {
+            shadow_backoff();
+            continue;
+        }
+        size_t w = fwrite(buf, 1, used, f);
+
+        fclose(f);
+        if (w == used)
+            return true;
+        shadow_backoff();
     }
-
-    if (!done) {
-        int w = snprintf(buf + used, sizeof(buf) - used,
-                         "%s:%s:0:0:99999:7:::\n", user, hash);
-
-        if (w > 0 && used + (size_t) w < sizeof(buf))
-            used += (size_t) w;
-    }
-
-    f = fopen(PW_SHADOW_PATH, "w");
-    if (f == NULL)
-        return false;
-    size_t w = fwrite(buf, 1, used, f);
-
-    fclose(f);
-    return w == used;
+    return false;
 }
 
 void pw_hash_new(const char *password, char *out, size_t out_len)
