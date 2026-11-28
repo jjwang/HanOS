@@ -351,13 +351,17 @@ static bool poll_event(xhci_trb_t * out)
 static uint32_t wait_command(uint8_t * slot_out)
 {
     for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-        xhci_trb_t ev;
+        /* Spin first: a completion lands in microseconds, so a populated
+         * controller answers without burning a scheduler tick. */
+        for (uint32_t j = 0; j < 1000; j++) {
+            xhci_trb_t ev;
 
-        while (poll_event(&ev)) {
-            if (((ev.control >> 10) & 0x3f) == TRB_EV_CMD_COMPLETE) {
-                if (slot_out != NULL)
-                    *slot_out = (uint8_t) (ev.control >> 24);
-                return (ev.status >> 24) & 0xff;
+            while (poll_event(&ev)) {
+                if (((ev.control >> 10) & 0x3f) == TRB_EV_CMD_COMPLETE) {
+                    if (slot_out != NULL)
+                        *slot_out = (uint8_t) (ev.control >> 24);
+                    return (ev.status >> 24) & 0xff;
+                }
             }
         }
         sched_sleep(1);
@@ -369,14 +373,16 @@ static uint32_t wait_command(uint8_t * slot_out)
 static uint32_t wait_transfer(uint8_t slot, uint8_t dci)
 {
     for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-        xhci_trb_t ev;
+        for (uint32_t j = 0; j < 1000; j++) {
+            xhci_trb_t ev;
 
-        while (poll_event(&ev)) {
-            if (((ev.control >> 10) & 0x3f) != TRB_EV_TRANSFER)
-                continue;
-            if ((uint8_t) (ev.control >> 24) == slot
-                && (uint8_t) ((ev.control >> 16) & 0x1f) == dci)
-                return (ev.status >> 24) & 0xff;
+            while (poll_event(&ev)) {
+                if (((ev.control >> 10) & 0x3f) != TRB_EV_TRANSFER)
+                    continue;
+                if ((uint8_t) (ev.control >> 24) == slot
+                    && (uint8_t) ((ev.control >> 16) & 0x1f) == dci)
+                    return (ev.status >> 24) & 0xff;
+            }
         }
         sched_sleep(1);
     }
@@ -470,12 +476,15 @@ static uint32_t control_xfer_retry(uint8_t slot, uint8_t bm_request,
 {
     uint32_t cc = 0;
 
-    for (int32_t i = 0; i < 5; i++) {
+    /* Two attempts are enough: a device that ignores its first descriptor
+     * after the port reset is dead, and a longer retry chain stalls the port
+     * scan before later ports (the mass-storage stick) are reached. */
+    for (int32_t i = 0; i < 2; i++) {
         cc = control_xfer(slot, bm_request, request, value, index, length,
                           buf_phys);
         if (cc == CC_SUCCESS)
             break;
-        pit_wait(50);
+        pit_wait(20);
     }
     return cc;
 }
