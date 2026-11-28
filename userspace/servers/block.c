@@ -518,17 +518,12 @@ int32_t main(void)
         if (sys_ipc_recv_timeout((int64_t) bi.service_ep, &m, 1000) != 0)
             continue;
 
-        /* Report the disk model before the slower USB attach. The next request
-         * waits for USB and the GPT partitions. */
-        bool early_info = false;
-
+        /* The live image boots from the USB stick. Attach it before serving
+         * any request so the data partition comes from the USB, not the
+         * internal SATA disk the AHCI probe found first. */
         if (!usb_checked) {
-            if (m.tag == BLOCK_GET_INFO) {
-                early_info = true;
-            } else {
-                usb_attach();
-                usb_checked = true;
-            }
+            usb_attach();
+            usb_checked = true;
         }
 
         sys_ipc_msg_t rep;
@@ -578,10 +573,6 @@ int32_t main(void)
             sys_handle_close(reply);
         }
 
-        if (early_info) {
-            usb_attach();
-            usb_checked = true;
-        }
     }
 
     return 0;

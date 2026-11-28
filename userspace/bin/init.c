@@ -51,15 +51,27 @@ static const char *shell_path(const char **name)
      * requested bash until the data partition is mounted, so login can find
      * it. */
     if (shell_file("/etc/ports-image")) {
-        for (;;) {
-            if (shell_file("/bin/bash") || shell_file("/data/bin/bash"))
+        int have_bash = 0;
+
+        /* Wait for the data partition, but do not hang if it never appears:
+         * fall back to the initrd shell so the console stays usable. */
+        for (int i = 0; i < 1500; i++) {
+            if (shell_file("/bin/bash") || shell_file("/data/bin/bash")) {
+                have_bash = 1;
                 break;
+            }
             nanosleep(&delay, NULL);
         }
-        /* The ports image carries a shadow store, so authenticate first and
-         * let login pick the shell. */
-        *name = "login";
-        return "/bin/login";
+        if (have_bash) {
+            /* The ports image carries a shadow store, so authenticate first
+             * and let login pick the shell. */
+            *name = "login";
+            return "/bin/login";
+        }
+        sys_klog("init: /data bash missing, falling back to /bin/hansh\n",
+                 sizeof("init: /data bash missing, falling back to /bin/hansh\n") - 1);
+        *name = "hansh";
+        return "/bin/hansh";
     }
 
     /* A plain image has no shadow store; start the shell directly. */
