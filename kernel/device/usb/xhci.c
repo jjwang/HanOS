@@ -1093,199 +1093,6 @@ static bool xhci_route_usb2(pci_device_t *dev)
     return want != 0 && (now & want) == want;
 }
 
-/* CH340/CH341 USB-serial transmitter. When present the kernel log is
- * mirrored to its bulk-OUT endpoint, so boards without a legacy UART still
- * emit logs. Only TX is implemented; the chip is set to 115200 8N1 with the
- * vendor requests Linux's ch341.c uses. */
-static struct {
-    bool present;
-    uint8_t slot;
-    uint8_t out_dci;
-    uint8_t burst;
-    uint16_t out_pkt;
-    xhci_trb_t *out_ring;
-    uint64_t out_ring_phys;
-    uint32_t out_enq;
-    uint32_t out_cycle;
-    uint8_t *tx;
-    uint64_t tx_phys;
-    uint32_t tx_cap;
-} ch340;
-
-#define CH340_RING 8192
-static char ch340_ring[CH340_RING];
-static volatile uint32_t ch340_head, ch340_tail;
-
-static bool usb_serial_supported(uint16_t vid, uint16_t pid)
-{
-    if (vid == 0x1a86)                  /* WCH CH34x and compatible */
-        return pid == 0x5523 || pid == 0x7522 || pid == 0x7523
-            || pid == 0x55d2 || pid == 0x55d3 || pid == 0x55d4;
-    if (vid == 0x4348 && pid == 0x5523)
-        return true;
-    if (vid == 0x9986 && pid == 0x7523)
-        return true;
-    if (vid == 0x2184 && pid == 0x0057)
-        return true;
-    if (vid == 0x0403)                  /* FTDI FT232R and FT-X */
-        return pid == 0x6001 || pid == 0x6010 || pid == 0x6011
-            || pid == 0x6014 || pid == 0x6015;
-    return false;
-}
-
-/* FTDI FT232R 115200 divisor from the 48 MHz base clock. */
-static uint32_t ftdi_232bm_divisor(uint32_t baud)
-{
-    static const uint8_t divfrac[8] = { 0, 3, 2, 4, 1, 5, 6, 7 };
-    uint32_t denom = 2u * baud;
-    uint32_t divisor3 = (48000000u + denom / 2u) / denom;
-    uint32_t divisor = divisor3 >> 3;
-
-    divisor |= (uint32_t) divfrac[divisor3 & 0x7] << 14;
-    if (divisor == 1)
-        divisor = 0;
-    else if (divisor == 0x4001)
-        divisor = 1;
-    return divisor;
-}
-
-/* Called from the serial layer for every logged byte. The kernel log holds
- * its own lock, so this is a single producer; drop when the ring is full. */
-void usb_serial_putc(char c)
-{
-    uint32_t next;
-
-    if (!ch340.present)
-        return;
-    next = (ch340_head + 1u) % CH340_RING;
-    if (next == ch340_tail)
-        return;
-    ch340_ring[ch340_head] = c;
-    asm volatile ("":::"memory");
-    ch340_head = next;
-}
-
-static void ch340_ctrl_out(uint8_t slot, uint8_t req, uint16_t value,
-                           uint16_t index)
-{
-    control_xfer(slot, 0x40, req, value, index, 0, 0);
-}
-
-static bool ch340_configure_ep(uint8_t slot, uint8_t dci, uint16_t pkt,
-                               uint8_t burst, uint64_t ring_phys)
-{
-    input_clear();
-    input_ctx->icc.add_flags = (1u << 0) | (1u << dci);
-    input_ctx->slot.dev_info = (uint32_t) dci << 27;
-    xhci_ep_ctx_t *e = &input_ctx->ep[dci - 1];
-
-    e->info2 = (EP_TYPE_BULK_OUT << 3) | (3 << 1)
-        | ((uint32_t) burst << 8) | ((uint32_t) pkt << 16);
-    e->deq = ring_phys | 1u;
-    asm volatile ("mfence":::"memory");
-    return send_command(slot, TRB_CONFIGURE_EP,
-                        VIRT_TO_PHYS((uint64_t) input_ctx), NULL) == CC_SUCCESS;
-}
-
-static void ch340_configure(uint8_t slot)
-{
-    uint8_t version = 0x30;
-
-    if (control_xfer(slot, 0xc0, 0x5f, 0, 0, 2, ctrl_buf_phys) == CC_SUCCESS)
-        version = ctrl_buf[0];
-
-    ch340_ctrl_out(slot, 0xa1, 0, 0);             /* serial init */
-    uint16_t div = 0xcc03;                        /* 115200 8N1 divisor */
-
-    if (version > 0x27)
-        div |= 0x80;
-    ch340_ctrl_out(slot, 0x9a, 0x1312, div);      /* divisor/prescaler */
-    if (version >= 0x30)
-        ch340_ctrl_out(slot, 0x9a, 0x2518, 0xc3); /* LCR: 8N1, RX/TX on */
-    ch340_ctrl_out(slot, 0xa4, (uint16_t) ~0x60, 0);      /* DTR + RTS */
-}
-
-static void ftdi_configure(uint8_t slot)
-{
-    uint32_t div = ftdi_232bm_divisor(115200);
-
-    ch340_ctrl_out(slot, 0x00, 0, 0);                 /* reset SIO */
-    ch340_ctrl_out(slot, 0x09, 16, 0);                /* latency timer */
-    ch340_ctrl_out(slot, 0x04, 0x0008, 0);            /* 8 data, no parity, 1 stop */
-    ch340_ctrl_out(slot, 0x03, (uint16_t) div, (uint16_t) (div >> 16));  /* baud */
-    ch340_ctrl_out(slot, 0x02, 0, 0);                 /* no flow control */
-    ch340_ctrl_out(slot, 0x01, 0x0303, 0);            /* DTR + RTS high */
-}
-
-static _Noreturn void ch340_thread(pid_t pid)
-{
-    (void) pid;
-    for (;;) {
-        uint32_t tail = ch340_tail;
-        uint32_t head = ch340_head;
-
-        if (tail == head) {
-            sched_sleep(1);
-            continue;
-        }
-        uint32_t n = 0;
-
-        while (n < ch340.tx_cap && tail != head) {
-            ch340.tx[n++] = (uint8_t) ch340_ring[tail];
-            tail = (tail + 1u) % CH340_RING;
-        }
-        /* The event ring is shared with the mass-storage pipe; serialise the
-         * bulk transfer with the MSC mutex so the two never poll it at once. */
-        msc_lock();
-        asm volatile ("mfence":::"memory");
-        ring_enqueue(ch340.out_ring, &ch340.out_enq, &ch340.out_cycle,
-                     ch340.out_ring_phys, ch340.tx_phys, n,
-                     (TRB_NORMAL << 10) | (1u << 5));
-        asm volatile ("mfence":::"memory");
-        ring_doorbell(ch340.slot, ch340.out_dci);
-        (void) wait_transfer(ch340.slot, ch340.out_dci);
-        msc_unlock();
-        /* Drop the chunk even on failure instead of retrying forever. */
-        ch340_tail = tail;
-        sched_sleep(1);
-    }
-}
-
-static void ch340_setup(uint16_t vid, uint8_t slot, uint8_t cfg_value,
-                        uint8_t out_addr, uint16_t out_pkt, uint8_t burst)
-{
-    if (ch340.present)
-        return;
-    if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0) != CC_SUCCESS) {
-        kloge("USB: CH340 set configuration failed\n");
-        return;
-    }
-    ch340.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
-                               &ch340.out_ring_phys);
-    ch340.tx_cap = 256;
-    ch340.tx = dma_alloc(ch340.tx_cap, &ch340.tx_phys);
-    if (ch340.out_ring == NULL || ch340.tx == NULL)
-        return;
-    ch340.slot = slot;
-    ch340.out_dci = (uint8_t) (2 * (out_addr & 0x0f));
-    ch340.out_pkt = out_pkt;
-    ch340.burst = burst;
-    ch340.out_enq = 0;
-    ch340.out_cycle = 1;
-    if (vid == 0x0403)
-        ftdi_configure(slot);
-    else
-        ch340_configure(slot);
-    if (!ch340_configure_ep(slot, ch340.out_dci, out_pkt, burst,
-                            ch340.out_ring_phys)) {
-        kloge("USB: CH340 endpoint configure failed\n");
-        return;
-    }
-    ch340.present = true;
-    klogi("USB: serial at 115200 8N1 (%s, slot %u)\n",
-          vid == 0x0403 ? "FTDI" : "CH34x", slot);
-}
-
 void usb_hid_init(void)
 {
     pci_device_t *dev = NULL;
@@ -1589,8 +1396,6 @@ void usb_hid_init(void)
         uint16_t msc_out_pkt = 0, msc_in_pkt = 0;
         uint8_t msc_out_burst = 0, msc_in_burst = 0;
         int32_t msc_last_ep = 0;
-        uint8_t ch340_out_addr = 0;
-        uint16_t ch340_out_pkt = 0;
 
         for (uint32_t off = 0; off + 1 < total;) {
             uint8_t len = desc[off];
@@ -1637,10 +1442,6 @@ void usb_hid_init(void)
                         msc_last_ep = 2;
                     }
                 }
-                if (attr == 2 && !(addr & 0x80)) {
-                    ch340_out_addr = addr;
-                    ch340_out_pkt = pkt;
-                }
             } else if (dtype == 0x30) { /* SuperSpeed endpoint companion */
                 if (msc_last_ep == 1)
                     msc_in_burst = desc[off + 2] & 0x0f;
@@ -1648,12 +1449,6 @@ void usb_hid_init(void)
                     msc_out_burst = desc[off + 2] & 0x0f;
             }
             off += len;
-        }
-
-        if (usb_serial_supported(vid, pid) && ch340_out_addr != 0
-            && !ch340.present) {
-            ch340_setup(vid, slot, cfg_value, ch340_out_addr, ch340_out_pkt, 0);
-            continue;
         }
 
         /* USB mass storage, Bulk-Only Transport. */
@@ -1969,12 +1764,6 @@ static _Noreturn void usb_init_thread(pid_t pid)
 {
     (void) pid;
     usb_hid_init();
-    if (ch340.present) {
-        process_t *t = sched_new("ch340", ch340_thread, false);
-
-        if (t != NULL)
-            sched_add(t);
-    }
     usb_bringup_done = true;
     for (;;)
         sched_sleep(1000);
