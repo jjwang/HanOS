@@ -170,6 +170,16 @@ static uint64_t evt_ring_phys;
 static uint32_t evt_deq;
 static uint32_t evt_cycle;
 
+/* Single-consumer dispatch state: xhci_drain() is the only reader of the
+ * event ring and publishes completions here. Waiters poll this state. */
+#define XHCI_MAX_SLOT 64
+#define XHCI_MAX_DCI  32
+static volatile uint32_t xfer_tick[XHCI_MAX_SLOT][XHCI_MAX_DCI];
+static volatile uint8_t xfer_cc[XHCI_MAX_SLOT][XHCI_MAX_DCI];
+static volatile bool cmd_done;
+static volatile uint32_t cmd_cc;
+static volatile uint8_t cmd_slot;
+
 static uint64_t *dcbaa;
 static uint64_t *scratch_array;     /* DCBAAP[0]: scratchpad page addresses */
 static xhci_input_ctx_t *input_ctx;
@@ -351,38 +361,34 @@ static bool poll_event(xhci_trb_t * out)
 static uint32_t wait_command(uint8_t * slot_out)
 {
     for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-        /* Spin first: a completion lands in microseconds, so a populated
-         * controller answers without burning a scheduler tick. */
-        for (uint32_t j = 0; j < 1000; j++) {
-            xhci_trb_t ev;
-
-            while (poll_event(&ev)) {
-                if (((ev.control >> 10) & 0x3f) == TRB_EV_CMD_COMPLETE) {
-                    if (slot_out != NULL)
-                        *slot_out = (uint8_t) (ev.control >> 24);
-                    return (ev.status >> 24) & 0xff;
-                }
-            }
+        for (uint32_t j = 0; j < 1000 && !cmd_done; j++)
+            xhci_drain();
+        if (cmd_done) {
+            if (slot_out != NULL)
+                *slot_out = cmd_slot;
+            return cmd_cc;
         }
         sched_sleep(1);
     }
     return 0;
 }
 
-/* Wait for a transfer event on the given slot/endpoint. */
-static uint32_t wait_transfer(uint8_t slot, uint8_t dci)
+static uint32_t xfer_mark(uint8_t slot, uint8_t dci)
 {
+    if (slot >= XHCI_MAX_SLOT || dci >= XHCI_MAX_DCI)
+        return 0;
+    return xfer_tick[slot][dci];
+}
+
+static uint32_t wait_transfer_from(uint8_t slot, uint8_t dci, uint32_t mark)
+{
+    if (slot >= XHCI_MAX_SLOT || dci >= XHCI_MAX_DCI)
+        return 0;
     for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
         for (uint32_t j = 0; j < 1000; j++) {
-            xhci_trb_t ev;
-
-            while (poll_event(&ev)) {
-                if (((ev.control >> 10) & 0x3f) != TRB_EV_TRANSFER)
-                    continue;
-                if ((uint8_t) (ev.control >> 24) == slot
-                    && (uint8_t) ((ev.control >> 16) & 0x1f) == dci)
-                    return (ev.status >> 24) & 0xff;
-            }
+            xhci_drain();
+            if (xfer_tick[slot][dci] != mark)
+                return xfer_cc[slot][dci];
         }
         sched_sleep(1);
     }
@@ -393,6 +399,7 @@ static uint32_t wait_transfer(uint8_t slot, uint8_t dci)
 static uint32_t send_command(uint8_t slot, uint32_t type, uint64_t param,
                              uint8_t * slot_out)
 {
+    cmd_done = false;
     ring_enqueue(cmd_ring, &cmd_enq, &cmd_cycle, cmd_ring_phys, param, 0,
                  (type << 10) | ((uint32_t) slot << 24));
 
@@ -404,6 +411,7 @@ static uint32_t send_command(uint8_t slot, uint32_t type, uint64_t param,
 /* Reset one endpoint (clears halt, resets the data toggle). */
 static uint32_t reset_endpoint(uint8_t slot, uint8_t dci)
 {
+    cmd_done = false;
     ring_enqueue(cmd_ring, &cmd_enq, &cmd_cycle, cmd_ring_phys, 0, 0,
                  (TRB_RESET_EP << 10) | ((uint32_t) dci << 16)
                  | ((uint32_t) slot << 24));
@@ -429,6 +437,8 @@ static uint32_t control_xfer(uint8_t slot, uint8_t bm_request, uint8_t request,
         | ((uint64_t) index << 32)
         | ((uint64_t) length << 48);
 
+    uint32_t mark = xfer_mark(slot, 1);
+
     /* The controller links the control stages by TRB type, so no chain bit is
      * set; Linux's xhci_queue_ctrl_tx does the same. */
     ring_enqueue(ep0_ring, &ep0_enq, &ep0_cycle, ep0_ring_phys, setup, 8,
@@ -452,7 +462,7 @@ static uint32_t control_xfer(uint8_t slot, uint8_t bm_request, uint8_t request,
     asm volatile ("mfence":::"memory");
     ring_doorbell(slot, 1);     /* EP0 DCI = 1 */
 
-    uint32_t cc = wait_transfer(slot, 1);
+    uint32_t cc = wait_transfer_from(slot, 1, mark);
 
     /* A control IN that returns fewer bytes than requested completes with a
      * short packet (13). That is a valid transfer: the config descriptor is
@@ -1234,17 +1244,15 @@ static _Noreturn void ch340_thread(pid_t pid)
             ch340.tx[n++] = (uint8_t) ch340_ring[tail];
             tail = (tail + 1u) % CH340_RING;
         }
-        /* The event ring is shared with the mass-storage pipe; serialise the
-         * bulk transfer with the MSC mutex so the two never poll it at once. */
-        msc_lock();
+        uint32_t mark = xfer_mark(ch340.slot, ch340.out_dci);
+
         asm volatile ("mfence":::"memory");
         ring_enqueue(ch340.out_ring, &ch340.out_enq, &ch340.out_cycle,
                      ch340.out_ring_phys, ch340.tx_phys, n,
                      (TRB_NORMAL << 10) | (1u << 5));
         asm volatile ("mfence":::"memory");
         ring_doorbell(ch340.slot, ch340.out_dci);
-        (void) wait_transfer(ch340.slot, ch340.out_dci);
-        msc_unlock();
+        (void) wait_transfer_from(ch340.slot, ch340.out_dci, mark);
         /* Drop the chunk even on failure instead of retrying forever. */
         ch340_tail = tail;
         sched_sleep(1);
@@ -1262,7 +1270,7 @@ static void ch340_setup(uint16_t vid, uint8_t slot, uint8_t cfg_value,
     }
     ch340.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
                                &ch340.out_ring_phys);
-    ch340.tx_cap = 256;
+    ch340.tx_cap = 64;
     ch340.tx = dma_alloc(ch340.tx_cap, &ch340.tx_phys);
     if (ch340.out_ring == NULL || ch340.tx == NULL)
         return;
@@ -1916,13 +1924,25 @@ static uint32_t xhci_drain(void)
 
     spinlock_acquire(&evt_lock);
     while (poll_event(&ev)) {
-        if (((ev.control >> 10) & 0x3f) != TRB_EV_TRANSFER)
+        uint32_t type = (ev.control >> 10) & 0x3f;
+
+        if (type == TRB_EV_CMD_COMPLETE) {
+            cmd_cc = (ev.status >> 24) & 0xff;
+            cmd_slot = (uint8_t) (ev.control >> 24);
+            cmd_done = true;
+            continue;
+        }
+        if (type != TRB_EV_TRANSFER)
             continue;
 
         uint8_t slot = (uint8_t) (ev.control >> 24);
         uint8_t dci = (uint8_t) ((ev.control >> 16) & 0x1f);
         uint32_t cc = (ev.status >> 24) & 0xff;
 
+        if (slot < XHCI_MAX_SLOT && dci < XHCI_MAX_DCI) {
+            xfer_cc[slot][dci] = (uint8_t) cc;
+            xfer_tick[slot][dci]++;
+        }
         total++;
 
         if (msc.slot != 0 && slot == msc.slot) {
