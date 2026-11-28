@@ -25,8 +25,6 @@ sent.
 
 static bool serial_initialized = false;
 
-extern void usb_serial_putc(char c);
-
 void serial_init()
 {
     port_outb(SERIAL_PORT + 3, 0x00);
@@ -63,7 +61,6 @@ void serial_write(char a)
     }
 
     port_outb(SERIAL_PORT, a);
-    usb_serial_putc(a);
 }
 
 void serial_puts(char *s)
