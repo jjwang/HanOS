@@ -82,6 +82,9 @@ $(PORTS_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	mkdir -p initrd-ports
 	tar -xpf $(INITRD_TAR) -C initrd-ports
 	touch initrd-ports/etc/ports-image
+	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so*; do \
+		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports/lib/; \
+	done
 	for app in $(PORTS_STAGE)/bin/*; do \
 		case $$(basename $$app) in \
 			block|console|ext2|fat32|init|input|ls|mem|misc|net|pipe|process|tty|vfs) \
@@ -175,6 +178,9 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	tar -xpf $(INITRD_TAR) -C initrd-ports-hdd
 	mkdir -p initrd-ports-hdd/etc
 	touch initrd-ports-hdd/etc/ports-image
+	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so*; do \
+		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports-hdd/lib/; \
+	done
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin
 	rm -rf initrd-ports-hdd
 
