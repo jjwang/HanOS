@@ -83,6 +83,12 @@ static VTerm *vt;
 static VTermScreen *vs;
 
 static bool cell_dirty[ROW_MAX][COL_MAX];
+/* Bounding box of cells touched since the last render, so a keystroke only
+ * repaints the affected cells instead of scanning the whole grid. */
+static int32_t dmg_rmin = ROW_MAX;
+static int32_t dmg_rmax = -1;
+static int32_t dmg_cmin = COL_MAX;
+static int32_t dmg_cmax = -1;
 
 /* Cursor state reported by libvterm and the cell currently drawn as a block. */
 static int32_t vterm_cur_row;
@@ -498,12 +504,31 @@ static void render_cell(uint32_t row, uint32_t col)
 
 static void render_dirty(void)
 {
-    for (uint32_t r = 0; r < rows && r < ROW_MAX; r++)
-        for (uint32_t c = 0; c < cols && c < COL_MAX; c++)
+    int rmax = (int) rows - 1;
+    int cmax = (int) cols - 1;
+
+    if (dmg_rmin > dmg_rmax)
+        return;
+    if (dmg_rmax < rmax)
+        rmax = dmg_rmax;
+    if (dmg_cmax < cmax)
+        cmax = dmg_cmax;
+    if (rmax >= ROW_MAX)
+        rmax = ROW_MAX - 1;
+    if (cmax >= COL_MAX)
+        cmax = COL_MAX - 1;
+
+    for (int r = dmg_rmin; r <= rmax; r++)
+        for (int c = dmg_cmin; c <= cmax; c++)
             if (cell_dirty[r][c]) {
-                render_cell(r, c);
+                render_cell((uint32_t) r, (uint32_t) c);
                 cell_dirty[r][c] = false;
             }
+
+    dmg_rmin = ROW_MAX;
+    dmg_rmax = -1;
+    dmg_cmin = COL_MAX;
+    dmg_cmax = -1;
 }
 
 /* Repaint the previous cursor cell and draw the block when show is set. */
@@ -532,8 +557,17 @@ static int on_damage(VTermRect rect, void *user)
             continue;
         for (int c = rect.start_col;
              c < rect.end_col && c < (int) cols && c < COL_MAX; c++)
-            if (c >= 0)
+            if (c >= 0) {
                 cell_dirty[r][c] = true;
+                if (r < dmg_rmin)
+                    dmg_rmin = r;
+                if (r > dmg_rmax)
+                    dmg_rmax = r;
+                if (c < dmg_cmin)
+                    dmg_cmin = c;
+                if (c > dmg_cmax)
+                    dmg_cmax = c;
+            }
     }
     return 1;
 }
@@ -823,6 +857,10 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     for (uint32_t r = 0; r < rows && r < ROW_MAX; r++)
         for (uint32_t c = 0; c < cols && c < COL_MAX; c++)
             cell_dirty[r][c] = true;
+    dmg_rmin = 0;
+    dmg_rmax = (int32_t) rows - 1;
+    dmg_cmin = 0;
+    dmg_cmax = (int32_t) cols - 1;
     render_dirty();
     flush();
 
