@@ -122,6 +122,18 @@ static void mark_row(uint32_t y)
     }
 }
 
+/* Write the dirty rows back and invalidate the lines: the display engine
+ * reads the sprite surface, so cached writes need a flush to become visible. */
+static void cache_flush(const void *addr, uint64_t len)
+{
+    uintptr_t p = (uintptr_t) addr & ~(uintptr_t) 63;
+    uintptr_t end = ((uintptr_t) addr + len + 63) & ~(uintptr_t) 63;
+
+    for (; p < end; p += 64)
+        __asm__ volatile ("clflush (%0)"::"r"((void *) p):"memory");
+    __asm__ volatile ("sfence":::"memory");
+}
+
 static void flush(void)
 {
     if (term_dirty_min >= 0) {
@@ -129,13 +141,18 @@ static void flush(void)
         uint32_t x1 = console_desktop ? fb_w : term_x + cols * FONT_W;
         uint64_t len = (uint64_t) (x1 - x0) * 4;
 
-        for (int32_t y = term_dirty_min; y <= term_dirty_max; y++) {
+        int32_t y0 = term_dirty_min;
+        int32_t y1 = term_dirty_max;
+
+        for (int32_t y = y0; y <= y1; y++) {
             uint64_t off = (uint64_t) y * fb_pitch + (uint64_t) x0 * 4;
 
             memcpy(fbio + off, back + off, len);
         }
         term_dirty_min = -1;
         term_dirty_max = -1;
+        cache_flush(fbio + (uint64_t) y0 * fb_pitch,
+                    (uint64_t) (y1 - y0 + 1) * fb_pitch);
     }
 
     if (rain_dirty_min >= 0) {
@@ -157,10 +174,16 @@ static void flush(void)
                            (uint64_t) (fb_w - rx) * 4);
             }
         }
-        rain_dirty_min = -1;
-        rain_dirty_max = -1;
+        {
+            int32_t ry0 = rain_dirty_min;
+            int32_t ry1 = rain_dirty_max;
+
+            rain_dirty_min = -1;
+            rain_dirty_max = -1;
+            cache_flush(fbio + (uint64_t) ry0 * fb_pitch,
+                        (uint64_t) (ry1 - ry0 + 1) * fb_pitch);
+        }
     }
-    __asm__ volatile ("sfence":::"memory");
 }
 
 static void putpixel(uint32_t x, uint32_t y, uint32_t c)
@@ -744,7 +767,7 @@ static bool gpu_console_surface(const bootinfo_t *bi)
                     int64_t memh = (int64_t)r.xfer[0];
 
                     if (sys_mem_map(memh, CONSOLE_SURFACE_ADDR,
-                                    PROT_READ | PROT_WRITE | PROT_WC) == 0) {
+                                    PROT_READ | PROT_WRITE) == 0) {
                         fbio = (uint8_t *)CONSOLE_SURFACE_ADDR;
                         fb_w = (uint32_t)r.words[1];
                         fb_h = (uint32_t)r.words[2];
