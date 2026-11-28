@@ -278,6 +278,16 @@ int main(void)
     if (wl_display_add_socket_fd(wd, sfd) != 0) { printf("compositor: add_socket FAIL\n"); return 1; }
     printf("compositor: ready\n"); fflush(stdout);
     subscribe_keys();
+    {
+        /* Publish the process id so init can confirm completion and start the
+         * login shell only after the compositor is fully up. */
+        FILE *rf = fopen("/data/.wl-ready", "w");
+
+        if (rf != NULL) {
+            fprintf(rf, "%d", (int) getpid());
+            fclose(rf);
+        }
+    }
     for (;;) {
         if (g_notify_ep >= 0) {
             sys_ipc_msg_t km;
