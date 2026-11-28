@@ -552,6 +552,10 @@ static void gpu_desktop_tick(void)
     gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
     gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
              (uint32_t)desktop_tex.obj.gfx_addr);
+    /* Re-arm the console sprite surface every frame, like the rain plane, so
+     * text the terminal writes into it is fetched promptly by the display. */
+    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+             (uint32_t)desktop_sprite.obj.gfx_addr);
 }
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
