@@ -118,6 +118,8 @@ typedef struct {
     bool peer_closed;
 } net_sock_t;
 
+static net_sock_t *sock_get(int32_t fd);
+
 static net_sock_t socks[NET_MAX_SOCKS];
 static bootinfo_t bi;
 static bool msg_deferred;
@@ -153,10 +155,13 @@ static void net_wake_pollers(void)
             || (s->accept_pending > 0)
             || (s->stream && s->got_fin)
             || (s->unix_stream && s->peer_closed);
-        if (s->unix_stream)
-            writable = (s->peer > 0) || s->listening;
-        else
+        if (s->unix_stream) {
+            net_sock_t *p = (s->peer > 0) ? sock_get(s->peer) : NULL;
+
+            writable = s->listening || (p != NULL && p->count < NET_RBUF);
+        } else {
             writable = s->stream ? (s->tstate == TCP_ESTABLISHED) : true;
+        }
 
         if ((readable && (poll_waits[i].events & POLLIN_BIT))
             || (writable && (poll_waits[i].events & POLLOUT_BIT))) {
@@ -2122,10 +2127,13 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             || (s->unix_stream && s->peer_closed);
         bool writable;
 
-        if (s->unix_stream)
-            writable = (s->peer > 0) || s->listening;
-        else
+        if (s->unix_stream) {
+            net_sock_t *p = (s->peer > 0) ? sock_get(s->peer) : NULL;
+
+            writable = s->listening || (p != NULL && p->count < NET_RBUF);
+        } else {
             writable = s->stream ? (s->tstate == TCP_ESTABLISHED) : true;
+        }
 
         rep->words[0] = 0;
         rep->words[1] = readable ? 1 : 0;
@@ -2191,11 +2199,20 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 rep->words[0] = (uint64_t) (int64_t) -32;       /* -EPIPE */
                 return;
             }
-            sock_push(p, pkt, len, 0, 0);
+            /* Push only the bytes the peer queue can take. The caller resends
+             * the rest; nothing is dropped. A full queue reports EAGAIN. */
+            uint32_t space = NET_RBUF - p->count;
+            uint32_t n = (len < space) ? len : space;
+
+            sock_push(p, pkt, n, 0, 0);
             sock_flush(p);
             net_wake_pollers();
+            if (len > 0 && n == 0) {
+                rep->words[0] = (uint64_t) (int64_t) -11;       /* -EAGAIN */
+                return;
+            }
             rep->words[0] = 0;
-            rep->words[1] = (uint64_t) len;
+            rep->words[1] = n;
             return;
         }
 

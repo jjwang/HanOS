@@ -98,7 +98,11 @@ int64_t k_sendto(int64_t sock, int64_t ip, int64_t port, void *buf,
                            len);
 
     if (n < 0) {
-        cpu_set_errno(EIO);
+        int32_t e = (n == -1) ? EIO : (int32_t) (-n);
+
+        if (e <= 0)
+            e = EIO;
+        cpu_set_errno(e);
         return -1;
     }
     return n;
@@ -376,7 +380,6 @@ int64_t k_sendmsg(int64_t sock, void *umsg, int64_t flags)
 {
     k_msghdr_t mh;
 
-    (void) flags;
     cpu_set_errno(0);
 
     if (umsg == NULL || copy_from_user(&mh, umsg, sizeof(mh)) != 0) {
@@ -445,18 +448,31 @@ int64_t k_sendmsg(int64_t sock, void *umsg, int64_t flags)
         }
     }
 
-    int64_t r = net_sendto((int32_t) sock, 0, 0, buf, off);
+    for (;;) {
+        int64_t r = net_sendto((int32_t) sock, 0, 0, buf, off);
 
-    kmfree(buf);
-    if (r < 0) {
+        if (r >= 0) {
+            kmfree(buf);
+            return r;
+        }
+        int32_t e = (r == -1) ? EIO : (int32_t) (-r);
+
+        if (e <= 0)
+            e = EIO;
+        /* A non-blocking send reports EAGAIN so libwayland keeps the unsent
+         * bytes and retries later. A blocking send waits for queue space. */
+        if (e == EAGAIN && (flags & 0x40) == 0) {
+            sched_sleep(1);
+            continue;
+        }
+        kmfree(buf);
         if (anc_target > 0) {
             anc_undo(anc_target);
             anc_unref_bundle(&anc);
         }
-        cpu_set_errno(EIO);
+        cpu_set_errno(e);
         return -1;
     }
-    return r;
 }
 
 int64_t k_recvmsg(int64_t sock, void *umsg, int64_t flags)

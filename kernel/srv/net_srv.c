@@ -567,17 +567,19 @@ int64_t net_sendto(int32_t fd, uint32_t ip, uint16_t port, const void *buf,
         req.xfer_count = 1;
     }
 
-    if (!router_forward(SVC_NET, &req, &rep) || (int64_t) rep.words[0] < 0) {
+    if (!router_forward(SVC_NET, &req, &rep)) {
         if (mo != NULL)
             memobj_unref(mo);
-        return -1;
+        return -5;              /* -EIO */
     }
 
-    int64_t n = (int64_t) rep.words[1];
+    int64_t code = (int64_t) rep.words[0];
 
     if (mo != NULL)
         memobj_unref(mo);
-    return n;
+    if (code < 0)
+        return code;
+    return (int64_t) rep.words[1];
 }
 
 int64_t net_recvfrom(int32_t fd, void *buf, uint64_t len, uint32_t *ip,
