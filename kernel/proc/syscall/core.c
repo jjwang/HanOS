@@ -2913,52 +2913,86 @@ static int64_t select_common(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
         }
     }
 
-    int32_t ready = 0;
+    int64_t start_ms = (int64_t) (hpet_get_nanos() / 1000000);
 
-    for (int32_t fd = 0; fd < nfds; fd++) {
-        int32_t bit = fd / 8;
-        uint8_t mask = (uint8_t) (1 << (fd % 8));
-        bool any = false;
+    for (;;) {
+        int32_t ready = 0;
+        bool want_tty = false;
 
-        if (!fd_is_valid(fd))
-            continue;
+        memset(out, 0, sizeof(out));
 
-        if (rfds != NULL && (in[0][bit] & mask)
-            && (fd_poll_revents(fd, POLLIN, NULL) & POLLIN)) {
-            out[0][bit] |= mask;
-            any = true;
+        for (int32_t fd = 0; fd < nfds; fd++) {
+            int32_t bit = fd / 8;
+            uint8_t mask = (uint8_t) (1 << (fd % 8));
+            bool any = false;
+
+            if (!fd_is_valid(fd))
+                continue;
+
+            if (rfds != NULL && (in[0][bit] & mask)
+                && (fd_poll_revents(fd, POLLIN, &want_tty) & POLLIN)) {
+                out[0][bit] |= mask;
+                any = true;
+            }
+            if (wfds != NULL && (in[1][bit] & mask)
+                && (fd_poll_revents(fd, POLLOUT, NULL) & POLLOUT)) {
+                out[1][bit] |= mask;
+                any = true;
+            }
+            if (efds != NULL && (in[2][bit] & mask)) {
+                out[2][bit] |= mask;
+                any = true;
+            }
+            if (any)
+                ready++;
         }
-        if (wfds != NULL && (in[1][bit] & mask)
-            && (fd_poll_revents(fd, POLLOUT, NULL) & POLLOUT)) {
-            out[1][bit] |= mask;
-            any = true;
+
+        if (ready > 0 || timeout_ms == 0) {
+            for (int32_t s = 0; s < 3; s++) {
+                if (sets[s] != NULL && bytes > 0
+                    && copy_to_user(sets[s], out[s], bytes) != 0) {
+                    cpu_set_errno(EFAULT);
+                    return -1;
+                }
+            }
+            return ready;
         }
-        if (efds != NULL && (in[2][bit] & mask)) {
-            out[2][bit] |= mask;
-            any = true;
+
+        int64_t rem = -1;
+
+        if (timeout_ms > 0) {
+            int64_t elapsed =
+                (int64_t) (hpet_get_nanos() / 1000000) - start_ms;
+
+            if (elapsed >= timeout_ms) {
+                for (int32_t s = 0; s < 3; s++)
+                    if (sets[s] != NULL && bytes > 0)
+                        copy_to_user(sets[s], out[s], bytes);
+                return 0;
+            }
+            rem = timeout_ms - elapsed;
         }
-        if (any)
-            ready++;
+
+        /* Block on the tty key when a terminal read is pending, like poll();
+         * otherwise poll a few milliseconds and retry. */
+        if (want_tty) {
+            void *key = tty_server_poll_key();
+
+            sched_wait_key_begin(key);
+            if (timeout_ms < 0)
+                sched_wait_key_commit_infinite();
+            else
+                sched_wait_key_commit(rem);
+        } else {
+            sched_sleep(5);
+        }
     }
-
-    for (int32_t s = 0; s < 3; s++) {
-        if (sets[s] != NULL && bytes > 0
-            && copy_to_user(sets[s], out[s], bytes) != 0) {
-            cpu_set_errno(EFAULT);
-            return -1;
-        }
-    }
-
-    if (ready == 0 && timeout_ms > 0)
-        sched_sleep(timeout_ms);
-
-    return ready;
 }
 
 int64_t k_select(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
                  uint8_t * efds, void *tv)
 {
-    int64_t ms = 0;
+    int64_t ms = -1;
 
     cpu_set_errno(0);
 
@@ -2981,7 +3015,7 @@ int64_t k_select(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
 int64_t k_pselect6(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
                    uint8_t * efds, void *tsp, void *sigmask)
 {
-    int64_t ms = 0;
+    int64_t ms = -1;
 
     (void)sigmask;
     cpu_set_errno(0);
