@@ -30,12 +30,12 @@ static void read_name(char *buf, size_t size)
 
 static const char *pick_shell(const char *shell)
 {
+    if (access("/bin/bash", X_OK) == 0)
+        return "/bin/bash";
     if (shell != NULL && shell[0] != '\0' && access(shell, X_OK) == 0)
         return shell;
     if (access("/data/bin/bash", X_OK) == 0)
         return "/data/bin/bash";
-    if (access("/bin/bash", X_OK) == 0)
-        return "/bin/bash";
     return "/bin/hansh";
 }
 

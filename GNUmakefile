@@ -181,6 +181,7 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so*; do \
 		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports-hdd/lib/; \
 	done
+	if [ -f $(PORTS_STAGE)/bin/bash ]; then cp -f $(PORTS_STAGE)/bin/bash initrd-ports-hdd/bin/bash; fi
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin
 	rm -rf initrd-ports-hdd
 
