@@ -10,10 +10,9 @@ URL=https://ftp.gnu.org/gnu/bash/$NAME.tar.gz
 fetch_extract "$NAME" "$URL" "$NAME.tar.gz"
 cd "$SRC/$NAME"
 
-port_configure     \
+bash_cv_termcap_lib=gnutermcap port_configure \
     --without-bash-malloc \
     --without-curses      \
-    --disable-readline    \
     --enable-static-link
 
 make -j"$NPROC" LOCAL_LDFLAGS=
