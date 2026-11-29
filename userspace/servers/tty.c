@@ -108,13 +108,13 @@ static void out_write(const uint8_t * p, uint64_t len)
     static char ser_line[256];
     static uint32_t ser_len;
 
-    /* Mirror every write, raw mode included, so the serial console shows the
-     * shell session (line editing and completion) as well as plain output. */
-    for (uint64_t i = 0; i < len; i++) {
-        ser_line[ser_len++] = (char) p[i];
-        if (p[i] == '\n' || ser_len >= sizeof(ser_line)) {
-            sys_serial_write(ser_line, ser_len);
-            ser_len = 0;
+    if (tty_canon) {
+        for (uint64_t i = 0; i < len; i++) {
+            ser_line[ser_len++] = (char) p[i];
+            if (p[i] == '\n' || ser_len >= sizeof(ser_line)) {
+                sys_serial_write(ser_line, ser_len);
+                ser_len = 0;
+            }
         }
     }
 
