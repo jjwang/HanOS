@@ -2939,10 +2939,12 @@ static int64_t select_common(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
                 out[1][bit] |= mask;
                 any = true;
             }
-            if (efds != NULL && (in[2][bit] & mask)) {
-                out[2][bit] |= mask;
-                any = true;
-            }
+            /* Except fds wait for an exceptional condition (out-of-band
+             * data, error). The tty and pipes raise none, so leave the fd
+             * clear. Marking any watched fd ready here makes select() return
+             * at once and breaks callers that probe the except set, such as
+             * readline, which then reads ahead and defers the per-key
+             * redisplay until the newline. */
             if (any)
                 ready++;
         }
