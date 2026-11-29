@@ -1,8 +1,0 @@
-hanos|HanOS terminal:\
-	:am:bs:mi:\
-	:co#80:li#24:\
-	:ce=\E[K:cd=\E[J:cl=\E[H\E[2J:\
-	:cm=\E[%i%d;%dH:\
-	:le=^H:bc=^H:nd=\E[C:up=\E[A:do=\E[B:\
-	:ku=\E[A:kd=\E[B:kl=\E[D:kr=\E[C:\
-	:kh=\E[1~:kH=\E[4~:
