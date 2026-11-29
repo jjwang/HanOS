@@ -175,12 +175,14 @@ static void send_arrow(uint64_t key_ep, uint8_t final)
     send_key(key_ep, final);
 }
 
-static void send_mouse(uint64_t key_ep, int32_t dx, int32_t dy)
+static void send_mouse(uint64_t key_ep, int32_t dx, int32_t dy,
+                       uint32_t buttons)
 {
     sys_ipc_msg_t m = { 0 };
     m.tag = INPUT_MOUSE_TAG;
     m.words[0] = (uint64_t) (int64_t) dx;
     m.words[1] = (uint64_t) (int64_t) dy;
+    m.words[2] = buttons;
     sys_ipc_send((int64_t) key_ep, &m);
 }
 
@@ -208,7 +210,7 @@ static void mouse_byte(uint64_t key_ep, uint8_t data)
         int32_t dy = (mouse_flags & 0x20) ? (int32_t) data - 256 : (int32_t) data;
         mouse_cycle = 0;
         /* PS/2 Y grows upward; screen Y grows downward. */
-        send_mouse(key_ep, mouse_dx, -dy);
+        send_mouse(key_ep, mouse_dx, -dy, (uint32_t) (mouse_flags & 0x07));
         break;
     }
     }

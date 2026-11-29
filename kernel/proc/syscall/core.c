@@ -4414,8 +4414,12 @@ int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
     uint32_t fb_first = *(uint32_t *) (base + (uint64_t) y * fb->pitch
                                        + (uint64_t) x * 4);
 
-    klogi("display: present %ldx%ld at %ld,%ld src 0x%08x fb 0x%08x\n",
-          w, h, x, y, src_first, fb_first);
+    static int shown;
+    if (shown < 4) {
+        shown++;
+        klogi("display: present %ldx%ld at %ld,%ld src 0x%08x fb 0x%08x\n",
+              w, h, x, y, src_first, fb_first);
+    }
     return 0;
 }
 

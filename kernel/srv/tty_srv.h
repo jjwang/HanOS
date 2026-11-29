@@ -24,6 +24,10 @@ bool tty_server_active(void);
  * so the caller can fall back to the in-kernel event bus. */
 bool tty_server_deliver_key(uint8_t key);
 
+/* Relay a decoded pointer delta and button mask to the tty server, which
+ * forwards it to the key subscriber (the compositor). */
+void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons);
+
 /* Blocking read/write against the tty server (reads wait for a key). */
 int64_t tty_server_read(void *buf, uint64_t len);
 int64_t tty_server_write(const void *buf, uint64_t len);

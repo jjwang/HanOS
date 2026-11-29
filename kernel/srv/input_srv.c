@@ -86,6 +86,9 @@ _Noreturn static void input_kthread(pid_t pid)
         if (m.tag == INPUT_MOUSE_TAG) {
             gpu_cursor_move((int32_t) (int64_t) m.words[0],
                             (int32_t) (int64_t) m.words[1]);
+            tty_server_deliver_pointer((int32_t) (int64_t) m.words[0],
+                                       (int32_t) (int64_t) m.words[1],
+                                       (uint32_t) m.words[2]);
         } else if (m.tag == INPUT_KEY_TAG) {
             /* The tty server owns /dev/tty. */
             tty_server_deliver_key((uint8_t) m.words[0]);

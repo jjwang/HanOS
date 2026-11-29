@@ -1,6 +1,8 @@
 #!/bin/sh
-# Boot release/hdd.img, log in, run /data/bin/wltest, and check the log.
-# Exit status 0 when the guest prints "wltest: shm PASS" without kernel errors.
+# Boot release/hdd.img, log in, run /data/bin/wltest, and drive the pointer.
+# The launcher starts two independent wl_shm clients (A and B). The checks
+# cover two surfaces, per-frame updates, click-to-focus, window drag, and the
+# cleanup when one client exits while the other keeps running.
 set -u
 
 IMG=${1:-release/hdd.img}
@@ -8,7 +10,7 @@ LOG=${2:-/tmp/hanos-wl.log}
 MON=${3:-/tmp/hanos-wl.mon}
 QMP=${4:-/tmp/hanos-wl.qmp}
 SER=${5:-/tmp/hanos-wl.ser}
-WAIT_BOOT=${WAIT_BOOT:-120}
+WAIT_BOOT=${WAIT_BOOT:-150}
 WAIT_TEST=${WAIT_TEST:-600}
 
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
@@ -33,10 +35,7 @@ qemu-system-x86_64 $ACCEL -cpu "$CPU" -M q35,smm=off -m 2G -smp "$SMP" \
     -monitor "unix:$MON,server,nowait" >/dev/null 2>&1 &
 pid=$!
 
-# Bridge the guest serial console: append its output to the log and, once the
-# login prompt appears, feed the first-boot login over the serial input the
-# input server drains. QMP key injection garbles canonical-mode reads; the
-# serial console is the supported path.
+# Bridge the guest serial console and feed the login, then start wltest.
 python3 - "$SER" "$LOG" <<'PY' &
 import socket
 import sys
@@ -56,8 +55,7 @@ else:
 log = open(log_path, "ab", buffering=0)
 seen = False
 tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n",
-         b"/data/bin/wltest\n"]
+lines = [b"root\n", b"hanos\n", b"hanos\n", b"/data/bin/wltest 80 50\n"]
 
 while True:
     try:
@@ -68,11 +66,6 @@ while True:
         break
     log.write(data)
     if not seen:
-        # The tty mirrors output to the serial line-buffered, so the login
-        # prompt (no newline) is not flushed. Trigger on the kernel's login
-        # exec line, then feed one line at a time: login reads the user with
-        # fgets (stdio buffered) but the passwords with raw read, so a single
-        # bulk write is swallowed by the stdio buffer.
         tail = (tail + data)[-128:]
         if b"/bin/login" in tail:
             time.sleep(3.0)
@@ -85,34 +78,47 @@ while True:
 PY
 bridge=$!
 
-inject_keys() {
+# Wait until both clients are up, then click and drag with the PS/2 pointer.
+drive_pointer() {
     i=0
     while [ "$i" -lt 240 ]; do
-        grep -aq 'wltest: keymap' "$LOG" 2>/dev/null && break
+        if grep -aq 'wlc: A ready' "$LOG" 2>/dev/null \
+            && grep -aq 'wlc: B ready' "$LOG" 2>/dev/null; then
+            break
+        fi
         sleep 0.5; i=$((i + 1))
     done
     python3 - "$MON" <<'PY2'
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX)
-for _ in range(40):
+for _ in range(60):
     try:
         s.connect(sys.argv[1]); break
     except OSError:
         time.sleep(0.25)
-for k in ("a", "b", "c"):
-    s.sendall(("sendkey %s\n" % k).encode()); time.sleep(0.6)
+def cmd(line, wait=0.35):
+    s.sendall((line + "\n").encode()); time.sleep(wait)
+# Pointer starts at the desk centre (400,300). A sits at 70,60 (160x120).
+cmd("mouse_move -250 -180")
+cmd("mouse_button 1")          # press on A -> focus A, start drag
+cmd("mouse_move 120 80")       # drag A to 190,140
+cmd("mouse_button 0")          # release
+cmd("mouse_move 80 -70")       # to B (260,60 180x140) centre
+cmd("mouse_button 1")          # press on B -> focus B
+cmd("mouse_button 0")
+cmd("sendkey z")               # key goes to the focused client (B)
+time.sleep(0.5)
 s.close()
 PY2
 }
-inject_keys &
+if [ "${NO_POINTER:-0}" != 1 ]; then drive_pointer & fi
 
 cleanup() {
     kill -TERM "$bridge" 2>/dev/null || true
     kill -TERM "$pid" 2>/dev/null || true
     i=0
     while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
-        sleep 0.1
-        i=$((i + 1))
+        sleep 0.1; i=$((i + 1))
     done
     kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -122,8 +128,7 @@ cleanup() {
 i=0
 while [ "$i" -lt "$WAIT_BOOT" ]; do
     [ -f "$LOG" ] && grep -aqE 'name "(bash|hansh|login)"|HanOS login' "$LOG" && break
-    sleep 1
-    i=$((i + 1))
+    sleep 1; i=$((i + 1))
 done
 
 if ! { [ -f "$LOG" ] && grep -aqE 'name "(bash|hansh|login)"|HanOS login' "$LOG"; }; then
@@ -135,33 +140,39 @@ fi
 
 i=0
 while [ "$i" -lt "$WAIT_TEST" ]; do
-    grep -aq 'wltest: done\|wltest: connect FAIL\|wltest: globals FAIL' "$LOG" 2>/dev/null && break
-    sleep 1
-    i=$((i + 1))
+    grep -aq 'wltest: launcher done' "$LOG" 2>/dev/null && break
+    sleep 1; i=$((i + 1))
 done
 
 cleanup
 
 status=0
-if ! grep -aq 'wltest: shm PASS' "$LOG"; then
-    echo "wl: no wltest shm PASS" >&2
-    status=1
-fi
-if ! grep -aq 'wltest: keymap' "$LOG"; then
-    echo "wl: no keymap event" >&2
-    status=1
-fi
-for ev in 'wltest: buffer released' 'wltest: frame done' 'wltest: seat name' 'wltest: keyboard enter' 'wltest: key '; do
-    if ! grep -aq "$ev" "$LOG"; then
-        echo "wl: missing $ev" >&2
+check() {
+    if ! grep -aq "$1" "$LOG"; then
+        echo "wl: missing $2" >&2
         status=1
     fi
-done
-if grep -aq 'wltest: connect FAIL\|wltest: globals FAIL\|wltest: roundtrip FAIL' "$LOG"; then
+}
+
+check 'wlc: A ready'        'client A surface'
+check 'wlc: B ready'        'client B surface'
+check 'wlc: A frame 0'      'client A first frame'
+check 'wlc: B frame 0'      'client B first frame'
+check 'compositor: ready'   'compositor ready'
+check 'compositor: click focus' 'click focus'
+check 'wlc: A keyboard enter'   'A keyboard focus'
+check 'compositor: drag end'    'drag completion'
+check 'wlc: B keyboard enter'   'B keyboard focus'
+check 'wlc: B key code='        'key routed to focused client'
+check 'wlc: A done'         'client A exit'
+check 'wlc: B done'         'client B exit'
+check 'wltest: launcher done' 'launcher completion'
+
+if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then
     echo "wl: guest reported failure" >&2
     status=1
 fi
-errors=$(grep -aEi 'panic|exception|corrupt|File header|PermissionError|Out of memory|page fault|Segmentation' "$LOG" |     grep -v 'start_pipeline: pgrp pipe')
+errors=$(grep -aEi 'panic|exception|corrupt|File header|PermissionError|Out of memory|page fault|Segmentation' "$LOG" | grep -v 'start_pipeline: pgrp pipe')
 if [ -n "$errors" ]; then
     echo "wl: kernel or loader error" >&2
     printf '%s\n' "$errors" >&2
@@ -169,7 +180,7 @@ if [ -n "$errors" ]; then
 fi
 
 if [ "$status" -ne 0 ]; then
-    tail -40 "$LOG" >&2
+    tail -50 "$LOG" >&2
     exit 1
 fi
 

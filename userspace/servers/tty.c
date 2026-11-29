@@ -249,6 +249,21 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         return;
     }
 
+    if (m->tag == TTY_MOUSE) {
+        if (key_sub >= 0) {
+            sys_ipc_msg_t nm;
+
+            memset(&nm, 0, sizeof(nm));
+            nm.tag = TTY_MOUSE;
+            nm.words[0] = m->words[0];
+            nm.words[1] = m->words[1];
+            nm.words[2] = m->words[2];
+            sys_ipc_send(key_sub, &nm);
+        }
+        rep->words[0] = 0;
+        return;
+    }
+
     if (m->tag == TTY_KEY) {
         uint8_t k = (uint8_t) m->words[0];
 

@@ -108,6 +108,21 @@ bool tty_server_deliver_key(uint8_t key)
     return ok;
 }
 
+void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons)
+{
+    if (!tty_active || tty_ep == NULL)
+        return;
+
+    ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = TTY_MOUSE;
+    m.words[0] = (uint64_t) (int64_t) dx;
+    m.words[1] = (uint64_t) (int64_t) dy;
+    m.words[2] = buttons;
+    ipc_send(tty_ep, &m);
+}
+
 /* Key a blocking poll waits on; the relay above wakes it. */
 static int tty_poll_key;
 

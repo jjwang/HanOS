@@ -1,177 +1,68 @@
 #define _GNU_SOURCE
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <poll.h>
-#include <wayland-client.h>
+#include <sys/wait.h>
 
-static struct wl_compositor *comp;
-static struct wl_shm *shm;
-static struct wl_seat *seat;
+#define CLIENT "/data/bin/wlclient"
 
-static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
-                      uint32_t size)
+static pid_t spawn(const char *role, int frames, int ready_fd)
 {
-    (void) d; (void) k;
-    printf("wltest: keymap format=%u size=%u\n", fmt, size);
-    fflush(stdout);
-    if (fd >= 0) close(fd);
-}
-static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s,
-                     struct wl_surface *sf, struct wl_array *keys)
-{
-    (void) d; (void) k; (void) sf; (void) keys;
-    printf("wltest: keyboard enter serial=%u\n", s);
-    fflush(stdout);
-}
-static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s,
-                     struct wl_surface *sf)
-{
-    (void) d; (void) k; (void) s; (void) sf;
-}
-static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t,
-                   uint32_t key, uint32_t st)
-{
-    (void) d; (void) k;
-    printf("wltest: key serial=%u time=%u code=%u state=%u\n", s, t, key, st);
-    fflush(stdout);
-}
-static void kb_mod(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a,
-                   uint32_t b, uint32_t c, uint32_t g)
-{
-    (void) d; (void) k;
-    printf("wltest: modifiers serial=%u %u/%u/%u/%u\n", s, a, b, c, g);
-    fflush(stdout);
-}
-static void kb_rep(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
-{
-    (void) d; (void) k;
-    printf("wltest: repeat rate=%d delay=%d\n", rate, delay);
-    fflush(stdout);
-}
-static const struct wl_keyboard_listener kbl = {
-    kb_keymap, kb_enter, kb_leave, kb_key, kb_mod, kb_rep
-};
+    char count[16];
+    char fdbuf[16];
 
-static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
-{
-    (void) d;
-    printf("wltest: seat caps=0x%x\n", caps);
-    fflush(stdout);
-    if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
-        struct wl_keyboard *kb = wl_seat_get_keyboard(s);
-        wl_keyboard_add_listener(kb, &kbl, NULL);
-    }
-}
-static void seat_name(void *d, struct wl_seat *s, const char *n)
-{
-    (void) d; (void) s;
-    printf("wltest: seat name %s\n", n);
-    fflush(stdout);
-}
-static const struct wl_seat_listener sl = { seat_caps, seat_name };
+    snprintf(count, sizeof(count), "%d", frames);
+    snprintf(fdbuf, sizeof(fdbuf), "%d", ready_fd);
+    pid_t p = fork();
 
-static void g(void *d, struct wl_registry *r, uint32_t name, const char *iface,
-              uint32_t v)
-{
-    (void) d; (void) v;
-    if (!strcmp(iface, wl_compositor_interface.name))
-        comp = wl_registry_bind(r, name, &wl_compositor_interface, 4);
-    else if (!strcmp(iface, wl_shm_interface.name))
-        shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
-    else if (!strcmp(iface, wl_seat_interface.name))
-        seat = wl_registry_bind(r, name, &wl_seat_interface, 7);
-}
-static void rm(void *d, struct wl_registry *r, uint32_t n)
-{
-    (void) d; (void) r; (void) n;
-}
-static const struct wl_registry_listener rl = { g, rm };
+    if (p == 0) {
+        char *argv[5] = { (char *) CLIENT, (char *) role, count, NULL, NULL };
 
-static void buf_rel(void *d, struct wl_buffer *b)
-{
-    (void) d; (void) b;
-    printf("wltest: buffer released\n");
-    fflush(stdout);
-}
-static const struct wl_buffer_listener bl = { buf_rel };
-
-static void cb_done(void *d, struct wl_callback *cb, uint32_t t)
-{
-    (void) d; (void) cb;
-    printf("wltest: frame done t=%u\n", t);
-    fflush(stdout);
-}
-static const struct wl_callback_listener cbl = { cb_done };
-
-int main(void)
-{
-    setenv("XDG_RUNTIME_DIR", "/data", 1);
-    struct wl_display *d = NULL;
-    for (int i = 0; i < 100 && d == NULL; i++) {
-        d = wl_display_connect("/data/wl0");
-        if (d == NULL)
-            usleep(100 * 1000);
-    }
-    if (d == NULL) {
-        printf("wltest: connect FAIL\n");
-        return 1;
-    }
-    struct wl_registry *reg = wl_display_get_registry(d);
-    wl_registry_add_listener(reg, &rl, NULL);
-    for (int i = 0; i < 20; i++) {
-        if (wl_display_roundtrip(d) < 0)
-            break;
-        if (comp != NULL && shm != NULL && seat != NULL)
-            break;
-        usleep(100 * 1000);
-    }
-    if (comp == NULL || shm == NULL || seat == NULL) {
-        printf("wltest: globals FAIL c=%p s=%p seat=%p\n",
-               (void *) comp, (void *) shm, (void *) seat);
-        return 1;
-    }
-    wl_seat_add_listener(seat, &sl, NULL);
-
-    int w = 160, h = 120, stride = w * 4, size = stride * h;
-    int fd = memfd_create("surf", 0);
-    ftruncate(fd, size);
-    uint32_t *px = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            int border = (x < 4 || y < 4 || x >= w - 4 || y >= h - 4);
-            px[y * w + x] = border ? 0xFFE03030 : 0xFF5070C0;
+        if (ready_fd >= 0) {
+            argv[3] = fdbuf;
+            argv[4] = NULL;
         }
+        execv(CLIENT, argv);
+        _exit(127);
     }
-    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
-    struct wl_buffer *buf = wl_shm_pool_create_buffer(pool, 0, w, h, stride,
-                                                      WL_SHM_FORMAT_ARGB8888);
-    wl_buffer_add_listener(buf, &bl, NULL);
-    struct wl_surface *sf = wl_compositor_create_surface(comp);
-    struct wl_callback *fc = wl_surface_frame(sf);
-    wl_callback_add_listener(fc, &cbl, NULL);
-    wl_surface_attach(sf, buf, 0, 0);
-    wl_surface_damage_buffer(sf, 0, 0, w, h);
-    wl_surface_commit(sf);
-    if (wl_display_roundtrip(d) < 0) {
-        printf("wltest: roundtrip FAIL\n");
+    return p;
+}
+
+int main(int argc, char **argv)
+{
+    int frames_a = (argc > 1) ? atoi(argv[1]) : 400;
+    int frames_b = (argc > 2) ? atoi(argv[2]) : 250;
+    int p[2];
+    char c = 0;
+
+    if (pipe(p) != 0) {
+        printf("wltest: pipe FAIL\n");
         return 1;
     }
-    printf("wltest: shm PASS\n");
+
+    /* Start A and wait until the compositor has processed its create_surface,
+     * so A takes the first window slot regardless of start-up timing. */
+    pid_t a = spawn("A", frames_a, p[1]);
+
+    close(p[1]);
+    if (read(p[0], &c, 1) != 1)
+        printf("wltest: A ready handshake FAIL\n");
+    close(p[0]);
+    pid_t b = spawn("B", frames_b, -1);
+
+    printf("wltest: launched A=%d B=%d\n", (int) a, (int) b);
     fflush(stdout);
 
-    struct pollfd pfd = { .fd = wl_display_get_fd(d), .events = POLLIN };
-    for (int i = 0; i < 300; i++) {
-        if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
-            if (wl_display_dispatch(d) < 0)
-                break;
-        } else {
-            wl_display_flush(d);
-        }
-    }
-    printf("wltest: done\n");
+    int status = 0;
+
+    if (a > 0)
+        waitpid(a, &status, 0);
+    printf("wltest: A exited status=%d\n", status);
+    fflush(stdout);
+    if (b > 0)
+        waitpid(b, &status, 0);
+    printf("wltest: B exited status=%d\n", status);
+    printf("wltest: launcher done\n");
     fflush(stdout);
     return 0;
 }

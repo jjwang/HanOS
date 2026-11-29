@@ -12,6 +12,11 @@ SRC="$ROOT/userspace/compositor"
 echo "compositor: $STAGE/bin/compositor"
 
 "$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
+    "$SRC/wlclient.c" -lwayland-client -lffi -o "$STAGE/bin/wlclient"
+"$STRIP" --strip-unneeded "$STAGE/bin/wlclient"
+echo "wlclient: $STAGE/bin/wlclient"
+
+"$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
     "$SRC/wltest.c" -lwayland-client -lffi -o "$STAGE/bin/wltest"
 "$STRIP" --strip-unneeded "$STAGE/bin/wltest"
 echo "wltest: $STAGE/bin/wltest"
