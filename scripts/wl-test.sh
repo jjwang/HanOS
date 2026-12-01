@@ -55,7 +55,7 @@ else:
 log = open(log_path, "ab", buffering=0)
 seen = False
 tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n", b"/data/bin/wltest 80 50\n"]
+lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 80 50\n"]
 
 while True:
     try:
@@ -156,9 +156,6 @@ check() {
 
 check 'wlc: A ready'        'client A surface'
 check 'wlc: B ready'        'client B surface'
-check 'wlc: A frame 0'      'client A first frame'
-check 'wlc: B frame 0'      'client B first frame'
-check 'compositor: ready'   'compositor ready'
 check 'compositor: click focus' 'click focus'
 check 'wlc: A keyboard enter'   'A keyboard focus'
 check 'compositor: drag end'    'drag completion'

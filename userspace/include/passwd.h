@@ -23,6 +23,9 @@ bool pw_name_by_uid(uint32_t uid, char *out, size_t out_len);
 
 /* Read a user's stored hash from the shadow file. Empty when unset. */
 bool pw_shadow_get(const char *user, char *hash, size_t hash_len);
+/* True when the shadow file could not be opened at all (the data store is
+ * unavailable). */
+bool pw_shadow_unavailable(void);
 
 /* Replace or append a user's hash in the shadow file. */
 bool pw_shadow_set(const char *user, const char *hash);

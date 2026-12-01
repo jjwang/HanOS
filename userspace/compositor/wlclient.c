@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <poll.h>
 #include <wayland-client.h>
 
 static struct wl_display *dpy;
@@ -17,7 +18,6 @@ static uint32_t *px;
 static int W, H;
 static const char *role = "X";
 static uint32_t fill_c, edge_c;
-static volatile int frame_done;
 
 static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
                       uint32_t size)
@@ -109,14 +109,6 @@ static void buf_rel(void *d, struct wl_buffer *b)
 
 static const struct wl_buffer_listener bl = { buf_rel };
 
-static void cb_done(void *d, struct wl_callback *cb, uint32_t t)
-{
-    (void) d; (void) t;
-    frame_done = 1;
-    wl_callback_destroy(cb);
-}
-
-static const struct wl_callback_listener cbl = { cb_done };
 
 static void paint(int frame)
 {
@@ -137,6 +129,8 @@ int main(int argc, char **argv)
     if (argc >= 2)
         role = argv[1];
     int frames = (argc >= 3) ? atoi(argv[2]) : 200;
+    int rfd = (argc >= 4) ? atoi(argv[3]) : -1;
+#define READY(ch) do { if (rfd >= 0) { ssize_t _w = write(rfd, (ch), 1); (void)_w; close(rfd); rfd = -1; } } while (0)
 
     if (role[0] == 'A') {
         fill_c = 0xFF5070C0;
@@ -150,14 +144,15 @@ int main(int argc, char **argv)
         H = 140;
     }
 
-    setenv("XDG_RUNTIME_DIR", "/data", 1);
+    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
     for (int i = 0; i < 200 && dpy == NULL; i++) {
-        dpy = wl_display_connect("/data/wl0");
+        dpy = wl_display_connect("/tmp/wl0");
         if (dpy == NULL)
             usleep(50 * 1000);
     }
     if (dpy == NULL) {
         printf("wlc: %s connect FAIL\n", role);
+        READY("E");
         return 1;
     }
     struct wl_registry *reg = wl_display_get_registry(dpy);
@@ -166,6 +161,7 @@ int main(int argc, char **argv)
     wl_display_roundtrip(dpy);
     if (comp == NULL || shm == NULL || seat == NULL) {
         printf("wlc: %s globals FAIL\n", role);
+        READY("E");
         return 1;
     }
     wl_seat_add_listener(seat, &sl, NULL);
@@ -176,11 +172,13 @@ int main(int argc, char **argv)
 
     if (fd < 0 || ftruncate(fd, size) != 0) {
         printf("wlc: %s memfd FAIL\n", role);
+        READY("E");
         return 1;
     }
     px = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) {
         printf("wlc: %s mmap FAIL\n", role);
+        READY("E");
         return 1;
     }
     struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
@@ -190,30 +188,19 @@ int main(int argc, char **argv)
     wl_buffer_add_listener(buf, &bl, NULL);
     surf = wl_compositor_create_surface(comp);
     wl_display_roundtrip(dpy);
-    if (argc >= 4) {
-        int rfd = atoi(argv[3]);
-
-        if (rfd >= 0) {
-            ssize_t w = write(rfd, "R", 1);
-
-            (void) w;
-            close(rfd);
-        }
-    }
+    READY("R");
     printf("wlc: %s ready %dx%d frames=%d\n", role, W, H, frames);
     fflush(stdout);
 
     for (int f = 0; f < frames; f++) {
         paint(f);
-        struct wl_callback *cb = wl_surface_frame(surf);
-
-        frame_done = 0;
-        wl_callback_add_listener(cb, &cbl, NULL);
         wl_surface_attach(surf, buf, 0, 0);
         wl_surface_damage_buffer(surf, 0, 0, W, H);
         wl_surface_commit(surf);
+        wl_display_flush(dpy);
+        struct pollfd pfd = { .fd = wl_display_get_fd(dpy), .events = POLLIN };
 
-        while (!frame_done) {
+        if (poll(&pfd, 1, 30) > 0 && (pfd.revents & POLLIN)) {
             if (wl_display_dispatch(dpy) < 0) {
                 printf("wlc: %s dispatch FAIL\n", role);
                 return 1;
@@ -223,7 +210,6 @@ int main(int argc, char **argv)
             printf("wlc: %s frame %d\n", role, f);
             fflush(stdout);
         }
-        usleep(30 * 1000);
     }
     printf("wlc: %s done frames=%d\n", role, frames);
     fflush(stdout);

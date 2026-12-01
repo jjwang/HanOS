@@ -17,6 +17,9 @@
 
 #define DESK_W 800
 #define DESK_H 600
+
+static int g_desk_w = DESK_W;
+static int g_desk_h = DESK_H;
 #define MAX_SURF 16
 #define MAX_SEAT 8
 
@@ -58,7 +61,8 @@ static uint32_t g_serial = 1;
 
 static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
-static int g_bg_fd = -1;
+static uint32_t *g_desk;
+static int g_desk_fd = -1;
 static bool g_dirty;
 
 static uint32_t now_ms(void);
@@ -124,8 +128,6 @@ static void surface_free(struct wl_resource *r)
 
     if (s == NULL)
         return;
-    if (s->prev_has)
-        clear_rect(s->prev_x, s->prev_y, s->prev_w, s->prev_h);
     surface_remove(s);
     if (s->px != NULL)
         munmap(s->px, (size_t) s->w * s->h * 4);
@@ -183,8 +185,8 @@ static void place_surface(struct surface *s)
 
     s->x = 70 + slot * 190;
     s->y = 60 + (s->slot / 4) * 150;
-    s->x = clamp_i(s->x, 0, DESK_W - s->w);
-    s->y = clamp_i(s->y, 0, DESK_H - s->h);
+    s->x = clamp_i(s->x, 0, g_desk_w - s->w);
+    s->y = clamp_i(s->y, 0, g_desk_h - s->h);
     s->placed = true;
 }
 
@@ -592,10 +594,10 @@ static void bind_output(struct wl_client *c, void *data, uint32_t ver,
     if (r == NULL)
         return;
     wl_resource_set_implementation(r, &output_impl, NULL, NULL);
-    wl_output_send_geometry(r, 0, 0, DESK_W, DESK_H, WL_OUTPUT_SUBPIXEL_UNKNOWN,
+    wl_output_send_geometry(r, 0, 0, g_desk_w, g_desk_h, WL_OUTPUT_SUBPIXEL_UNKNOWN,
                             "HanOS", "fb", WL_OUTPUT_TRANSFORM_NORMAL);
     wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED,
-                        DESK_W, DESK_H, 60000);
+                        g_desk_w, g_desk_h, 60000);
     if (ver >= 2)
         wl_output_send_scale(r, 1);
     if (ver >= 4)
@@ -632,12 +634,12 @@ static void pointer_focus_event(struct surface *s)
 
 static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
-    g_ptr_x = clamp_i(g_ptr_x + dx, 0, DESK_W - 1);
-    g_ptr_y = clamp_i(g_ptr_y + dy, 0, DESK_H - 1);
+    g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
+    g_ptr_y = clamp_i(g_ptr_y + dy, 0, g_desk_h - 1);
 
     if (g_drag != NULL && (buttons & 0x1)) {
-        g_drag->x = clamp_i(g_ptr_x - g_drag_ox, 0, DESK_W - g_drag->w);
-        g_drag->y = clamp_i(g_ptr_y - g_drag_oy, 0, DESK_H - g_drag->h);
+        g_drag->x = clamp_i(g_ptr_x - g_drag_ox, 0, g_desk_w - g_drag->w);
+        g_drag->y = clamp_i(g_ptr_y - g_drag_oy, 0, g_desk_h - g_drag->h);
         g_dirty = true;
     }
 
@@ -695,47 +697,84 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     g_ptr_buttons = buttons;
 }
 
-static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h)
-{
-    if (g_bg_fd < 0 || w <= 0 || h <= 0)
-        return;
-    sys_display_present(g_bg_fd, x, y, w, h);
-}
 
 static void render(void)
 {
+    if (g_desk == NULL)
+        return;
 
-    /* Clear the old rectangle of any window that moved or changed size, then
-     * present every window in z-order. Overlapping windows cover each other,
-     * and the small per-window blits keep the frame cheap. */
+    for (size_t i = 0; i < (size_t) g_desk_w * g_desk_h; i++)
+        g_desk[i] = 0xFF202830;
+
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
-        if (s->prev_has
-            && (s->prev_x != s->x || s->prev_y != s->y
-                || s->prev_w != s->w || s->prev_h != s->h))
-            clear_rect(s->prev_x, s->prev_y, s->prev_w, s->prev_h);
-    }
-    for (int i = 0; i < g_nsurf; i++) {
-        struct surface *s = g_surf[i];
+        if (!s->has || s->px == NULL)
+            continue;
+        for (int y = 0; y < s->h; y++) {
+            int ty = s->y + y;
+            int tx = s->x, sx = 0, w = s->w;
 
-        if (s->has && s->px != NULL)
-            sys_display_present(s->fd, s->x, s->y, s->w, s->h);
+            if (ty < 0 || ty >= g_desk_h)
+                continue;
+            if (tx < 0) {
+                sx = -tx;
+                w += tx;
+                tx = 0;
+            }
+            if (tx + w > g_desk_w)
+                w = g_desk_w - tx;
+            if (w <= 0)
+                continue;
+            memcpy(&g_desk[(size_t) ty * g_desk_w + tx],
+                   &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
+        }
     }
-    for (int i = 0; i < g_nsurf; i++) {
-        struct surface *s = g_surf[i];
-
-        s->prev_x = s->x;
-        s->prev_y = s->y;
-        s->prev_w = s->w;
-        s->prev_h = s->h;
-        s->prev_has = s->has;
-    }
+    sys_display_present(g_desk_fd, 0, 0, g_desk_w, g_desk_h);
 }
 
-int main(void)
+static void query_display_size(void)
 {
-    setenv("XDG_RUNTIME_DIR", "/data", 1);
+    int64_t ep = sys_service_endpoint(9);
+
+    if (ep <= 0)
+        return;
+    int64_t rep = sys_ep_create();
+
+    if (rep < 0)
+        return;
+    int64_t rep_send = sys_handle_dup(rep);
+
+    if (rep_send < 0) {
+        sys_handle_close(rep);
+        return;
+    }
+    sys_ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = GPU_INFO;
+    m.xfer[0] = (uint64_t) rep_send;
+    m.xfer_count = 1;
+    if (sys_ipc_send(ep, &m) == 0) {
+        sys_ipc_msg_t r;
+
+        if (sys_ipc_recv_timeout(rep, &r, 1500) == 0
+            && (int64_t) r.words[0] == 0) {
+            uint32_t w = (uint32_t) r.words[1];
+            uint32_t h = (uint32_t) r.words[2];
+
+            if (w >= 64 && h >= 64) {
+                g_desk_w = (int) w;
+                g_desk_h = (int) h;
+            }
+        }
+    }
+    sys_handle_close(rep);
+}
+
+int main(int argc, char **argv)
+{
+    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
     struct wl_display *wd = wl_display_create();
 
     if (wd == NULL) {
@@ -750,27 +789,26 @@ int main(void)
         return 1;
     }
 
-    g_bg_fd = memfd_create("bg", 0);
-    if (g_bg_fd >= 0
-        && ftruncate(g_bg_fd, (size_t) DESK_W * DESK_H * 4) == 0) {
-        uint32_t *bg = mmap(0, (size_t) DESK_W * DESK_H * 4,
-                            PROT_READ | PROT_WRITE, MAP_SHARED, g_bg_fd, 0);
+    query_display_size();
+    g_ptr_x = g_desk_w / 2;
+    g_ptr_y = g_desk_h / 2;
 
-        if (bg != MAP_FAILED) {
-            for (size_t i = 0; i < (size_t) DESK_W * DESK_H; i++)
-                bg[i] = 0xFF202830;
-            munmap(bg, (size_t) DESK_W * DESK_H * 4);
-        }
-    }
+    g_desk_fd = memfd_create("desk", 0);
+    if (g_desk_fd >= 0
+        && ftruncate(g_desk_fd, (size_t) g_desk_w * g_desk_h * 4) == 0)
+        g_desk = mmap(0, (size_t) g_desk_w * g_desk_h * 4,
+                      PROT_READ | PROT_WRITE, MAP_SHARED, g_desk_fd, 0);
+    if (g_desk == MAP_FAILED)
+        g_desk = NULL;
     g_dirty = false;
 
-    unlink("/data/wl0");
+    unlink("/tmp/wl0");
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un sa;
 
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
-    strcpy(sa.sun_path, "/data/wl0");
+    strcpy(sa.sun_path, "/tmp/wl0");
     if (sfd < 0 || bind(sfd, (struct sockaddr *) &sa, sizeof(sa)) != 0
         || listen(sfd, 128) != 0) {
         printf("compositor: bind FAIL\n");
@@ -783,12 +821,14 @@ int main(void)
     comp_log("compositor: ready\n");
     fflush(stdout);
     subscribe_keys();
-    {
-        FILE *rf = fopen("/data/.wl-ready", "w");
+    if (argc >= 2) {
+        int rf = atoi(argv[1]);
 
-        if (rf != NULL) {
-            fprintf(rf, "%d", (int) getpid());
-            fclose(rf);
+        if (rf >= 0) {
+            ssize_t wr = write(rf, "R", 1);
+
+            (void) wr;
+            close(rf);
         }
     }
     for (;;) {
@@ -804,13 +844,12 @@ int main(void)
                                  (uint32_t) km.words[2]);
             }
         }
-        wl_display_flush_clients(wd);
-        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 20);
-
         if (g_dirty) {
             g_dirty = false;
             render();
         }
+        wl_display_flush_clients(wd);
+        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 8);
     }
     return 0;
 }

@@ -46,6 +46,7 @@ vec_extern(pci_device_t, pci_devices);
 static endpoint_t *gpu_ep = NULL;
 static pid_t gpu_spawner = PID_MAX;
 static bool gpu_active = false;
+static kernel_object_t *present_obj = NULL;
 static pci_device_t gpu_device;
 
 #define GPU_MGGC0           0x50
@@ -171,6 +172,10 @@ bool gpu_server_start(void)
         return true;
 
     gpu_active = false;
+    if (present_obj != NULL) {
+        object_unref(present_obj);
+        present_obj = NULL;
+    }
 
     if (!gfx_boot_device(&gpu_device)) {
         klogi("gpu: no supported Intel display device\n");
@@ -227,22 +232,37 @@ void gpu_srv_present(memobj_t * mo, int32_t x, int32_t y, int32_t w, int32_t h)
     if (!gpu_active || gpu_ep == NULL || mo == NULL)
         return;
 
-    kernel_object_t *objs[1];
-    uint32_t rights[1];
+    kernel_object_t *o = memobj_object(mo);
     ipc_msg_t m;
 
     memset(&m, 0, sizeof(m));
-    m.tag = GPU_PRESENT;
     m.words[0] = (uint64_t) (int64_t) x;
     m.words[1] = (uint64_t) (int64_t) y;
     m.words[2] = (uint64_t) (int64_t) w;
     m.words[3] = (uint64_t) (int64_t) h;
 
-    objs[0] = memobj_object(mo);
+    /* The compositor presents the same buffer every frame. Keep the first
+     * mapping in the GPU server and ask it to reuse it, instead of remapping
+     * the fixed present address each frame. */
+    if (present_obj == o) {
+        m.tag = GPU_PRESENT_REUSE;
+        ipc_send(gpu_ep, &m);
+        return;
+    }
+
+    m.tag = GPU_PRESENT;
+    kernel_object_t *objs[1];
+    uint32_t rights[1];
+
+    objs[0] = o;
     rights[0] = HANDLE_RIGHT_READ | HANDLE_RIGHT_MAP;
-    object_ref(objs[0]);
+    object_ref(o);
     ipc_send_objs(gpu_ep, &m, objs, rights, 1);
-    object_unref(objs[0]);
+
+    /* Transfer the reference to the tracker so the identity stays valid. */
+    if (present_obj != NULL)
+        object_unref(present_obj);
+    present_obj = o;
 }
 
 void gpu_cursor_move(int32_t dx, int32_t dy)

@@ -106,6 +106,13 @@ static void shadow_backoff(void)
     nanosleep(&ts, NULL);
 }
 
+static bool g_shadow_unavailable;
+
+bool pw_shadow_unavailable(void)
+{
+    return g_shadow_unavailable;
+}
+
 bool pw_shadow_get(const char *user, char *hash, size_t hash_len)
 {
     size_t ulen = strlen(user);
@@ -113,6 +120,7 @@ bool pw_shadow_get(const char *user, char *hash, size_t hash_len)
     if (hash_len == 0)
         return false;
     hash[0] = '\0';
+    g_shadow_unavailable = true;
 
     /* /data can drop a transfer right after boot while the driver recovers.
      * Retry the open instead of treating it as a missing shadow file. */
@@ -125,6 +133,7 @@ bool pw_shadow_get(const char *user, char *hash, size_t hash_len)
             shadow_backoff();
             continue;
         }
+        g_shadow_unavailable = false;
 
         while (fgets(line, sizeof(line), f) != NULL) {
             char *nl = strchr(line, '\n');

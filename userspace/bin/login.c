@@ -56,7 +56,11 @@ int main(void)
     if (!pw_shadow_get(user, hash, sizeof(hash)))
         hash[0] = '\0';
 
-    if (hash[0] == '\0') {
+    if (hash[0] == '\0' && pw_shadow_unavailable()) {
+        /* The data store holding the shadow is unavailable. Do not trap the
+         * user in the first-login password prompt; continue to the shell. */
+        printf("login: password store unavailable; continuing\n");
+    } else if (hash[0] == '\0') {
         /* First login for this user: force a password. */
         printf("Password not set for %s. Set it now.\n", user);
         char first[256];

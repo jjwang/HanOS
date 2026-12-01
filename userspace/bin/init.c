@@ -26,6 +26,7 @@
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <sysfunc.h>
 
@@ -34,20 +35,6 @@ static bool shell_file(const char *path)
     struct stat st;
 
     return stat(path, &st) == 0 && !S_ISDIR(st.st_mode);
-}
-
-static bool comp_ready(int32_t pid)
-{
-    FILE *f = fopen("/data/.wl-ready", "r");
-    char b[32];
-    int32_t v = -1;
-
-    if (f == NULL)
-        return false;
-    if (fgets(b, sizeof(b), f) != NULL)
-        v = (int32_t) atoi(b);
-    fclose(f);
-    return v == pid;
 }
 
 static const char *shell_path(const char **name)
@@ -98,58 +85,52 @@ int32_t main(void)
 {
     int32_t pid, wpid;
 
-    /* On a ports image, start the Wayland compositor once the data partition
-     * (and its shared libraries) is mounted, then wait until it reports ready
-     * before starting the login shell. Library loading and GPU set-up load the
-     * system heavily; starting the shell first drops and delays keystrokes
-     * typed at the login prompt. */
-    bool comp_started = false;
-    int32_t comp_pid = -1;
+    /* Start the compositor from the initrd. The kernel loads /bin from the
+     * initrd directly, so this runs before the VFS server or /data is ready;
+     * do not gate it on a stat(), which is false until the VFS is up and made
+     * init skip the compositor entirely. On a plain image the file is absent
+     * and the child just exits. */
+    {
+        int pfd[2];
 
-    if (shell_file("/etc/ports-image")) {
-        struct timespec delay = { 0, 10 * 1000 * 1000 };
-
-        for (int i = 0; i < 600; i++) {
-            if (shell_file("/data/bin/compositor"))
-                break;
-            nanosleep(&delay, NULL);
-        }
-        if (shell_file("/data/bin/compositor")) {
+        if (pipe(pfd) == 0) {
             int32_t cpid = sys_fork();
 
             if (cpid == 0) {
-                char *av[2] = { "/data/bin/compositor", NULL };
-                int lfd = open("/data/compositor.log",
-                               O_WRONLY | O_CREAT | O_APPEND, 0644);
+                char fdbuf[16];
 
-                /* Keep the console and login prompt clean; compositor
-                 * messages go to its log file. */
+                close(pfd[0]);
+                snprintf(fdbuf, sizeof(fdbuf), "%d", pfd[1]);
+                int lfd = open("/dev/null", O_WRONLY);
+
                 if (lfd >= 0) {
                     dup2(lfd, 1);
                     dup2(lfd, 2);
                     if (lfd > 2)
                         close(lfd);
                 }
-                sys_exec("/data/bin/compositor", av);
+                char *av[3] = { "/bin/compositor", fdbuf, NULL };
+
+                sys_exec("/bin/compositor", av);
                 sys_exit(1);
             } else if (cpid > 0) {
-                comp_started = true;
-                comp_pid = cpid;
+                /* Show the login prompt only after the compositor signals
+                 * that its display and socket are up. poll() only bounds a
+                 * failed compositor; the normal path returns on the byte. */
+                struct pollfd pr = {.fd = pfd[0], .events = POLLIN };
+                char c = 0;
+
+                close(pfd[1]);
+                if (poll(&pr, 1, 10000) > 0)
+                    (void) read(pfd[0], &c, 1);
+                close(pfd[0]);
+            } else {
+                close(pfd[0]);
+                close(pfd[1]);
             }
         }
     }
 
-    if (comp_started && comp_pid > 0) {
-        /* Wait until the compositor confirms it is up before showing the login
-         * prompt, so keystrokes do not land during its heavy start-up. */
-        struct timespec delay = { 0, 10 * 1000 * 1000 };
-
-        for (int i = 0; i < 1000; i++) {
-            if (comp_ready(comp_pid))
-                break;
-            nanosleep(&delay, NULL);
-        }
-    }
 
     /* Loop to start shell program */
     for (;;) {

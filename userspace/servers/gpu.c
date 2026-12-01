@@ -65,7 +65,7 @@ static gfx_fb_t desktop_sprite;
 
 /* Last surface the compositor asked to present. It is re-stamped onto the
  * console sprite every frame so the terminal redraw does not erase it. */
-#define WINDOW_MAX 512
+#define WINDOW_MAX 1600
 static gfx_fb_t window_sprite;
 static bool window_active;
 static int32_t window_x, window_y, window_w, window_h;
@@ -617,18 +617,17 @@ static void gpu_window_compose(void)
     gpu_flush(dst + (uint64_t) window_y * dstride, (uint64_t) ch * dstride);
 }
 
-static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
-                             int32_t h)
+static int64_t present_keep = 0;
+static bool present_mapped;
+
+/* Copy the currently mapped present buffer into the window sprite. */
+static void gpu_present_copy(int32_t x, int32_t y, int32_t w, int32_t h)
 {
-    if (!desktop_active || w <= 0 || h <= 0 || x < 0 || y < 0)
+    if (!desktop_active || !present_mapped || w <= 0 || h <= 0 || x < 0 || y < 0)
         return;
     if (window_sprite.mem_handle <= 0
         && !gpu_fb_alloc(WINDOW_MAX, WINDOW_MAX, &window_sprite))
         return;
-    if (sys_mem_map(memh, GPU_PRESENT_VADDR, 3) != 0) {
-        kloge("gpu: present map failed\n");
-        return;
-    }
     const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
     uint8_t *dst = (uint8_t *) window_sprite.obj.cpu_addr;
     int32_t cw = w > WINDOW_MAX ? WINDOW_MAX : w;
@@ -638,7 +637,6 @@ static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
         memcpy(dst + (uint64_t) r * window_sprite.stride,
                src + (uint64_t) r * (uint64_t) w * 4, (uint64_t) cw * 4);
     gpu_flush(dst, (uint64_t) ch * window_sprite.stride);
-    sys_mem_unmap(memh, GPU_PRESENT_VADDR);
 
     window_x = x;
     window_y = y;
@@ -646,7 +644,44 @@ static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
     window_h = ch;
     window_active = true;
     gpu_window_compose();
-    klogi("gpu: present %dx%d at %d,%d\n", cw, ch, x, y);
+    {
+        static int shown;
+
+        if (shown < 8) {
+            shown++;
+            klogi("gpu: present %dx%d at %d,%d\n", cw, ch, x, y);
+        }
+    }
+}
+
+/* A new buffer: map it and keep the mapping for reuse. */
+static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
+                             int32_t h)
+{
+    if (!desktop_active || w <= 0 || h <= 0 || x < 0 || y < 0)
+        return;
+    if (window_sprite.mem_handle <= 0
+        && !gpu_fb_alloc(WINDOW_MAX, WINDOW_MAX, &window_sprite))
+        return;
+    if (present_mapped) {
+        sys_mem_unmap(present_keep, GPU_PRESENT_VADDR);
+        sys_handle_close(present_keep);
+        present_mapped = false;
+        present_keep = 0;
+    }
+    if (sys_mem_map(memh, GPU_PRESENT_VADDR, 3) != 0) {
+        kloge("gpu: present map failed\n");
+        return;
+    }
+    int64_t keep = sys_handle_dup(memh);
+
+    if (keep < 0) {
+        sys_mem_unmap(memh, GPU_PRESENT_VADDR);
+        return;
+    }
+    present_keep = keep;
+    present_mapped = true;
+    gpu_present_copy(x, y, w, h);
 }
 
 static void gpu_serve(sys_ipc_msg_t *m)
@@ -664,6 +699,11 @@ static void gpu_serve(sys_ipc_msg_t *m)
             sys_handle_close((int64_t) m->xfer[0]);
         return;
     }
+    if (m->tag == GPU_PRESENT_REUSE) {
+        gpu_present_copy((int32_t) m->words[0], (int32_t) m->words[1],
+                         (int32_t) m->words[2], (int32_t) m->words[3]);
+        return;
+    }
     if (m->tag == GPU_CURSOR_MOVE) {
         skl_cursor_move((int32_t)(int64_t)m->words[0],
                         (int32_t)(int64_t)m->words[1]);
@@ -671,6 +711,21 @@ static void gpu_serve(sys_ipc_msg_t *m)
     }
     if (m->tag == GPU_CONSOLE_SURFACE) {
         gpu_console_reply(m, &rep);
+        return;
+    }
+    if (m->tag == GPU_INFO) {
+        /* Report the composited desktop (the console sprite) size: the
+         * compositor draws into this sprite and the cursor is centred here. */
+        uint32_t iw = desktop_active ? desktop_sprite.width : gpu_primary.width;
+        uint32_t ih = desktop_active ? desktop_sprite.height : gpu_primary.height;
+
+        rep.words[0] = 0;
+        rep.words[1] = iw;
+        rep.words[2] = ih;
+        if (m->xfer[0] != 0) {
+            sys_ipc_send((int64_t) m->xfer[0], &rep);
+            sys_handle_close((int64_t) m->xfer[0]);
+        }
         return;
     }
 }
