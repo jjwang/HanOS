@@ -10,6 +10,7 @@ LOG=${2:-/tmp/hanos-wl.log}
 MON=${3:-/tmp/hanos-wl.mon}
 QMP=${4:-/tmp/hanos-wl.qmp}
 SER=${5:-/tmp/hanos-wl.ser}
+SHOT=${6:-/tmp/hanos-wl.ppm}
 WAIT_BOOT=${WAIT_BOOT:-150}
 WAIT_TEST=${WAIT_TEST:-600}
 
@@ -82,13 +83,13 @@ bridge=$!
 drive_pointer() {
     i=0
     while [ "$i" -lt 240 ]; do
-        if grep -aq 'wlc: A ready' "$LOG" 2>/dev/null \
-            && grep -aq 'wlc: B ready' "$LOG" 2>/dev/null; then
+        if grep -aq 'wlc: A frame 25' "$LOG" 2>/dev/null \
+            && grep -aq 'wlc: B frame 25' "$LOG" 2>/dev/null; then
             break
         fi
         sleep 0.5; i=$((i + 1))
     done
-    python3 - "$MON" <<'PY2'
+    python3 - "$MON" "$SHOT" <<'PY2'
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX)
 for _ in range(60):
@@ -96,6 +97,8 @@ for _ in range(60):
         s.connect(sys.argv[1]); break
     except OSError:
         time.sleep(0.25)
+time.sleep(1.0)
+s.sendall(("screendump %s\n" % sys.argv[2]).encode()); time.sleep(0.8)
 def cmd(line, wait=0.35):
     s.sendall((line + "\n").encode()); time.sleep(wait)
 # Pointer starts at the desk centre (400,300). A sits at 70,60 (160x120).
@@ -175,6 +178,42 @@ if [ -n "$errors" ]; then
     printf '%s\n' "$errors" >&2
     status=1
 fi
+
+if python3 - "$SHOT" <<'PY3'
+import sys
+try:
+    d = open(sys.argv[1], "rb").read()
+except OSError:
+    raise SystemExit("no screendump")
+i = 0
+def tok():
+    global i
+    while i < len(d) and d[i:i+1].isspace(): i += 1
+    j = i
+    while j < len(d) and not d[j:j+1].isspace(): j += 1
+    t = d[i:j]; i = j; return t
+if d[0:2] != b"P6":
+    raise SystemExit("not P6")
+tok(); W = int(tok()); H = int(tok()); tok(); i += 1
+def px(X, Y):
+    k = i + (Y*W+X)*3
+    return (d[k], d[k+1], d[k+2])
+def cnt(x0, y0, x1, y1, p):
+    n = 0
+    for Y in range(y0, min(y1,H)):
+        for X in range(x0, min(x1,W)):
+            if p(px(X,Y)): n += 1
+    return n
+blue = cnt(74, 64, 226, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
+green = cnt(264, 64, 436, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
+gray = cnt(0, 0, W, H, lambda c: (abs(c[0]-32)+abs(c[1]-40)+abs(c[2]-48) < 24))
+frac = gray/float(W*H)
+ok = blue > 200 and green > 200 and frac < 0.10
+print("visual: %dx%d blue=%d green=%d grayfrac=%.3f %s" % (W,H,blue,green,frac,"ok" if ok else "FAIL"))
+raise SystemExit(0 if ok else 1)
+PY3
+then :
+else echo "wl: visual check failed" >&2; status=1; fi
 
 if [ "$status" -ne 0 ]; then
     tail -50 "$LOG" >&2

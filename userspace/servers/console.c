@@ -184,6 +184,8 @@ static void flush(void)
                         (uint64_t) (ry1 - ry0 + 1) * fb_pitch);
         }
     }
+    /* Publish the background (plus the compositor window) to the screen. */
+    sys_display_commit();
 }
 
 static void putpixel(uint32_t x, uint32_t y, uint32_t c)

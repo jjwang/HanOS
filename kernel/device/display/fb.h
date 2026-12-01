@@ -53,6 +53,8 @@ typedef struct {
 
     uint8_t *backbuffer;
     uint32_t backbuffer_len;
+    uint8_t *bg;                /* console background buffer (composited) */
+    uint64_t bg_phys;
     uint32_t width;
     uint32_t height;
     uint32_t pitch;

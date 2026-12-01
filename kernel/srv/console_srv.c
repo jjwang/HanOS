@@ -65,9 +65,23 @@ static void console_spawn_attach(process_t * tc)
         return;
     }
 
-    vmm_map(tc->addrspace, CONSOLE_FB_VADDR, VIRT_TO_PHYS((uint64_t) fb->addr),
-            NUM_PAGES(console_fb_size),
-            VMM_FLAGS_FB_WC | VMM_FLAG_USER);
+    /* The console draws into a background buffer; the kernel composites it
+     * with the compositor's windows into the real framebuffer, so a console
+     * repaint cannot cover a window. */
+    if (fb->bg == NULL) {
+        uint64_t np = NUM_PAGES(console_fb_size);
+        uint64_t phys = pmm_get(np, 0, __func__, __LINE__);
+
+        if (phys == 0) {
+            klogw("console: could not allocate the background buffer\n");
+            return;
+        }
+        fb->bg_phys = phys;
+        fb->bg = (uint8_t *) PHYS_TO_VIRT(phys);
+        memset(fb->bg, 0, console_fb_size);
+    }
+    vmm_map(tc->addrspace, CONSOLE_FB_VADDR, fb->bg_phys,
+            NUM_PAGES(console_fb_size), VMM_FLAGS_FB_WC | VMM_FLAG_USER);
 
     handle_t h = handle_alloc(&tc->handles, endpoint_object(console_in_ep),
                               HANDLE_RIGHT_RECV);

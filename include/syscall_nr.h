@@ -173,6 +173,7 @@
 #define SYSCALL_RESOLVE         0x470
 #define SYSCALL_POLL_WAKE       0x471
 #define SYSCALL_DISPLAY_PRESENT 0x468
+#define SYSCALL_DISPLAY_COMMIT  0x46A
 #define SYSCALL_SERVICE_ENDPOINT 0x469
 
 /* Size of syscall_funcs, used by the entry stub for the bounds check. */

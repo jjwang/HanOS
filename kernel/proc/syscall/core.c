@@ -4350,6 +4350,72 @@ int64_t k_epoll_wait(int32_t epfd, void *uevents, int32_t maxevents,
 
 /* Present a memfd canvas to the display. With an Intel display the request
  * would go to the GPU server; with none, blit into the firmware framebuffer. */
+static kernel_object_t *disp_win_obj;
+static memobj_t *disp_win_mo;
+static int64_t disp_x, disp_y, disp_w, disp_h;
+
+/* Compose the console background and the last presented window into the real
+ * framebuffer. The console draws into fb->bg, so a console repaint never
+ * covers the window: every commit rebuilds background + window on top. */
+int64_t k_display_commit(void)
+{
+    if (gpu_server_active())
+        return 0;               /* GPU path composites in the GPU server */
+
+    fb_info_t *fb = fb_get();
+
+    if (fb == NULL || fb->addr == NULL || fb->bg == NULL || fb->pitch == 0) {
+        cpu_set_errno(EINVAL);
+        return -1;
+    }
+
+    uint64_t pitch = fb->pitch, fw = fb->width, fh = fb->height;
+
+    for (uint64_t r = 0; r < fh; r++)
+        memcpy(fb->addr + r * pitch, fb->bg + r * pitch, (size_t) fw * 4);
+
+    if (disp_win_mo != NULL) {
+        int64_t x0 = disp_x < 0 ? 0 : disp_x;
+        int64_t y0 = disp_y < 0 ? 0 : disp_y;
+        int64_t x1 = disp_x + disp_w;
+        int64_t y1 = disp_y + disp_h;
+
+        if (x1 > (int64_t) fw)
+            x1 = (int64_t) fw;
+        if (y1 > (int64_t) fh)
+            y1 = (int64_t) fh;
+        int64_t cw = x1 - x0, ch = y1 - y0;
+
+        if (cw > 0 && ch > 0) {
+            uint8_t *row = kmalloc((uint64_t) disp_w * 4);
+
+            if (row != NULL) {
+                for (int64_t r = 0; r < ch; r++) {
+                    uint64_t soff = (uint64_t) ((y0 - disp_y) + r)
+                        * (uint64_t) disp_w * 4
+                        + (uint64_t) (x0 - disp_x) * 4;
+
+                    memobj_copy_out(disp_win_mo, row, (uint64_t) cw * 4, soff);
+                    uint32_t *dst = (uint32_t *) (fb->addr
+                                                   + (uint64_t) (y0 + r) * pitch
+                                                   + (uint64_t) x0 * 4);
+                    const uint32_t *src = (const uint32_t *) row;
+
+                    for (int64_t c = 0; c < cw; c++) {
+                        uint32_t v = src[c];
+
+                        if ((v >> 24) != 0)
+                            dst[c] = v;
+                    }
+                }
+                kmfree(row);
+            }
+        }
+    }
+    cpu_set_errno(0);
+    return 0;
+}
+
 int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
                           int64_t h)
 {
@@ -4378,49 +4444,20 @@ int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
         return 0;
     }
 
-    fb_info_t *fb = fb_get();
+    /* Store the presented window and compose background + window to the real
+     * framebuffer. The console draws into fb->bg so it never covers it. */
+    kernel_object_t *o = memobj_object(mf->mo);
 
-    if (fb == NULL || fb->addr == NULL) {
-        cpu_set_errno(EINVAL);
-        return -1;
-    }
-
-    uint64_t fw = fb->width, fh = fb->height;
-    uint64_t src_stride = (uint64_t) w * 4;
-
-    if ((uint64_t) x + (uint64_t) w > fw)
-        w = (int64_t) fw - x;
-    if ((uint64_t) y + (uint64_t) h > fh)
-        h = (int64_t) fh - y;
-    if (w <= 0 || h <= 0) {
-        cpu_set_errno(EINVAL);
-        return -1;
-    }
-
-    uint8_t *base = fb->addr;
-    uint32_t src_first = 0;
-
-    (void) memobj_copy_out(mf->mo, &src_first, sizeof(src_first), 0);
-
-    for (int64_t r = 0; r < h; r++) {
-        uint8_t *dst = base + (uint64_t) (y + r) * fb->pitch
-            + (uint64_t) x * 4;
-
-        memobj_copy_out(mf->mo, dst, (uint64_t) w * 4,
-                        (uint64_t) r * src_stride);
-    }
-    fb_refresh(fb);
-
-    uint32_t fb_first = *(uint32_t *) (base + (uint64_t) y * fb->pitch
-                                       + (uint64_t) x * 4);
-
-    static int shown;
-    if (shown < 4) {
-        shown++;
-        klogi("display: present %ldx%ld at %ld,%ld src 0x%08x fb 0x%08x\n",
-              w, h, x, y, src_first, fb_first);
-    }
-    return 0;
+    object_ref(o);
+    if (disp_win_obj != NULL)
+        object_unref(disp_win_obj);
+    disp_win_obj = o;
+    disp_win_mo = mf->mo;
+    disp_x = x;
+    disp_y = y;
+    disp_w = w;
+    disp_h = h;
+    return k_display_commit();
 }
 
 int64_t k_epoll_pwait(int32_t epfd, void *uevents, int32_t maxevents,
@@ -4578,6 +4615,7 @@ syscall_ptr_t syscall_funcs[SYSCALL_TABLE_SIZE] = {
     [SYSCALL_POLL_WAKE] = (syscall_ptr_t) k_poll_wake,
 
     [SYSCALL_DISPLAY_PRESENT] = (syscall_ptr_t) k_display_present,
+    [SYSCALL_DISPLAY_COMMIT] = (syscall_ptr_t) k_display_commit,
     [SYSCALL_SERVICE_ENDPOINT] = (syscall_ptr_t) k_service_endpoint,
     [SYSCALL_GETRANDOM] = (syscall_ptr_t) k_getentropy,
     [SYSCALL_DEBUGLOG] = (syscall_ptr_t) k_debug_log,

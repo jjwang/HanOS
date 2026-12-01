@@ -703,8 +703,10 @@ static void render(void)
     if (g_desk == NULL)
         return;
 
+    /* Transparent background: the overlay paths skip alpha 0, so the console
+     * (terminal and rain) stays visible behind the windows. */
     for (size_t i = 0; i < (size_t) g_desk_w * g_desk_h; i++)
-        g_desk[i] = 0xFF202830;
+        g_desk[i] = 0x00000000;
 
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
@@ -737,39 +739,51 @@ static void query_display_size(void)
 {
     int64_t ep = sys_service_endpoint(9);
 
-    if (ep <= 0)
-        return;
-    int64_t rep = sys_ep_create();
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (ep <= 0)
+            ep = sys_service_endpoint(9);
+        if (ep <= 0)
+            break;
 
-    if (rep < 0)
-        return;
-    int64_t rep_send = sys_handle_dup(rep);
+        int64_t rep = sys_ep_create();
 
-    if (rep_send < 0) {
-        sys_handle_close(rep);
-        return;
-    }
-    sys_ipc_msg_t m;
+        if (rep < 0)
+            break;
+        int64_t rep_send = sys_handle_dup(rep);
 
-    memset(&m, 0, sizeof(m));
-    m.tag = GPU_INFO;
-    m.xfer[0] = (uint64_t) rep_send;
-    m.xfer_count = 1;
-    if (sys_ipc_send(ep, &m) == 0) {
-        sys_ipc_msg_t r;
+        if (rep_send < 0) {
+            sys_handle_close(rep);
+            break;
+        }
+        sys_ipc_msg_t m;
 
-        if (sys_ipc_recv_timeout(rep, &r, 1500) == 0
-            && (int64_t) r.words[0] == 0) {
-            uint32_t w = (uint32_t) r.words[1];
-            uint32_t h = (uint32_t) r.words[2];
+        memset(&m, 0, sizeof(m));
+        m.tag = GPU_INFO;
+        m.xfer[0] = (uint64_t) rep_send;
+        m.xfer_count = 1;
+        if (sys_ipc_send(ep, &m) == 0) {
+            sys_ipc_msg_t r;
 
-            if (w >= 64 && h >= 64) {
-                g_desk_w = (int) w;
-                g_desk_h = (int) h;
+            if (sys_ipc_recv_timeout(rep, &r, 500) == 0
+                && (int64_t) r.words[0] == 0) {
+                uint32_t w = (uint32_t) r.words[1];
+                uint32_t h = (uint32_t) r.words[2];
+
+                if (w >= 64 && h >= 64) {
+                    g_desk_w = (int) w;
+                    g_desk_h = (int) h;
+                    comp_log("compositor: desk %ux%u\n", w, h);
+                    sys_handle_close(rep);
+                    return;
+                }
             }
         }
+        sys_handle_close(rep);
+        struct timespec d = { 0, 100 * 1000 * 1000 };
+        nanosleep(&d, NULL);
     }
-    sys_handle_close(rep);
+    comp_log("compositor: desk query failed, fallback %dx%d\n", g_desk_w,
+             g_desk_h);
 }
 
 int main(int argc, char **argv)

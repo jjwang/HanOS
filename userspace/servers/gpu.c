@@ -610,10 +610,20 @@ static void gpu_window_compose(void)
         ch = (int32_t) desktop_sprite.height - window_y;
     if (cw <= 0 || ch <= 0)
         return;
-    for (int32_t r = 0; r < ch; r++)
-        memcpy(dst + (uint64_t) (window_y + r) * dstride
-               + (uint64_t) window_x * 4, src + (uint64_t) r * sstride,
-               (uint64_t) cw * 4);
+    /* Overlay only the opaque window pixels; transparent pixels leave the
+     * console sprite (terminal and rain) untouched. */
+    for (int32_t r = 0; r < ch; r++) {
+        uint32_t *d = (uint32_t *) (dst + (uint64_t) (window_y + r) * dstride
+                                    + (uint64_t) window_x * 4);
+        const uint32_t *s = (const uint32_t *) (src + (uint64_t) r * sstride);
+
+        for (int32_t c = 0; c < cw; c++) {
+            uint32_t v = s[c];
+
+            if ((v >> 24) != 0)
+                d[c] = v;
+        }
+    }
     gpu_flush(dst + (uint64_t) window_y * dstride, (uint64_t) ch * dstride);
 }
 
