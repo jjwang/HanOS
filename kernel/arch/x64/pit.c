@@ -23,6 +23,7 @@
 #include <arch/x64/idt.h>
 #include <arch/x64/cmos.h>
 #include <arch/x64/isr_base.h>
+#include <ipc/irq.h>
 #include <lib/spinlock.h>
 #include <lib/klog.h>
 
@@ -33,6 +34,21 @@ static volatile uint64_t pit_ticks = 0;
 static void pit_callback()
 {
     pit_ticks++;
+
+
+    /* Drain the PS/2 keyboard every tick. IRQ1 can be missed for the first
+     * byte (edge lost while interrupts were off at startup); the 8042 holds
+     * only one byte, so the following break code would overwrite the make and
+     * lose the key. This reliable 1 kHz drain reads the make in time and hands
+     * it to the input server as an IRQ1 notification. Aux (mouse) bytes are
+     * left for the input server. */
+    for (;;) {
+        uint8_t st = port_inb(0x64);
+
+        if (!(st & 0x01) || (st & 0x20))
+            break;
+        irq_deliver_data(1, (uint64_t) port_inb(0x60));
+    }
 }
 
 uint64_t pit_get_ticks(void)

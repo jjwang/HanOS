@@ -19,6 +19,7 @@
  **-----------------------------------------------------------------------------
  */
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #include <bootinfo.h>
@@ -432,17 +433,13 @@ static void ps2_drain(uint64_t key_ep)
         if (status < 0 || !(status & 0x01))
             break;
 
+        if (!((uint8_t) status & 0x20))
+            break;              /* keyboard: read by the kernel PIT tick */
+
         int64_t code = sys_ioport_access(0, PORT_DATA, 1, 0);
         if (code < 0)
             break;
-
-        if ((uint8_t) status & 0x20) {
-            /* Auxiliary (mouse) data. */
-            mouse_byte(key_ep, (uint8_t) code);
-            continue;
-        }
-
-        ps2_byte(key_ep, (uint8_t) code);
+        mouse_byte(key_ep, (uint8_t) code);
     }
 }
 
@@ -514,7 +511,7 @@ int32_t main(void)
     for (;;) {
         /* Wake on an interrupt, or early enough to emit the next repeat or
          * notice that the keyboard stopped its own repeats. */
-        long timeout = 10;
+        long timeout = 2;
 
         if (repeat_id >= 0) {
             long rem = repeat_next - now_ms();
@@ -527,14 +524,21 @@ int32_t main(void)
             }
             timeout = (rem > 0) ? rem : 0;
         }
-        if (timeout > 10)
-            timeout = 10;
+        if (timeout > 2)
+            timeout = 2;
 
         sys_ipc_msg_t m;
         int32_t r = sys_ipc_recv_timeout((int64_t) bi.irq_ep, &m, timeout);
 
-        if (r == 0 && m.tag == IRQ_NOTIFY_TAG && m.words[1] != 0)
-            ps2_byte(bi.key_ep, (uint8_t) m.words[1]);
+        /* Consume the whole IRQ queue each wake. Handling one message per
+         * wake lets a burst of serial/mouse notices fill the endpoint so the
+         * kernel drops a keyboard notification (ipc_send returns -1 when the
+         * queue is full), losing a key. */
+        for (int32_t k = 0; k < 64 && r == 0; k++) {
+            if (m.tag == IRQ_NOTIFY_TAG && m.words[1] != 0)
+                ps2_byte(bi.key_ep, (uint8_t) m.words[1]);
+            r = sys_ipc_recv_timeout((int64_t) bi.irq_ep, &m, 0);
+        }
 
         /* Poll as well as take interrupts: the i8042 edge can be lost when a
          * byte arrives after the kernel has already read the status port. */
