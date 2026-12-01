@@ -76,6 +76,7 @@ static uint32_t rows;
 static uint32_t term_x;         /* top-left pixel of the terminal grid */
 static uint32_t term_y;
 static bool console_desktop;
+static int64_t gpu_msg_ep;
 static bool gen9;             /* Skylake Gen9 software-alpha sprite */
 static uint64_t status_last_sec;
 
@@ -184,8 +185,18 @@ static void flush(void)
                         (uint64_t) (ry1 - ry0 + 1) * fb_pitch);
         }
     }
-    /* Publish the background (plus the compositor window) to the screen. */
-    sys_display_commit();
+    /* Publish the background. On the GPU the server recomposes its scan-out
+     * from this background buffer and the window layer; on the framebuffer
+     * the kernel composites the background with the last presented window. */
+    if (console_desktop && gpu_msg_ep > 0) {
+        sys_ipc_msg_t fm;
+
+        memset(&fm, 0, sizeof(fm));
+        fm.tag = GPU_CONSOLE_FLUSH;
+        sys_ipc_send(gpu_msg_ep, &fm);
+    } else {
+        sys_display_commit();
+    }
 }
 
 static void putpixel(uint32_t x, uint32_t y, uint32_t c)
@@ -775,6 +786,7 @@ static bool gpu_console_surface(const bootinfo_t *bi)
                         fb_h = (uint32_t)r.words[2];
                         fb_pitch = (uint32_t)r.words[3];
                         console_desktop = r.words[4] != 0;
+                        gpu_msg_ep = ep;
                         clog("console: surface ok desktop=%d %ux%u after %d\n",
                              (int)console_desktop, (unsigned)fb_w,
                              (unsigned)fb_h, attempt);

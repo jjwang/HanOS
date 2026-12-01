@@ -139,6 +139,7 @@
 #define GPU_PRESENT         0xC2   /* words[0..3]=x,y,w,h; xfer memobj ARGB */
 #define GPU_INFO            0xC3   /* out: words[1]=width, words[2]=height */
 #define GPU_PRESENT_REUSE   0xC4   /* words[0..3]=x,y,w,h; reuse the kept mapping */
+#define GPU_CONSOLE_FLUSH   0xC5   /* the console redrew its background buffer */
 
 /* MM server (SVC_MM). The allocator stays in the kernel; the server answers
  * meminfo from a read-only stats primitive. */

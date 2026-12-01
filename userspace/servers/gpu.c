@@ -69,6 +69,10 @@ static gfx_fb_t desktop_sprite;
 static gfx_fb_t window_sprite;
 static bool window_active;
 static int32_t window_x, window_y, window_w, window_h;
+/* The console draws into this background buffer; the GPU composes it with the
+ * window layer into desktop_sprite, which the display scans out. */
+static gfx_fb_t console_bg;
+static bool desktop_dirty;
 
 static uint32_t desktop_period;
 static uint32_t desktop_scroll;
@@ -560,7 +564,20 @@ static void gpu_desktop_tick(void)
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
 {
-    gfx_fb_t *src = desktop_active ? &desktop_sprite : &gpu_primary;
+    gfx_fb_t *src;
+
+    if (desktop_active) {
+        /* Hand the console its own background buffer. The GPU keeps composing
+         * it with the window layer, so a console repaint cannot cover a
+         * window and the scanned-out sprite is rebuilt from stable sources. */
+        if (console_bg.mem_handle <= 0)
+            gpu_fb_alloc(desktop_sprite.width, desktop_sprite.height,
+                         &console_bg);
+        src = console_bg.mem_handle > 0 ? &console_bg : &desktop_sprite;
+        desktop_dirty = true;
+    } else {
+        src = &gpu_primary;
+    }
 
     if (src->mem_handle <= 0) {
         rep->words[0] = (uint64_t)(int64_t)-1;
@@ -593,38 +610,60 @@ static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
 
 /* Restamp the remembered surface over the console sprite. The terminal writes
  * the same surface on every output burst, so this runs once per frame. */
-static void gpu_window_compose(void)
+static void gpu_compose_desktop(void)
 {
-    if (!window_active || !desktop_active || window_sprite.mem_handle <= 0)
+    if (!desktop_active)
         return;
 
     uint8_t *dst = (uint8_t *) desktop_sprite.obj.cpu_addr;
-    const uint8_t *src = (const uint8_t *) window_sprite.obj.cpu_addr;
     uint64_t dstride = desktop_sprite.stride;
-    uint64_t sstride = window_sprite.stride;
-    int32_t cw = window_w, ch = window_h;
 
-    if ((uint32_t) (window_x + cw) > desktop_sprite.width)
-        cw = (int32_t) desktop_sprite.width - window_x;
-    if ((uint32_t) (window_y + ch) > desktop_sprite.height)
-        ch = (int32_t) desktop_sprite.height - window_y;
-    if (cw <= 0 || ch <= 0)
-        return;
-    /* Overlay only the opaque window pixels; transparent pixels leave the
-     * console sprite (terminal and rain) untouched. */
-    for (int32_t r = 0; r < ch; r++) {
-        uint32_t *d = (uint32_t *) (dst + (uint64_t) (window_y + r) * dstride
-                                    + (uint64_t) window_x * 4);
-        const uint32_t *s = (const uint32_t *) (src + (uint64_t) r * sstride);
+    /* Rebuild the scan-out from the console background first. The console
+     * never writes this buffer, so a repaint is picked up here instead of
+     * being painted straight over the windows. */
+    if (console_bg.mem_handle > 0) {
+        const uint8_t *bg = (const uint8_t *) console_bg.obj.cpu_addr;
+        uint32_t rows = console_bg.height < desktop_sprite.height
+            ? console_bg.height : desktop_sprite.height;
 
-        for (int32_t c = 0; c < cw; c++) {
-            uint32_t v = s[c];
-
-            if ((v >> 24) != 0)
-                d[c] = v;
-        }
+        for (uint32_t r = 0; r < rows; r++)
+            memcpy(dst + (uint64_t) r * dstride,
+                   bg + (uint64_t) r * console_bg.stride, dstride);
+        gpu_flush(dst, (uint64_t) rows * dstride);
     }
-    gpu_flush(dst + (uint64_t) window_y * dstride, (uint64_t) ch * dstride);
+
+    if (window_active && window_sprite.mem_handle > 0) {
+        const uint8_t *src = (const uint8_t *) window_sprite.obj.cpu_addr;
+        uint64_t sstride = window_sprite.stride;
+        int32_t cw = window_w, ch = window_h;
+
+        if ((uint32_t) (window_x + cw) > desktop_sprite.width)
+            cw = (int32_t) desktop_sprite.width - window_x;
+        if ((uint32_t) (window_y + ch) > desktop_sprite.height)
+            ch = (int32_t) desktop_sprite.height - window_y;
+        /* Overlay only the opaque window pixels; transparent pixels keep the
+         * console background (terminal and rain) visible. */
+        for (int32_t r = 0; r < ch && cw > 0; r++) {
+            uint32_t *d = (uint32_t *) (dst
+                                        + (uint64_t) (window_y + r) * dstride
+                                        + (uint64_t) window_x * 4);
+            const uint32_t *s = (const uint32_t *) (src
+                                                   + (uint64_t) r * sstride);
+
+            for (int32_t c = 0; c < cw; c++) {
+                uint32_t v = s[c];
+
+                if ((v >> 24) != 0)
+                    d[c] = v;
+            }
+        }
+        if (cw > 0 && ch > 0)
+            gpu_flush(dst + (uint64_t) window_y * dstride,
+                      (uint64_t) ch * dstride);
+    }
+
+    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+             (uint32_t)desktop_sprite.obj.gfx_addr);
 }
 
 static int64_t present_keep = 0;
@@ -653,7 +692,7 @@ static void gpu_present_copy(int32_t x, int32_t y, int32_t w, int32_t h)
     window_w = cw;
     window_h = ch;
     window_active = true;
-    gpu_window_compose();
+    gpu_compose_desktop();
     {
         static int shown;
 
@@ -712,6 +751,13 @@ static void gpu_serve(sys_ipc_msg_t *m)
     if (m->tag == GPU_PRESENT_REUSE) {
         gpu_present_copy((int32_t) m->words[0], (int32_t) m->words[1],
                          (int32_t) m->words[2], (int32_t) m->words[3]);
+        return;
+    }
+    if (m->tag == GPU_CONSOLE_FLUSH) {
+        /* The console redrew its background buffer; rebuild the scan-out
+         * with the window layer back on top. */
+        gpu_compose_desktop();
+        desktop_dirty = false;
         return;
     }
     if (m->tag == GPU_CURSOR_MOVE) {
@@ -791,6 +837,9 @@ int main(void)
         if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 8) == 0)
             gpu_serve(&m);
         gpu_desktop_tick();
-        gpu_window_compose();
+        if (desktop_dirty) {
+            gpu_compose_desktop();
+            desktop_dirty = false;
+        }
     }
 }
