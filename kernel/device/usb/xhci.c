@@ -86,6 +86,8 @@
 #define RING_NUM            256
 #define EVT_NUM             256
 #define XHCI_TIMEOUT_MS     500
+#define CC_SHORT_PACKET     13
+#define MSC_DATA_TIMEOUT_MS 2000
 
 /**
  * @brief xHCI transfer request block (TRB)
@@ -269,6 +271,7 @@ static volatile bool usb_bringup_done;
  * single locked drain serves both. */
 static spinlock_t evt_lock;
 static volatile uint32_t msc_evt_seen;
+static volatile uint32_t msc_evt_cc;
 
 vec_extern(pci_device_t, pci_devices);
 
@@ -788,6 +791,10 @@ static void msc_recover_full(void)
     if (!msc_configure(slot, msc.out_dci, msc.out_pkt, msc.out_ring_phys,
                        msc.in_dci, msc.in_pkt, msc.in_ring_phys))
         return;
+    while (xhci_drain() != 0)
+        ;
+    msc_evt_seen = 0;
+    msc_evt_cc = 0xff;
     {
         bool rdy = msc_scsi_ready();
         bool cap = rdy && msc_read_capacity();
@@ -807,9 +814,9 @@ static void msc_recover_full(void)
 
 /* Drain events until want have arrived. Spin first, since a USB transfer
  * completes in microseconds; yield only when it is slow. */
-static void msc_wait_events(uint32_t want)
+static void msc_wait_events(uint32_t want, uint32_t max_ms)
 {
-    for (uint32_t i = 0; i < XHCI_TIMEOUT_MS && msc_evt_seen < want; i++) {
+    for (uint32_t i = 0; i < max_ms && msc_evt_seen < want; i++) {
         for (uint32_t j = 0; j < 2000 && msc_evt_seen < want; j++)
             xhci_drain();
 
@@ -848,6 +855,10 @@ static void msc_recover_lite(void)
     if (!msc_configure(msc.slot, msc.out_dci, msc.out_pkt, msc.out_ring_phys,
                        msc.in_dci, msc.in_pkt, msc.in_ring_phys))
         return;
+    while (xhci_drain() != 0)
+        ;
+    msc_evt_seen = 0;
+    msc_evt_cc = 0xff;
     if (msc_scsi_ready() && msc_read_capacity())
         klogi("USB: msc endpoint recovered\n");
 }
@@ -879,20 +890,26 @@ static bool msc_bot_once(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
 
     /* CBW (out). */
     msc_evt_seen = 0;
+    msc_evt_cc = 0xff;
     ring_enqueue(msc.out_ring, &msc.out_enq, &msc.out_cycle, msc.out_ring_phys,
                  msc.cbw_phys, 31, (TRB_NORMAL << 10) | (1u << 5));
     asm volatile ("mfence":::"memory");
     ring_doorbell(msc.slot, msc.out_dci);
 
-    msc_wait_events(1);
+    msc_wait_events(1, XHCI_TIMEOUT_MS);
     if (msc_evt_seen < 1) {
         klogw("USB: msc CBW timeout\n");
+        return false;
+    }
+    if (msc_evt_cc != CC_SUCCESS) {
+        klogw("USB: msc CBW cc %u\n", msc_evt_cc);
         return false;
     }
 
     /* Data stage: one NORMAL TRB for the whole length, like Linux. */
     if (data_len != 0) {
         msc_evt_seen = 0;
+        msc_evt_cc = 0xff;
         if (in)
             ring_enqueue(msc.in_ring, &msc.in_enq, &msc.in_cycle,
                          msc.in_ring_phys, msc.data_phys, data_len,
@@ -904,23 +921,32 @@ static bool msc_bot_once(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
         asm volatile ("mfence":::"memory");
         ring_doorbell(msc.slot, in ? msc.in_dci : msc.out_dci);
 
-        msc_wait_events(1);
+        msc_wait_events(1, MSC_DATA_TIMEOUT_MS);
         if (msc_evt_seen < 1) {
             klogw("USB: msc DATA timeout len %u\n", data_len);
+            return false;
+        }
+        if (msc_evt_cc != CC_SUCCESS && msc_evt_cc != CC_SHORT_PACKET) {
+            klogw("USB: msc DATA cc %u len %u\n", msc_evt_cc, data_len);
             return false;
         }
     }
 
     /* CSW (in). */
     msc_evt_seen = 0;
+    msc_evt_cc = 0xff;
     ring_enqueue(msc.in_ring, &msc.in_enq, &msc.in_cycle, msc.in_ring_phys,
                  msc.csw_phys, 13, (TRB_NORMAL << 10) | (1u << 2) | (1u << 5));
     asm volatile ("mfence":::"memory");
     ring_doorbell(msc.slot, msc.in_dci);
 
-    msc_wait_events(1);
+    msc_wait_events(1, XHCI_TIMEOUT_MS);
     if (msc_evt_seen < 1) {
         klogw("USB: msc CSW timeout\n");
+        return false;
+    }
+    if (msc_evt_cc != CC_SUCCESS && msc_evt_cc != CC_SHORT_PACKET) {
+        klogw("USB: msc CSW cc %u\n", msc_evt_cc);
         return false;
     }
 
@@ -1904,6 +1930,7 @@ static void hid_mouse(const uint8_t * rep)
         seen++;
     }
     gpu_cursor_move(dx, dy);
+    tty_server_deliver_pointer(dx, dy, rep[0]);
 }
 
 static void hid_arm(hid_t * d)
@@ -1946,6 +1973,7 @@ static uint32_t xhci_drain(void)
         total++;
 
         if (msc.slot != 0 && slot == msc.slot) {
+            msc_evt_cc = cc;
             msc_evt_seen++;
             continue;
         }
