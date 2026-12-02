@@ -30,6 +30,9 @@ bool ehci_msc_write(uint32_t lba, uint32_t count, const void *buf);
  * enumeration cannot block the caller. */
 void usb_hid_start(void);
 
+/* Wake the HID drain thread from the periodic timer. */
+void usb_hid_tick(void);
+
 /* USB mass storage (Bulk-Only Transport). usb_msc_ready() reports whether a
  * device was enumerated and its SCSI handshake succeeded; the read/write calls
  * move 512-byte sectors through the shared bounce buffer. */

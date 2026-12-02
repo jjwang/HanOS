@@ -24,6 +24,7 @@
 #include <arch/x64/cmos.h>
 #include <arch/x64/isr_base.h>
 #include <ipc/irq.h>
+#include <device/usb/xhci.h>
 #include <lib/spinlock.h>
 #include <lib/klog.h>
 
@@ -49,6 +50,13 @@ static void pit_callback()
             break;
         irq_deliver_data(1, (uint64_t) port_inb(0x60));
     }
+
+    /* Service the USB HID drain thread. A timed sched_sleep wakeup proved
+     * unreliable under load; sched_wake_key wakes the owner explicitly. 250 Hz
+     * is plenty for a pointer. */
+    if ((pit_ticks & 3) == 0)
+        usb_hid_tick();
+
 }
 
 uint64_t pit_get_ticks(void)

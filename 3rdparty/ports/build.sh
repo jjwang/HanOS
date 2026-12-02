@@ -14,10 +14,28 @@ mkdir -p "$STAGE/bin" "$SRC"
 for pkg in $packages; do
     script="$PORTS/packages/$pkg.sh"
     stamp="$BUILD/.pkg-$pkg"
+    deps=""
 
-    if [ -f "$stamp" ] && [ "$stamp" -nt "$script" ] \
-        && [ "$stamp" -nt "$PORTS/cc" ] && [ "$stamp" -nt "$PORTS/cc-dynamic" ] \
-        && [ "$stamp" -nt "$PORTS/common.sh" ]; then
+    case "$pkg" in
+        compositor)
+            deps="$ROOT/userspace/compositor/compositor.c
+$ROOT/userspace/compositor/wlclient.c
+$ROOT/userspace/compositor/wltest.c
+$ROOT/userspace/runtime/sysfunc.c"
+            ;;
+    esac
+
+    stale=0
+    if [ ! -f "$stamp" ] || [ "$script" -nt "$stamp" ] \
+        || [ "$PORTS/cc" -nt "$stamp" ] || [ "$PORTS/cc-dynamic" -nt "$stamp" ] \
+        || [ "$PORTS/common.sh" -nt "$stamp" ]; then
+        stale=1
+    fi
+    for dep in $deps; do
+        [ "$dep" -nt "$stamp" ] && stale=1
+    done
+
+    if [ "$stale" = 0 ]; then
         echo "== $pkg (up to date) =="
         continue
     fi

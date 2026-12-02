@@ -480,6 +480,14 @@ static void input_clear(void)
     memset(input_ctx, 0, sizeof(*input_ctx));
 }
 
+/* Live device context for a slot, as programmed by Address Device. */
+static xhci_dev_ctx_t *xhci_slot_ctx(uint8_t slot)
+{
+    if (slot >= XHCI_MAX_SLOT || dcbaa == NULL || dcbaa[slot] == 0)
+        return NULL;
+    return (xhci_dev_ctx_t *) PHYS_TO_VIRT(dcbaa[slot]);
+}
+
 /* Retry a control transfer: a device just past its port reset may not answer
  * the first request. */
 static uint32_t control_xfer_retry(uint8_t slot, uint8_t bm_request,
@@ -534,9 +542,15 @@ static bool configure_endpoint(uint8_t slot, uint8_t dci, uint8_t interval,
 {
     input_clear();
     input_ctx->icc.add_flags = (1u << 0) | (1u << dci);
-    /* Context Entries is the highest valid DCI; the endpoint context array is
-     * indexed by DCI - 1. */
-    input_ctx->slot.dev_info = (uint32_t) dci << 27;
+    /* Preserve the live Slot Context (speed, route, root hub port, address,
+     * state) and update only Context Entries, the highest valid DCI. Zeroing
+     * the slot leaves Speed=0 and the controller stops driving the endpoint. */
+    xhci_dev_ctx_t *slot_ctx = xhci_slot_ctx(slot);
+
+    if (slot_ctx != NULL)
+        input_ctx->slot = slot_ctx->slot;
+    input_ctx->slot.dev_info = (input_ctx->slot.dev_info & ~(0x1fu << 27))
+        | ((uint32_t) dci << 27);
     xhci_ep_ctx_t *ep = &input_ctx->ep[dci - 1];
 
     ep->info = (uint32_t) interval << 16;
@@ -701,8 +715,14 @@ static bool msc_configure(uint8_t slot, uint8_t out_dci, uint16_t out_pkt,
 {
     input_clear();
     input_ctx->icc.add_flags = (1u << 0) | (1u << out_dci) | (1u << in_dci);
-    input_ctx->slot.dev_info =
-        ((out_dci > in_dci) ? out_dci : in_dci) << 27;
+    /* Preserve the live Slot Context; update only Context Entries. */
+    uint8_t top_dci = (out_dci > in_dci) ? out_dci : in_dci;
+    xhci_dev_ctx_t *slot_ctx = xhci_slot_ctx(slot);
+
+    if (slot_ctx != NULL)
+        input_ctx->slot = slot_ctx->slot;
+    input_ctx->slot.dev_info = (input_ctx->slot.dev_info & ~(0x1fu << 27))
+        | ((uint32_t) top_dci << 27);
 
     xhci_ep_ctx_t *eo = &input_ctx->ep[out_dci - 1];
 
@@ -1212,7 +1232,13 @@ static bool ch340_configure_ep(uint8_t slot, uint8_t dci, uint16_t pkt,
 {
     input_clear();
     input_ctx->icc.add_flags = (1u << 0) | (1u << dci);
-    input_ctx->slot.dev_info = (uint32_t) dci << 27;
+    /* Preserve the live Slot Context; update only Context Entries. */
+    xhci_dev_ctx_t *slot_ctx = xhci_slot_ctx(slot);
+
+    if (slot_ctx != NULL)
+        input_ctx->slot = slot_ctx->slot;
+    input_ctx->slot.dev_info = (input_ctx->slot.dev_info & ~(0x1fu << 27))
+        | ((uint32_t) dci << 27);
     xhci_ep_ctx_t *e = &input_ctx->ep[dci - 1];
 
     e->info2 = (EP_TYPE_BULK_OUT << 3) | (3 << 1)
@@ -1471,10 +1497,13 @@ void usb_hid_init(void)
     mmio_wr(rt_base + 0x28, 1);         /* ERSTSZ */
     mmio_wr64(rt_base + 0x30, VIRT_TO_PHYS((uint64_t) erst));   /* ERSTBA */
     mmio_wr64(rt_base + 0x38, evt_ring_phys);   /* ERDP */
-    mmio_wr(rt_base + 0x00, 1u << 1);   /* IMAN: IE */
+    /* The event ring is polled by a kernel thread, so keep the interrupter
+     * disabled. An asserted xHCI interrupt line has no handler and can storm
+     * a shared vector, starving the rest of the system. */
+    mmio_wr(rt_base + 0x00, 0);         /* IMAN: IE off, clear IP */
     take_ownership();
 
-    mmio_wr(op_base + OP_USBCMD, USBCMD_RS | USBCMD_INTE);
+    mmio_wr(op_base + OP_USBCMD, USBCMD_RS);
 
     /* Wait for the controller to leave the halted state. Port registers read
      * as zero while HCH stays set. */
@@ -1611,6 +1640,7 @@ void usb_hid_init(void)
         uint8_t hid_iface = 0;
         uint8_t hid_proto = 0;
         uint8_t hid_interval = 0;
+        uint8_t hid_ep_addr = 0;
         uint16_t hid_max_packet = 0;
         uint8_t iface_class = desc[5];  /* bDeviceClass as the fallback */
         bool have_iface = false;
@@ -1655,6 +1685,7 @@ void usb_hid_init(void)
                                            | (desc[off + 5] << 8));
 
                 if (have_hid && (addr & 0x80) && attr == 3) {
+                    hid_ep_addr = addr;
                     hid_interval = desc[off + 6];
                     hid_max_packet = pkt;
                     found = true;
@@ -1769,7 +1800,9 @@ void usb_hid_init(void)
         uint16_t pkt = hid_max_packet ? hid_max_packet : 8;
 
         h->slot = slot;
-        h->dci = 3;
+        /* DCI = 2 * endpoint number + direction (IN = 1). */
+        h->dci = (uint8_t) (2 * (hid_ep_addr & 0x0f)
+                            + ((hid_ep_addr & 0x80) ? 1 : 0));
         h->protocol = hid_proto;
         h->max_packet = pkt;
         h->dev_ctx = dev_ctx;
@@ -1779,7 +1812,7 @@ void usb_hid_init(void)
         h->cycle = 1;
 
         if (h->ring == NULL || h->buf == NULL
-            || !configure_endpoint(slot, h->dci, hid_interval ? hid_interval : 10,
+            || !configure_endpoint(slot, h->dci, 1,
                                    pkt, h->ring_phys)) {
             kloge("USB: configure endpoint on port %u failed\n", port);
             continue;
@@ -1787,9 +1820,9 @@ void usb_hid_init(void)
 
         h->used = true;
         nhids++;
-        klogi("USB: HID %s on port %u (packet %u, interval %u ms)\n",
-              hid_proto == HID_PROTO_KBD ? "keyboard" : "pointer", port, pkt,
-              hid_interval);
+        klogi("USB: HID %s on port %u ep 0x%02x dci %u (packet %u, interval %u)\n",
+              hid_proto == HID_PROTO_KBD ? "keyboard" : "pointer", port,
+              hid_ep_addr, h->dci, pkt, hid_interval);
     }
 
     if (nhids == 0) {
@@ -1797,10 +1830,8 @@ void usb_hid_init(void)
         return;
     }
 
-    process_t *th = sched_new("usbhid", usb_hid_thread, false);
-
-    if (th != NULL)
-        sched_add(th);
+    /* usb_init_thread continues as the HID drain loop; do not spawn a second
+     * periodic thread. */
 }
 
 /* USB HID usage (keyboard/keypad page 0x07) to ASCII, or 0. */
@@ -1997,6 +2028,19 @@ static uint32_t xhci_drain(void)
     return total;
 }
 
+/* Wait key the PIT tick wakes. A timed sched_sleep here is unreliable under
+ * load: its wakeup is only promoted by the owning core's own tick, and the
+ * HID thread was observed sleeping for tens of seconds while events waited.
+ * sched_wake_key scans every core and kicks the owner, the same path the IPC
+ * servers use. */
+static int usb_hid_wait_key;
+
+void usb_hid_tick(void)
+{
+    if (nhids > 0)
+        sched_wake_key(&usb_hid_wait_key);
+}
+
 /* One thread drains the event ring for every HID device. */
 _Noreturn static void usb_hid_thread(pid_t pid)
 {
@@ -2006,8 +2050,9 @@ _Noreturn static void usb_hid_thread(pid_t pid)
         hid_arm(&hids[i]);
 
     for (;;) {
-        if (xhci_drain() == 0)
-            sched_sleep(1);
+        xhci_drain();
+        sched_wait_key_begin(&usb_hid_wait_key);
+        sched_wait_key_commit_infinite();
     }
 }
 
@@ -2024,6 +2069,8 @@ static _Noreturn void usb_init_thread(pid_t pid)
             sched_add(t);
     }
     usb_bringup_done = true;
+    if (nhids > 0)
+        usb_hid_thread(pid);
     for (;;)
         sched_sleep(1000);
 }
