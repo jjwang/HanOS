@@ -327,11 +327,28 @@ void process_exit_notify_pid(int32_t pid, int64_t status)
  * exists but has not exited, or a negative errno. */
 int64_t process_wait(int32_t target, int32_t nohang, int64_t *status)
 {
-    ipc_msg_t rep;
-    int64_t r = proc_call(PROC_WAIT, (uint64_t) (int64_t) target,
-                          (uint64_t) (nohang != 0), 0, 0, &rep);
+    process_t *t = sched_get_current_process();
 
-    if (r >= 0 && status != NULL)
+    if (t == NULL)
+        return -1;
+
+    ipc_msg_t req;
+    ipc_msg_t rep;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = PROC_WAIT;
+    req.words[0] = (uint64_t) (int64_t) t->pid;
+    req.words[1] = (uint64_t) (int64_t) target;
+    req.words[2] = (uint64_t) (nohang != 0);
+
+    /* A wait is a blocking query. The default forward timeout of one second
+     * turned a busy process server into a false ECHILD, which a parent such
+     * as init read as "the shell exited" and respawned it. Give the wait
+     * enough headroom to reach the server. */
+    if (!router_forward_timeout(SVC_PROC, &req, &rep, 30000))
+        return -1;
+
+    if (status != NULL)
         *status = (int64_t) rep.words[1];
-    return r;
+    return (int64_t) rep.words[0];
 }
