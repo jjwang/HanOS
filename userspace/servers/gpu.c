@@ -81,6 +81,7 @@ static gfx_fb_t *spr_back(void)
  * pointer in the same space and clamps to the desktop, so the cursor and the
  * hit test stay aligned. */
 static int32_t cursor_desk_x, cursor_desk_y;
+static uint32_t compose_frame;
 static int64_t present_keep = 0;
 static bool present_mapped;
 
@@ -877,8 +878,17 @@ int main(void)
                      && sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 0) == 0);
         }
         gpu_desktop_tick();
-        if (desktop_dirty) {
-            gpu_compose_desktop();
+        if (desktop_dirty && desktop_active) {
+            /* Compose at most once per display frame, so a storm of console
+             * flushes does not turn into a full-desk compose per message. */
+            uint32_t fr = gfx_pipe_frame();
+
+            if (fr != compose_frame) {
+                gpu_compose_desktop();
+                desktop_dirty = false;
+                compose_frame = fr;
+            }
+        } else if (desktop_dirty) {
             desktop_dirty = false;
         }
     }
