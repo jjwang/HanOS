@@ -130,7 +130,18 @@ bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
     ipc_msg_t m = *req;
     m.xfer_count = 0;
 
-    if (ipc_send_objs(ep, &m, objs, rights, n) != 0) {
+    /* The destination server can be busy and leave its mailbox full for a
+     * moment. A blocking forward must back off instead of failing: a spurious
+     * failure reaches the caller as a transport error, which a blocking socket
+     * read such as the Wayland connection treats as fatal. */
+    int32_t send_rc = ipc_send_objs(ep, &m, objs, rights, n);
+
+    for (time_t waited = 0; send_rc != 0 && timeout_ms != 0 && waited < 2000;
+         waited++) {
+        sched_sleep(1);
+        send_rc = ipc_send_objs(ep, &m, objs, rights, n);
+    }
+    if (send_rc != 0) {
         for (uint8_t k = 0; k < n; k++)
             object_unref(objs[k]);
         object_unref(endpoint_object(reply));
