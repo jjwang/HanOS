@@ -891,8 +891,15 @@ int main(void)
     for (;;) {
         sys_ipc_msg_t m;
 
-        if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 8) == 0)
-            gpu_serve(&m);
+        /* Block for the first message, then drain the rest of the batch. A
+         * burst of pointer moves and presents is handled before the single
+         * compose below, so the cursor does not wait behind one compose per
+         * message. */
+        if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 8) == 0) {
+            do {
+                gpu_serve(&m);
+            } while (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 0) == 0);
+        }
         gpu_desktop_tick();
         if (desktop_dirty) {
             gpu_compose_desktop();

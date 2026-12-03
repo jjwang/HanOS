@@ -863,7 +863,7 @@ int main(int argc, char **argv)
             render();
         }
         wl_display_flush_clients(wd);
-        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 8);
+        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 2);
     }
     return 0;
 }

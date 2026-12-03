@@ -54,7 +54,7 @@ static void pit_callback()
     /* Service the USB HID drain thread. A timed sched_sleep wakeup proved
      * unreliable under load; sched_wake_key wakes the owner explicitly. 250 Hz
      * is plenty for a pointer. */
-    if ((pit_ticks & 3) == 0)
+    if ((pit_ticks & 1) == 0)
         usb_hid_tick();
 
 }
