@@ -117,12 +117,12 @@ static void paint(int frame)
 
     for (int y = 0; y < H; y++) {
         for (int x = 0; x < W; x++) {
-            int border = (x < 4 || y < 4 || x >= W - 4 || y >= H - 4);
             int moving = (x >= band && x < band + 8 && y > 8 && y < H - 8);
 
-            px[y * W + x] = border ? edge_c : (moving ? 0xFFFFFFFF : fill_c);
+            px[y * W + x] = moving ? 0xFFFFFFFF : fill_c;
         }
     }
+    (void) edge_c;
 }
 
 int main(int argc, char **argv)

@@ -62,6 +62,25 @@ static uint64_t gpu_heap_next = GPU_HEAP_VADDR;
 static bool desktop_active;
 static gfx_fb_t desktop_tex;
 static gfx_fb_t desktop_sprite;
+/* The composed scan-out is double buffered: compose into the back buffer,
+ * then point the plane at it, so the display never scans a buffer that is
+ * being written (tearing) and an empty scene fully replaces the old one. */
+static gfx_fb_t desktop_sprite_b;
+static int sprite_front;
+
+static gfx_fb_t *spr_front(void)
+{
+    return sprite_front ? &desktop_sprite_b : &desktop_sprite;
+}
+
+static gfx_fb_t *spr_back(void)
+{
+    return sprite_front ? &desktop_sprite : &desktop_sprite_b;
+}
+/* Hardware cursor position in desktop coordinates. The compositor tracks its
+ * pointer in the same space and clamps to the desktop, so the cursor and the
+ * hit test stay aligned. */
+static int32_t cursor_desk_x, cursor_desk_y;
 
 /* Last surface the compositor asked to present. It is re-stamped onto the
  * console sprite every frame so the terminal redraw does not erase it. */
@@ -438,6 +457,11 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     }
     gpu_flush((const void *)desktop_sprite.obj.cpu_addr,
               (uint64_t)desktop_sprite.stride * desktop_sprite.height);
+    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
+        klogw("gpu: second scan-out buffer allocation failed\n");
+    else
+        gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
+                  (uint64_t)desktop_sprite_b.stride * desktop_sprite_b.height);
 
     desktop_width = width;
     desktop_height = height;
@@ -527,11 +551,15 @@ static bool gpu_desktop_commit(void)
              PLANE_CTL_ENABLE | sprite_format
              | (gpu_pci.gen9 ? PLANE_CTL_ALPHA_SW_PREMULTIPLY : 0)
              | PLANE_CTL_TILED_LINEAR);
+    sprite_front = 0;
     gfx_outd(&gpu_pci, sprite_surf, (uint32_t)desktop_sprite.obj.gfx_addr);
     (void)gfx_ind(&gpu_pci, sprite_surf);
 
     desktop_last_frame = gfx_pipe_frame();
     desktop_active = true;
+    cursor_desk_x = (int32_t) desktop_spr_w / 2;
+    cursor_desk_y = (int32_t) desktop_spr_h / 2;
+    skl_cursor_set(desktop_pos_x + cursor_desk_x, desktop_pos_y + cursor_desk_y);
 
     klogi("gpu: desktop %ux%u period %u, console %ux%u at %u,%u\n",
           desktop_width, desktop_height, desktop_period, desktop_spr_w,
@@ -559,7 +587,7 @@ static void gpu_desktop_tick(void)
     /* Re-arm the console sprite surface every frame, like the rain plane, so
      * text the terminal writes into it is fetched promptly by the display. */
     gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-             (uint32_t)desktop_sprite.obj.gfx_addr);
+             (uint32_t)spr_front()->obj.gfx_addr);
 }
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
@@ -615,16 +643,21 @@ static void gpu_compose_desktop(void)
     if (!desktop_active)
         return;
 
-    uint8_t *dst = (uint8_t *) desktop_sprite.obj.cpu_addr;
-    uint64_t dstride = desktop_sprite.stride;
+    /* Compose into the back buffer, then flip the plane to it. */
+    gfx_fb_t *dst_fb = desktop_sprite_b.mem_handle > 0 ? spr_back()
+        : &desktop_sprite;
+    uint32_t dwidth = dst_fb->width;
+    uint32_t dheight = dst_fb->height;
+    uint8_t *dst = (uint8_t *) dst_fb->obj.cpu_addr;
+    uint64_t dstride = dst_fb->stride;
 
     /* Rebuild the scan-out from the console background first. The console
      * never writes this buffer, so a repaint is picked up here instead of
      * being painted straight over the windows. */
     if (console_bg.mem_handle > 0) {
         const uint8_t *bg = (const uint8_t *) console_bg.obj.cpu_addr;
-        uint32_t rows = console_bg.height < desktop_sprite.height
-            ? console_bg.height : desktop_sprite.height;
+        uint32_t rows = console_bg.height < dheight
+            ? console_bg.height : dheight;
 
         for (uint32_t r = 0; r < rows; r++)
             memcpy(dst + (uint64_t) r * dstride,
@@ -637,10 +670,10 @@ static void gpu_compose_desktop(void)
         uint64_t sstride = window_sprite.stride;
         int32_t cw = window_w, ch = window_h;
 
-        if ((uint32_t) (window_x + cw) > desktop_sprite.width)
-            cw = (int32_t) desktop_sprite.width - window_x;
-        if ((uint32_t) (window_y + ch) > desktop_sprite.height)
-            ch = (int32_t) desktop_sprite.height - window_y;
+        if ((uint32_t) (window_x + cw) > dwidth)
+            cw = (int32_t) dwidth - window_x;
+        if ((uint32_t) (window_y + ch) > dheight)
+            ch = (int32_t) dheight - window_y;
         /* Overlay only the opaque window pixels; transparent pixels keep the
          * console background (terminal and rain) visible. */
         for (int32_t r = 0; r < ch && cw > 0; r++) {
@@ -662,8 +695,15 @@ static void gpu_compose_desktop(void)
                       (uint64_t) ch * dstride);
     }
 
-    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-             (uint32_t)desktop_sprite.obj.gfx_addr);
+    if (desktop_sprite_b.mem_handle > 0) {
+        /* Back is fully composed; make it the front and scan it. */
+        sprite_front ^= 1;
+        gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+                 (uint32_t)dst_fb->obj.gfx_addr);
+    } else {
+        gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+                 (uint32_t)desktop_sprite.obj.gfx_addr);
+    }
 }
 
 static int64_t present_keep = 0;
@@ -761,8 +801,25 @@ static void gpu_serve(sys_ipc_msg_t *m)
         return;
     }
     if (m->tag == GPU_CURSOR_MOVE) {
-        skl_cursor_move((int32_t)(int64_t)m->words[0],
-                        (int32_t)(int64_t)m->words[1]);
+        int32_t dx = (int32_t) (int64_t) m->words[0];
+        int32_t dy = (int32_t) (int64_t) m->words[1];
+
+        if (desktop_active) {
+            cursor_desk_x += dx;
+            cursor_desk_y += dy;
+            if (cursor_desk_x < 0)
+                cursor_desk_x = 0;
+            if (cursor_desk_x > (int32_t) desktop_spr_w - 1)
+                cursor_desk_x = (int32_t) desktop_spr_w - 1;
+            if (cursor_desk_y < 0)
+                cursor_desk_y = 0;
+            if (cursor_desk_y > (int32_t) desktop_spr_h - 1)
+                cursor_desk_y = (int32_t) desktop_spr_h - 1;
+            skl_cursor_set(desktop_pos_x + cursor_desk_x,
+                           desktop_pos_y + cursor_desk_y);
+        } else {
+            skl_cursor_move(dx, dy);
+        }
         return;
     }
     if (m->tag == GPU_CONSOLE_SURFACE) {
