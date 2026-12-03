@@ -81,11 +81,11 @@ static gfx_fb_t *spr_back(void)
  * pointer in the same space and clamps to the desktop, so the cursor and the
  * hit test stay aligned. */
 static int32_t cursor_desk_x, cursor_desk_y;
+static int64_t present_keep = 0;
+static bool present_mapped;
 
-/* Last surface the compositor asked to present. It is re-stamped onto the
- * console sprite every frame so the terminal redraw does not erase it. */
-#define WINDOW_MAX 1600
-static gfx_fb_t window_sprite;
+/* Present bounds of the last buffer the compositor handed over. The compose
+ * reads that buffer through its mapping, so a present does no copy. */
 static bool window_active;
 static int32_t window_x, window_y, window_w, window_h;
 /* The console draws into this background buffer; the GPU composes it with the
@@ -665,9 +665,9 @@ static void gpu_compose_desktop(void)
         gpu_flush(dst, (uint64_t) rows * dstride);
     }
 
-    if (window_active && window_sprite.mem_handle > 0) {
-        const uint8_t *src = (const uint8_t *) window_sprite.obj.cpu_addr;
-        uint64_t sstride = window_sprite.stride;
+    if (window_active && present_mapped) {
+        const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
+        uint64_t sstride = (uint64_t) window_w * 4;
         int32_t cw = window_w, ch = window_h;
 
         if ((uint32_t) (window_x + cw) > dwidth)
@@ -706,41 +706,19 @@ static void gpu_compose_desktop(void)
     }
 }
 
-static int64_t present_keep = 0;
-static bool present_mapped;
 
-/* Copy the currently mapped present buffer into the window sprite. */
+/* Record the present buffer bounds. The compose reads the mapped buffer
+ * directly, so a present is O(1) and cannot starve the tick or the cursor. */
 static void gpu_present_copy(int32_t x, int32_t y, int32_t w, int32_t h)
 {
     if (!desktop_active || !present_mapped || w <= 0 || h <= 0 || x < 0 || y < 0)
         return;
-    if (window_sprite.mem_handle <= 0
-        && !gpu_fb_alloc(WINDOW_MAX, WINDOW_MAX, &window_sprite))
-        return;
-    const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
-    uint8_t *dst = (uint8_t *) window_sprite.obj.cpu_addr;
-    int32_t cw = w > WINDOW_MAX ? WINDOW_MAX : w;
-    int32_t ch = h > WINDOW_MAX ? WINDOW_MAX : h;
-
-    for (int32_t r = 0; r < ch; r++)
-        memcpy(dst + (uint64_t) r * window_sprite.stride,
-               src + (uint64_t) r * (uint64_t) w * 4, (uint64_t) cw * 4);
-    gpu_flush(dst, (uint64_t) ch * window_sprite.stride);
-
     window_x = x;
     window_y = y;
-    window_w = cw;
-    window_h = ch;
+    window_w = w;
+    window_h = h;
     window_active = true;
-    gpu_compose_desktop();
-    {
-        static int shown;
-
-        if (shown < 8) {
-            shown++;
-            klogi("gpu: present %dx%d at %d,%d\n", cw, ch, x, y);
-        }
-    }
+    desktop_dirty = true;
 }
 
 /* A new buffer: map it and keep the mapping for reuse. */
@@ -748,9 +726,6 @@ static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
                              int32_t h)
 {
     if (!desktop_active || w <= 0 || h <= 0 || x < 0 || y < 0)
-        return;
-    if (window_sprite.mem_handle <= 0
-        && !gpu_fb_alloc(WINDOW_MAX, WINDOW_MAX, &window_sprite))
         return;
     if (present_mapped) {
         sys_mem_unmap(present_keep, GPU_PRESENT_VADDR);
@@ -794,10 +769,8 @@ static void gpu_serve(sys_ipc_msg_t *m)
         return;
     }
     if (m->tag == GPU_CONSOLE_FLUSH) {
-        /* The console redrew its background buffer; rebuild the scan-out
-         * with the window layer back on top. */
-        gpu_compose_desktop();
-        desktop_dirty = false;
+        /* The console redrew its background buffer; compose once this loop. */
+        desktop_dirty = true;
         return;
     }
     if (m->tag == GPU_CURSOR_MOVE) {
@@ -896,9 +869,12 @@ int main(void)
          * compose below, so the cursor does not wait behind one compose per
          * message. */
         if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 8) == 0) {
+            int n = 0;
+
             do {
                 gpu_serve(&m);
-            } while (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 0) == 0);
+            } while (++n < 64
+                     && sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 0) == 0);
         }
         gpu_desktop_tick();
         if (desktop_dirty) {
