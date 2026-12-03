@@ -92,14 +92,20 @@ drive_pointer() {
     python3 - "$MON" "$SHOT" <<'PY2'
 import socket, sys, time
 s = socket.socket(socket.AF_UNIX)
-for _ in range(60):
+for _ in range(240):
     try:
         s.connect(sys.argv[1]); break
     except OSError:
         time.sleep(0.25)
 time.sleep(0.8)
 def cmd(line, wait=0.3):
-    s.sendall((line + "\n").encode()); time.sleep(wait)
+    # The monitor can drop under heavy load; a failed command must not abort
+    # the drive, the shell later reports the missing checks.
+    try:
+        s.sendall((line + "\n").encode())
+    except OSError:
+        return
+    time.sleep(wait)
 def good_shot():
     cmd("screendump %s" % sys.argv[2], 0.5)
     try:

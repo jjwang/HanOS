@@ -75,11 +75,34 @@ int32_t main(void)
 {
     int32_t pid, wpid;
 
-    /* Start the compositor from the initrd. The kernel loads /bin from the
-     * initrd directly, so this runs before the VFS server or /data is ready;
-     * do not gate it on a stat(), which is false until the VFS is up and made
-     * init skip the compositor entirely. On a plain image the file is absent
-     * and the child just exits. */
+    /* The compositor links against libwayland-server, libffi and libc from
+     * the initrd. On a slow boot the loader resolved the binary but not those
+     * libraries, and the compositor died with unresolved symbols. Wait until
+     * the VFS exposes them before loading it. A plain image has no ports
+     * marker and no compositor, so it skips the library wait. */
+    {
+        struct timespec wd = { 0, 10 * 1000 * 1000 };
+        int ports = 0;
+
+        for (int i = 0; i < 600; i++) {
+            if (shell_file("/bin/hansh")) {
+                ports = shell_file("/etc/ports-image");
+                break;
+            }
+            nanosleep(&wd, NULL);
+        }
+        if (ports) {
+            for (int i = 0; i < 1500; i++) {
+                if (shell_file("/bin/compositor")
+                    && shell_file("/lib/libwayland-server.so.0")
+                    && shell_file("/lib/libffi.so.8")
+                    && shell_file("/lib/libc.so"))
+                    break;
+                nanosleep(&wd, NULL);
+            }
+        }
+    }
+
     {
         int pfd[2];
 
