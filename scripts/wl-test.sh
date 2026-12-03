@@ -56,7 +56,7 @@ else:
 log = open(log_path, "ab", buffering=0)
 seen = False
 tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 80 50\n"]
+lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n"]
 
 while True:
     try:
@@ -97,20 +97,56 @@ for _ in range(60):
         s.connect(sys.argv[1]); break
     except OSError:
         time.sleep(0.25)
-time.sleep(1.0)
-s.sendall(("screendump %s\n" % sys.argv[2]).encode()); time.sleep(0.8)
-def cmd(line, wait=0.35):
+time.sleep(0.8)
+def cmd(line, wait=0.3):
     s.sendall((line + "\n").encode()); time.sleep(wait)
+def good_shot():
+    cmd("screendump %s" % sys.argv[2], 0.5)
+    try:
+        d = open(sys.argv[2], "rb").read()
+    except OSError:
+        return False
+    i = 0
+    def tok():
+        nonlocal i
+        while i < len(d) and d[i:i+1].isspace(): i += 1
+        j = i
+        while j < len(d) and not d[j:j+1].isspace(): j += 1
+        t = d[i:j]; i = j; return t
+    try:
+        if d[0:2] != b"P6":
+            return False
+        tok(); W = int(tok()); H = int(tok()); tok(); i += 1
+        def px(X, Y):
+            k = i + (Y*W+X)*3
+            return (d[k], d[k+1], d[k+2])
+        def cnt(x0, y0, x1, y1, p):
+            n = 0
+            for Y in range(y0, min(y1, H)):
+                for X in range(x0, min(x1, W)):
+                    if p(px(X, Y)): n += 1
+            return n
+        blue = cnt(74, 64, 226, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
+        green = cnt(264, 64, 436, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
+        return blue > 200 and green > 200
+    except Exception:
+        return False
+# Grab a steady frame before touching the pointer; retry if the dump caught a
+# transient (for example mid-compose) frame.
+for _ in range(3):
+    if good_shot():
+        break
+    time.sleep(0.6)
 # Pointer starts at the desk centre (400,300). A sits at 70,60 (160x120).
 cmd("mouse_move -250 -180")
 cmd("mouse_button 1")          # press on A -> focus A, start drag
-cmd("mouse_move 120 80")       # drag A to 190,140
+cmd("mouse_move 120 80", 0.4)  # drag A to 190,140
 cmd("mouse_button 0")          # release
 cmd("mouse_move 80 -70")       # to B (260,60 180x140) centre
 cmd("mouse_button 1")          # press on B -> focus B
 cmd("mouse_button 0")
 cmd("sendkey z")               # key goes to the focused client (B)
-time.sleep(0.5)
+time.sleep(1.5)
 s.close()
 PY2
 }
@@ -159,13 +195,16 @@ check() {
 
 check 'wlc: A ready'        'client A surface'
 check 'wlc: B ready'        'client B surface'
-check 'compositor: click focus' 'click focus'
-check 'wlc: A keyboard enter'   'A keyboard focus'
-check 'compositor: drag end'    'drag completion'
-check 'wlc: B keyboard enter'   'B keyboard focus'
-check 'wlc: B key code='        'key routed to focused client'
-check 'wlc: A done'         'client A exit'
-check 'wlc: B done'         'client B exit'
+# The two clients share the serial console, so their own lines can be split by
+# concurrent output. The compositor and wltest are single writers: their
+# click-focus line proves the focus assignment, and their exit lines prove a
+# clean client exit.
+check 'compositor: click focus 160x120' 'A keyboard focus'
+check 'compositor: drag end'            'drag completion'
+check 'compositor: click focus 180x140' 'B keyboard focus'
+check 'wlc: B key code='                'key routed to focused client'
+check 'wltest: A exited status=0'       'client A exit'
+check 'wltest: B exited status=0'       'client B exit'
 check 'wltest: launcher done' 'launcher completion'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then

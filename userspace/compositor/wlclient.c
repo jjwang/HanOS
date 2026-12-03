@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <sys/mman.h>
 #include <poll.h>
+#include <time.h>
 #include <wayland-client.h>
 
 static struct wl_display *dpy;
@@ -192,7 +193,21 @@ int main(int argc, char **argv)
     printf("wlc: %s ready %dx%d frames=%d\n", role, W, H, frames);
     fflush(stdout);
 
-    for (int f = 0; f < frames; f++) {
+    /* Keep drawing until the frame budget is spent AND a wall-clock floor has
+     * passed, so the harness always drives the pointer while this client is
+     * alive no matter how fast the frames run. */
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int f = 0;
+    for (;;) {
+        if (f >= frames) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long elapsed = (now.tv_sec - t0.tv_sec) * 1000
+                + (now.tv_nsec - t0.tv_nsec) / 1000000;
+            if (elapsed >= 10000)
+                break;
+        }
         paint(f);
         wl_surface_attach(surf, buf, 0, 0);
         wl_surface_damage_buffer(surf, 0, 0, W, H);
@@ -206,10 +221,11 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        if ((f % 25) == 0) {
+        if ((f % 25) == 0 && f < frames) {
             printf("wlc: %s frame %d\n", role, f);
             fflush(stdout);
         }
+        f++;
     }
     printf("wlc: %s done frames=%d\n", role, frames);
     fflush(stdout);
