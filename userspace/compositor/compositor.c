@@ -61,12 +61,8 @@ static uint32_t g_serial = 1;
 
 static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
-/* Two desk buffers: the compositor renders into the back one and presents it;
- * the GPU then reads a buffer that is not being written, so a present cannot
- * tear on the CPU compositor's next frame. */
-static uint32_t *g_desk[2];
-static int g_desk_fd[2] = { -1, -1 };
-static int g_desk_front;
+static uint32_t *g_desk;
+static int g_desk_fd = -1;
 static bool g_dirty;
 
 static uint32_t now_ms(void);
@@ -704,16 +700,13 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 
 static void render(void)
 {
-    int back = 1 - g_desk_front;
-    uint32_t *desk = g_desk[back];
-
-    if (desk == NULL)
+    if (g_desk == NULL)
         return;
 
     /* Transparent background: the overlay paths skip alpha 0, so the console
      * (terminal and rain) stays visible behind the windows. */
     for (size_t i = 0; i < (size_t) g_desk_w * g_desk_h; i++)
-        desk[i] = 0x00000000;
+        g_desk[i] = 0x00000000;
 
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
@@ -735,12 +728,11 @@ static void render(void)
                 w = g_desk_w - tx;
             if (w <= 0)
                 continue;
-            memcpy(&desk[(size_t) ty * g_desk_w + tx],
+            memcpy(&g_desk[(size_t) ty * g_desk_w + tx],
                    &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
         }
     }
-    sys_display_present(g_desk_fd[back], 0, 0, g_desk_w, g_desk_h);
-    g_desk_front = back;
+    sys_display_present(g_desk_fd, 0, 0, g_desk_w, g_desk_h);
 }
 
 static void query_display_size(void)
@@ -815,17 +807,13 @@ int main(int argc, char **argv)
     g_ptr_x = g_desk_w / 2;
     g_ptr_y = g_desk_h / 2;
 
-    for (int k = 0; k < 2; k++) {
-        g_desk_fd[k] = memfd_create("desk", 0);
-        if (g_desk_fd[k] >= 0
-            && ftruncate(g_desk_fd[k], (size_t) g_desk_w * g_desk_h * 4) == 0)
-            g_desk[k] = mmap(0, (size_t) g_desk_w * g_desk_h * 4,
-                             PROT_READ | PROT_WRITE, MAP_SHARED,
-                             g_desk_fd[k], 0);
-        if (g_desk[k] == MAP_FAILED)
-            g_desk[k] = NULL;
-    }
-    g_desk_front = 0;
+    g_desk_fd = memfd_create("desk", 0);
+    if (g_desk_fd >= 0
+        && ftruncate(g_desk_fd, (size_t) g_desk_w * g_desk_h * 4) == 0)
+        g_desk = mmap(0, (size_t) g_desk_w * g_desk_h * 4,
+                      PROT_READ | PROT_WRITE, MAP_SHARED, g_desk_fd, 0);
+    if (g_desk == MAP_FAILED)
+        g_desk = NULL;
     g_dirty = false;
 
     unlink("/tmp/wl0");
