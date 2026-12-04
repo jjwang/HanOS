@@ -67,6 +67,12 @@ static gfx_fb_t desktop_sprite;
  * being written (tearing) and an empty scene fully replaces the old one. */
 static gfx_fb_t desktop_sprite_b;
 static int sprite_front;
+/* Window layer owned by the GPU and double buffered. The compositor draws
+ * into one through a shared mapping; the GPU composes from the other. No
+ * external present buffer is mapped into the GPU, so there is no remap and
+ * no write/read race. */
+static gfx_fb_t win_bo[2];
+static int win_active;
 
 static gfx_fb_t *spr_front(void)
 {
@@ -666,7 +672,31 @@ static void gpu_compose_desktop(void)
         gpu_flush(dst, (uint64_t) rows * dstride);
     }
 
-    if (window_active && present_mapped) {
+    if (win_bo[win_active].mem_handle > 0) {
+        const uint8_t *src = (const uint8_t *) win_bo[win_active].obj.cpu_addr;
+        uint64_t sstride = win_bo[win_active].stride;
+        int32_t cw = (int32_t) win_bo[win_active].width;
+        int32_t ch = (int32_t) win_bo[win_active].height;
+
+        if ((uint32_t) cw > dwidth)
+            cw = (int32_t) dwidth;
+        if ((uint32_t) ch > dheight)
+            ch = (int32_t) dheight;
+        for (int32_t r = 0; r < ch && cw > 0; r++) {
+            uint32_t *d = (uint32_t *) (dst + (uint64_t) r * dstride);
+            const uint32_t *s = (const uint32_t *) (src
+                                                   + (uint64_t) r * sstride);
+
+            for (int32_t c = 0; c < cw; c++) {
+                uint32_t v = s[c];
+
+                if ((v >> 24) != 0)
+                    d[c] = v;
+            }
+        }
+        if (cw > 0 && ch > 0)
+            gpu_flush(dst, (uint64_t) ch * dstride);
+    } else if (window_active && present_mapped) {
         const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
         uint64_t sstride = (uint64_t) window_w * 4;
         int32_t cw = window_w, ch = window_h;
@@ -749,6 +779,49 @@ static void gpu_present_blit(int64_t memh, int32_t x, int32_t y, int32_t w,
     gpu_present_copy(x, y, w, h);
 }
 
+/* Hand the compositor two GPU-owned window layer buffers. The compositor
+ * draws into one and tells the GPU which layer is ready; the GPU never maps
+ * an external present buffer. */
+static void gpu_window_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
+{
+    int64_t d0 = -1, d1 = -1;
+
+    if (desktop_active) {
+        for (int i = 0; i < 2; i++)
+            if (win_bo[i].mem_handle <= 0)
+                gpu_fb_alloc(desktop_sprite.width, desktop_sprite.height,
+                             &win_bo[i]);
+        if (win_bo[0].mem_handle > 0 && win_bo[1].mem_handle > 0) {
+            d0 = sys_handle_dup(win_bo[0].mem_handle);
+            d1 = sys_handle_dup(win_bo[1].mem_handle);
+        }
+        win_active = 0;
+        desktop_dirty = true;
+    }
+
+    if (d0 < 0 || d1 < 0) {
+        if (d0 >= 0)
+            sys_handle_close(d0);
+        if (d1 >= 0)
+            sys_handle_close(d1);
+        rep->words[0] = (uint64_t) (int64_t) -1;
+    } else {
+        rep->words[0] = 0;
+        rep->words[1] = win_bo[0].width;
+        rep->words[2] = win_bo[0].height;
+        rep->words[3] = win_bo[0].stride;
+        rep->xfer[0] = (uint64_t) d0;
+        rep->xfer[1] = (uint64_t) d1;
+        rep->xfer_count = 2;
+        klogi("gpu: window surface %ux%u stride %u\n",
+              win_bo[0].width, win_bo[0].height, win_bo[0].stride);
+    }
+    if (m->xfer[0] != 0) {
+        sys_ipc_send((int64_t) m->xfer[0], rep);
+        sys_handle_close((int64_t) m->xfer[0]);
+    }
+}
+
 static void gpu_serve(sys_ipc_msg_t *m)
 {
     sys_ipc_msg_t rep;
@@ -793,6 +866,27 @@ static void gpu_serve(sys_ipc_msg_t *m)
                            desktop_pos_y + cursor_desk_y);
         } else {
             skl_cursor_move(dx, dy);
+        }
+        return;
+    }
+    if (m->tag == GPU_WINDOW_SURFACE) {
+        gpu_window_reply(m, &rep);
+        return;
+    }
+    if (m->tag == GPU_WINDOW_FRAME) {
+        int32_t idx = (int32_t) (int64_t) m->words[0];
+
+        if ((idx == 0 || idx == 1) && win_bo[idx].mem_handle > 0) {
+            win_active = idx;
+            gpu_compose_desktop();
+            desktop_dirty = false;
+            rep.words[0] = 0;
+        } else {
+            rep.words[0] = (uint64_t) (int64_t) -1;
+        }
+        if (m->xfer[0] != 0) {
+            sys_ipc_send((int64_t) m->xfer[0], &rep);
+            sys_handle_close((int64_t) m->xfer[0]);
         }
         return;
     }

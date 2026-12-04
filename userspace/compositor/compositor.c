@@ -63,6 +63,17 @@ static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
 static uint32_t *g_desk;
 static int g_desk_fd = -1;
+
+/* When the GPU owns the window layer, it hands us two doubly buffered layer
+ * buffers. We draw into one and hand it back by index; the GPU composes from
+ * its own memory, so no external present buffer is mapped there. */
+#define WIN_VADDR0 0x21000000UL
+#define WIN_VADDR1 0x24000000UL
+static uint32_t *g_win[2];
+static int g_win_pitch;
+static int g_win_back;
+static bool g_win_active;
+static int64_t g_gpu_ep;
 static bool g_dirty;
 
 static uint32_t now_ms(void);
@@ -698,15 +709,114 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 }
 
 
+static void present_win(int idx)
+{
+    int64_t rep = sys_ep_create();
+
+    if (rep < 0)
+        return;
+    int64_t rep_send = sys_handle_dup(rep);
+
+    if (rep_send < 0) {
+        sys_handle_close(rep);
+        return;
+    }
+    sys_ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = GPU_WINDOW_FRAME;
+    m.words[0] = (uint64_t) (int64_t) idx;
+    m.xfer[0] = (uint64_t) rep_send;
+    m.xfer_count = 1;
+    if (sys_ipc_send(g_gpu_ep, &m) == 0) {
+        sys_ipc_msg_t r;
+
+        sys_ipc_recv_timeout(rep, &r, 1500);
+    }
+    sys_handle_close(rep);
+}
+
+static void setup_gpu_window(void)
+{
+    int64_t ep = sys_service_endpoint(9);
+
+    for (int attempt = 0; ep > 0 && attempt < 10; attempt++) {
+        int64_t rep = sys_ep_create();
+
+        if (rep < 0)
+            break;
+        int64_t rep_send = sys_handle_dup(rep);
+
+        if (rep_send < 0) {
+            sys_handle_close(rep);
+            break;
+        }
+        sys_ipc_msg_t m;
+
+        memset(&m, 0, sizeof(m));
+        m.tag = GPU_WINDOW_SURFACE;
+        m.xfer[0] = (uint64_t) rep_send;
+        m.xfer_count = 1;
+        if (sys_ipc_send(ep, &m) == 0) {
+            sys_ipc_msg_t r;
+
+            if (sys_ipc_recv_timeout(rep, &r, 1000) == 0
+                && (int64_t) r.words[0] == 0 && r.xfer_count >= 2) {
+                int64_t h0 = (int64_t) r.xfer[0];
+                int64_t h1 = (int64_t) r.xfer[1];
+                int w = (int) r.words[1], h = (int) r.words[2];
+                int stride = (int) r.words[3];
+
+                if (w >= 64 && h >= 64
+                    && sys_mem_map(h0, WIN_VADDR0,
+                                   PROT_READ | PROT_WRITE) == 0
+                    && sys_mem_map(h1, WIN_VADDR1,
+                                   PROT_READ | PROT_WRITE) == 0) {
+                    g_win[0] = (uint32_t *) WIN_VADDR0;
+                    g_win[1] = (uint32_t *) WIN_VADDR1;
+                    g_win_pitch = stride;
+                    g_win_back = 0;
+                    g_win_active = true;
+                    g_gpu_ep = ep;
+                    sys_handle_close(h0);
+                    sys_handle_close(h1);
+                    sys_handle_close(rep);
+                    comp_log("compositor: window layer %dx%d stride %d\n",
+                             w, h, stride);
+                    return;
+                }
+                sys_handle_close(h0);
+                sys_handle_close(h1);
+            }
+        }
+        sys_handle_close(rep);
+        struct timespec d = { 0, 100 * 1000 * 1000 };
+
+        nanosleep(&d, NULL);
+        if (ep <= 0)
+            ep = sys_service_endpoint(9);
+    }
+    comp_log("compositor: window layer unavailable, framebuffer path\n");
+}
+
 static void render(void)
 {
-    if (g_desk == NULL)
+    int rw = g_desk_w;
+    uint32_t *desk;
+
+    if (g_win_active) {
+        desk = g_win[g_win_back];
+        rw = g_win_pitch / 4;
+    } else {
+        desk = g_desk;
+    }
+    if (desk == NULL)
         return;
 
     /* Transparent background: the overlay paths skip alpha 0, so the console
      * (terminal and rain) stays visible behind the windows. */
-    for (size_t i = 0; i < (size_t) g_desk_w * g_desk_h; i++)
-        g_desk[i] = 0x00000000;
+    for (size_t i = 0; i < (size_t) rw * g_desk_h; i++)
+        desk[i] = 0x00000000;
 
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
@@ -724,15 +834,20 @@ static void render(void)
                 w += tx;
                 tx = 0;
             }
-            if (tx + w > g_desk_w)
-                w = g_desk_w - tx;
+            if (tx + w > rw)
+                w = rw - tx;
             if (w <= 0)
                 continue;
-            memcpy(&g_desk[(size_t) ty * g_desk_w + tx],
+            memcpy(&desk[(size_t) ty * rw + tx],
                    &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
         }
     }
-    sys_display_present(g_desk_fd, 0, 0, g_desk_w, g_desk_h);
+    if (g_win_active) {
+        present_win(g_win_back);
+        g_win_back ^= 1;
+    } else if (g_desk_fd >= 0) {
+        sys_display_present(g_desk_fd, 0, 0, g_desk_w, g_desk_h);
+    }
 }
 
 static void query_display_size(void)
@@ -804,6 +919,7 @@ int main(int argc, char **argv)
     }
 
     query_display_size();
+    setup_gpu_window();
     g_ptr_x = g_desk_w / 2;
     g_ptr_y = g_desk_h / 2;
 
