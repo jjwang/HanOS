@@ -35,6 +35,7 @@
 #define SVC_TTY_ID      6
 #define SVC_FAT_ID      7
 #define SVC_EXT_ID      8
+#define SVC_NET_ID      3
 #define SVC_EVENT_ID    10
 #define SVC_EPOLL_ID    11
 #define SVC_SIGNALFD_ID 12
@@ -82,6 +83,7 @@ static uint64_t pipe_ep;
 static uint64_t tty_ep;
 static uint64_t fat_ep;
 static uint64_t ext_ep;
+static uint64_t net_ep;
 
 static uint64_t ep_for_svc(int32_t svc)
 {
@@ -95,6 +97,11 @@ static uint64_t ep_for_svc(int32_t svc)
         return fat_ep;
     if (svc == SVC_EXT_ID)
         return ext_ep;
+    if (svc == SVC_NET_ID) {
+        if (net_ep == 0)
+            net_ep = (uint64_t) sys_service_endpoint(SVC_NET_ID);
+        return net_ep;
+    }
     return 0;
 }
 
@@ -108,6 +115,8 @@ static uint64_t close_tag_for_svc(int32_t svc)
         return FAT_CLOSE;
     if (svc == SVC_EXT_ID)
         return EXT2_CLOSE;
+    if (svc == SVC_NET_ID)
+        return NET_CLOSE;
     return 0;
 }
 
