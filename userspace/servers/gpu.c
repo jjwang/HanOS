@@ -88,6 +88,8 @@ static gfx_fb_t *spr_back(void)
  * hit test stay aligned. */
 static int32_t cursor_desk_x, cursor_desk_y;
 static uint32_t compose_frame;
+/* Reply endpoint of the window presenter waiting for the compose. */
+static int64_t ack_window_ep;
 static int64_t present_keep = 0;
 static bool present_mapped;
 
@@ -822,6 +824,19 @@ static void gpu_window_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
     }
 }
 
+static void ack_window(void)
+{
+    if (ack_window_ep != 0) {
+        sys_ipc_msg_t r;
+
+        memset(&r, 0, sizeof(r));
+        r.words[0] = 0;
+        sys_ipc_send(ack_window_ep, &r);
+        sys_handle_close(ack_window_ep);
+        ack_window_ep = 0;
+    }
+}
+
 static void gpu_serve(sys_ipc_msg_t *m)
 {
     sys_ipc_msg_t rep;
@@ -878,13 +893,13 @@ static void gpu_serve(sys_ipc_msg_t *m)
 
         if ((idx == 0 || idx == 1) && win_bo[idx].mem_handle > 0) {
             win_active = idx;
-            gpu_compose_desktop();
-            desktop_dirty = false;
-            rep.words[0] = 0;
-        } else {
+            if (ack_window_ep != 0)
+                sys_handle_close(ack_window_ep);
+            ack_window_ep = (int64_t) m->xfer[0];
+            m->xfer[0] = 0;
+            desktop_dirty = true;
+        } else if (m->xfer[0] != 0) {
             rep.words[0] = (uint64_t) (int64_t) -1;
-        }
-        if (m->xfer[0] != 0) {
             sys_ipc_send((int64_t) m->xfer[0], &rep);
             sys_handle_close((int64_t) m->xfer[0]);
         }
@@ -981,9 +996,11 @@ int main(void)
                 gpu_compose_desktop();
                 desktop_dirty = false;
                 compose_frame = fr;
+                ack_window();
             }
         } else if (desktop_dirty) {
             desktop_dirty = false;
+            ack_window();
         }
     }
 }
