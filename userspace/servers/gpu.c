@@ -466,11 +466,25 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     }
     gpu_flush((const void *)desktop_sprite.obj.cpu_addr,
               (uint64_t)desktop_sprite.stride * desktop_sprite.height);
-    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
-        klogw("gpu: second scan-out buffer allocation failed\n");
+    /* Allocate the console background early, before the optional buffers, so
+     * it always gets GPU address space. Without it the desktop must not take
+     * the display, or the terminal would be hidden. */
+    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &console_bg))
+        kloge("gpu: console background allocation failed\n");
     else
-        gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
-                  (uint64_t)desktop_sprite_b.stride * desktop_sprite_b.height);
+        gpu_flush((const void *)console_bg.obj.cpu_addr,
+                  (uint64_t)console_bg.stride * console_bg.height);
+    /* Gen8 (Haswell/Broadwell) has less GPU address space. Skip the second
+     * scan-out buffer and its flip there, so the console background buffer
+     * still fits; gen9 keeps the double buffered scan-out. */
+    if (gpu_pci.gen9) {
+        if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
+            klogw("gpu: second scan-out buffer allocation failed\n");
+        else
+            gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
+                      (uint64_t)desktop_sprite_b.stride
+                      * desktop_sprite_b.height);
+    }
 
     desktop_width = width;
     desktop_height = height;
@@ -489,6 +503,15 @@ static bool gpu_desktop_commit(void)
     if (!desktop_prepared
         || gpu_primary.width != desktop_width
         || gpu_primary.height != desktop_height)
+        return false;
+
+    /* Never take the display without a console background: otherwise the GPU
+     * desktop covers the console and the terminal goes black. Try again (the
+     * main loop retries) and leave the firmware/kernel framebuffer in place
+     * until it fits. */
+    if (console_bg.mem_handle <= 0)
+        gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &console_bg);
+    if (console_bg.mem_handle <= 0)
         return false;
 
     if (gpu_pci.gen9) {
@@ -601,22 +624,17 @@ static void gpu_desktop_tick(void)
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
 {
-    gfx_fb_t *src;
+    gfx_fb_t *src = NULL;
 
-    if (desktop_active) {
+    if (desktop_active && console_bg.mem_handle > 0) {
         /* Hand the console its own background buffer. The GPU keeps composing
          * it with the window layer, so a console repaint cannot cover a
-         * window and the scanned-out sprite is rebuilt from stable sources. */
-        if (console_bg.mem_handle <= 0)
-            gpu_fb_alloc(desktop_sprite.width, desktop_sprite.height,
-                         &console_bg);
-        src = console_bg.mem_handle > 0 ? &console_bg : &desktop_sprite;
+         * window. */
+        src = &console_bg;
         desktop_dirty = true;
-    } else {
-        src = &gpu_primary;
     }
 
-    if (src->mem_handle <= 0) {
+    if (src == NULL || src->mem_handle <= 0) {
         rep->words[0] = (uint64_t)(int64_t)-1;
     } else {
         int64_t dup = sys_handle_dup(src->mem_handle);
@@ -986,6 +1004,8 @@ int main(void)
             } while (++n < 64
                      && sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 0) == 0);
         }
+        if (!desktop_active && desktop_prepared)
+            (void)gpu_desktop_commit();
         gpu_desktop_tick();
         if (desktop_dirty && desktop_active) {
             /* Compose at most once per display frame, so a storm of console
