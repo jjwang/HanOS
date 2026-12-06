@@ -656,7 +656,20 @@ static bool port_reset(uint8_t port, uint8_t * speed)
      * enumerate only intermittently. Only revive a port still polling or left
      * Disabled by the firmware. */
     if ((portsc & PORTSC_CCS) || pls == 4) {
-        if (pls != 0) {
+        if (pls == 1 || pls == 2) {
+            /* U1/U2: the link is enabled but in a low-power sub-state. Bring it
+             * back to U0 with a Link State Write instead of RxDetect, which
+             * would tear a trained SuperSpeed link down and race its retrain. */
+            mmio_wr(op_base + OP_PORTSC(port), keep | (1u << 16));
+
+            for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
+                portsc = mmio_rd(op_base + OP_PORTSC(port));
+                if (((portsc >> 5) & 0xf) == 0)
+                    break;
+                usb_delay_ms(1);
+            }
+        } else if (pls != 0) {
+            /* Polling/Disabled/RxDetect: retrain through RxDetect. */
             mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
             for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
