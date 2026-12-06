@@ -67,6 +67,10 @@ static gfx_fb_t desktop_sprite;
  * being written (tearing) and an empty scene fully replaces the old one. */
 static gfx_fb_t desktop_sprite_b;
 static int sprite_front;
+/* Set after a compose fills the back buffer; the flip to it happens at the
+ * next frame start, not mid-frame, so the display never scans part of the old
+ * and part of the new buffer. */
+static bool sprite_pending;
 /* Window layer owned by the GPU and double buffered. The compositor draws
  * into one through a shared mapping; the GPU composes from the other. No
  * external present buffer is mapped into the GPU, so there is no remap and
@@ -474,17 +478,17 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     else
         gpu_flush((const void *)console_bg.obj.cpu_addr,
                   (uint64_t)console_bg.stride * console_bg.height);
-    /* Gen8 (Haswell/Broadwell) has less GPU address space. Skip the second
-     * scan-out buffer and its flip there, so the console background buffer
-     * still fits; gen9 keeps the double buffered scan-out. */
-    if (gpu_pci.gen9) {
-        if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
-            klogw("gpu: second scan-out buffer allocation failed\n");
-        else
-            gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
-                      (uint64_t)desktop_sprite_b.stride
-                      * desktop_sprite_b.height);
-    }
+    /* Double buffer the scan-out on every generation so the display never
+     * scans a buffer while it is being composed. Allocate the console
+     * background first (above) so it wins the GPU address space; if the second
+     * scan-out buffer does not fit the compositor falls back to the single
+     * buffered path below. */
+    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
+        klogw("gpu: second scan-out buffer allocation failed\n");
+    else
+        gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
+                  (uint64_t)desktop_sprite_b.stride
+                  * desktop_sprite_b.height);
 
     desktop_width = width;
     desktop_height = height;
@@ -609,6 +613,12 @@ static void gpu_desktop_tick(void)
     if (now == desktop_last_frame)
         return;
     desktop_last_frame = now;
+    /* Adopt the buffer composed last frame now, at the frame start, before any
+     * scan-out fetch of this frame. */
+    if (sprite_pending) {
+        sprite_front ^= 1;
+        sprite_pending = false;
+    }
     if (desktop_scroll >= LAYER_SCROLL_SPEED)
         desktop_scroll -= LAYER_SCROLL_SPEED;
     else
@@ -747,10 +757,10 @@ static void gpu_compose_desktop(void)
     }
 
     if (desktop_sprite_b.mem_handle > 0) {
-        /* Back is fully composed; make it the front and scan it. */
-        sprite_front ^= 1;
-        gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-                 (uint32_t)dst_fb->obj.gfx_addr);
+        /* Back is fully composed. Flip the plane to it at the next frame start
+         * (gpu_desktop_tick), not here: switching mid-frame makes the display
+         * scan the top rows from the old buffer and the bottom from the new. */
+        sprite_pending = true;
     } else {
         gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
                  (uint32_t)desktop_sprite.obj.gfx_addr);
