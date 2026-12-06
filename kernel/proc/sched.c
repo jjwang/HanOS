@@ -96,7 +96,16 @@ static uint16_t sched_pick_cpu(void)
             /* Only dispatch to a core whose scheduler has created its idle
              * task. Before that, an IPI would reach enter_context_switch with
              * running_process[] and idle_process[] still NULL. */
-            if (idle_process[id] != NULL)
+            if (idle_process[id] == NULL)
+                continue;
+
+            /* Keep the boot core (BSP) out of user dispatch. After handing the
+             * boot thread to the idle loop the BSP only reschedules from its
+             * own timer interrupt, which was observed not to run queued user
+             * processes (a process placed there never ran). The APs schedule
+             * normally, so route all work there and leave the BSP to boot,
+             * idle and kernel interrupts. */
+            if (id != 0)
                 ids[n++] = id;
         }
     }
