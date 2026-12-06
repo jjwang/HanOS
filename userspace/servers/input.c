@@ -124,10 +124,25 @@ static void mouse_init(void)
     mouse_read();
 }
 
-/* Keyboard scanning is enabled by the kernel (see kbd_enable() in pit.c)
- * before this server starts polling port 0x60, so it sends no keyboard
- * commands here: a command's 0xFA ACK would otherwise appear in the polled
- * scancode stream. */
+/* Re-assert keyboard scanning now that this server owns port 0x60 for both
+ * devices. The kernel enables it early, but the controller reconfiguration in
+ * mouse_init can reset the sequence and leave the keyboard without scancodes
+ * on some boots. Re-send 0xF4 and drain the ACK here, before the poll loop, so
+ * the ACK is not mixed into the scancode stream. */
+static void keyboard_enable(void)
+{
+    mouse_wait(1);
+    outb(PORT_DATA, 0xF4);
+
+    for (uint32_t t = 0; t < 100000; t++) {
+        uint8_t s = inb(PORT_CMD);
+
+        if (s & 0x01) {
+            if (inb(PORT_DATA) == 0xFA)
+                return;
+        }
+    }
+}
 
 static void send_key(uint64_t key_ep, uint64_t ch)
 {
@@ -477,6 +492,7 @@ int32_t main(void)
     }
 
     mouse_init();
+    keyboard_enable();
 
     if (bi.io_port_count > 1)
         serial_base = (uint16_t) bi.io_ports[1].first;
