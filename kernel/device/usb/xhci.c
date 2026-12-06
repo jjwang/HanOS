@@ -26,10 +26,20 @@
 #include <mm/mm.h>
 #include <arch/x64/pci.h>
 #include <arch/x64/pit.h>
+#include <arch/x64/hpet.h>
 #include <proc/sched.h>
 #include <srv/tty_srv.h>
 #include <srv/gpu_srv.h>
 #include <device/usb/xhci.h>
+
+/* Bounded delay for the USB bring-up that does not depend on any interrupt:
+ * pit_wait() busy-waits on the PIT tick, which stalls the whole port scan on
+ * machines where that tick is not delivered during enumeration. The HPET main
+ * counter advances from MMIO regardless. */
+static void usb_delay_ms(uint32_t ms)
+{
+    hpet_nanosleep((uint64_t) ms * 1000000ULL);
+}
 
 /* Intel Lynx Point xHCI PCI config registers. */
 #define XHCI_USB2PR         0xd0
@@ -505,7 +515,7 @@ static uint32_t control_xfer_retry(uint8_t slot, uint8_t bm_request,
                           buf_phys);
         if (cc == CC_SUCCESS)
             break;
-        pit_wait(20);
+        usb_delay_ms(20);
     }
     return cc;
 }
@@ -584,7 +594,7 @@ static void take_ownership(void)
             for (uint32_t i = 0; i < 100; i++) {
                 if (!(mmio_rd(off) & (1u << 16)))
                     break;
-                pit_wait(1);
+                usb_delay_ms(1);
             }
             klogi("USB: legacy handoff, d0 %08x\n", mmio_rd(off));
             break;
@@ -626,7 +636,7 @@ static bool port_reset(uint8_t port, uint8_t * speed)
             portsc = mmio_rd(op_base + OP_PORTSC(port));
             if (!(portsc & PORTSC_PR))
                 break;
-            pit_wait(1);
+            usb_delay_ms(1);
         }
 
         if (portsc & PORTSC_PR)
@@ -640,14 +650,21 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         return true;
     }
 
+    /* SuperSpeed (or firmware-Disabled) port. If the link is already up (U0,
+     * pls 0) leave it alone: forcing RxDetect here tears down a trained link
+     * and the immediate retrain races, which made a SuperSpeed device
+     * enumerate only intermittently. Only revive a port still polling or left
+     * Disabled by the firmware. */
     if ((portsc & PORTSC_CCS) || pls == 4) {
-        mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
+        if (pls != 0) {
+            mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
-        for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-            portsc = mmio_rd(op_base + OP_PORTSC(port));
-            if (((portsc >> 5) & 0xf) == 0)
-                break;
-            pit_wait(1);
+            for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
+                portsc = mmio_rd(op_base + OP_PORTSC(port));
+                if (((portsc >> 5) & 0xf) == 0)
+                    break;
+                usb_delay_ms(1);
+            }
         }
     }
 
@@ -763,15 +780,15 @@ static void msc_recover_full(void)
                            | (1u << 27) | (1u << 30));
 
     mmio_wr(op_base + OP_PORTSC(msc.port), keep & ~PORTSC_PP);
-    pit_wait(100);
+    usb_delay_ms(100);
     mmio_wr(op_base + OP_PORTSC(msc.port), keep | PORTSC_PP);
-    pit_wait(300);
+    usb_delay_ms(300);
 
     uint8_t speed = msc.speed;
 
     if (!port_reset(msc.port, &speed))
         return;
-    pit_wait(100);
+    usb_delay_ms(100);
 
     memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
     ep0_enq = 0;
@@ -794,7 +811,7 @@ static void msc_recover_full(void)
     klogi("USB: msc recover address cc=%u\n", (uint32_t) cc);
     if (cc != CC_SUCCESS)
         return;
-    pit_wait(50);
+    usb_delay_ms(50);
     cc = control_xfer_retry(slot, 0x00, 9, msc.cfg_value, 0, 0, 0);
     klogi("USB: msc recover setconfig cc=%u\n", (uint32_t) cc);
     if (cc != CC_SUCCESS)
@@ -1510,7 +1527,7 @@ void usb_hid_init(void)
     for (uint32_t i = 0; i < 1000; i++) {
         if (!(mmio_rd(op_base + OP_USBSTS) & USBSTS_HCH))
             break;
-        pit_wait(1);
+        usb_delay_ms(1);
     }
     if (mmio_rd(op_base + OP_USBSTS) & USBSTS_HCH)
         klogw("USB: xHCI stays halted\n");
@@ -1532,7 +1549,7 @@ void usb_hid_init(void)
 
     /* The boot device was configured by the firmware. A controller reset and
      * handoff drop the port state; give the link time to report CCS again. */
-    pit_wait(200);
+    usb_delay_ms(200);
 
     for (uint8_t port = 1; port <= max_ports; port++) {
         uint8_t port_speed;
@@ -1542,7 +1559,7 @@ void usb_hid_init(void)
 
         /* Give the device time to settle after the port reset before it is
          * addressed. */
-        pit_wait(100);
+        usb_delay_ms(100);
 
         /* The commands share one EP0 ring; reinit it per device. */
         memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
@@ -1590,7 +1607,7 @@ void usb_hid_init(void)
 
             /* A low-speed device can answer only after its port reset
              * settles. */
-            pit_wait(50);
+            usb_delay_ms(50);
             uint32_t dcc = control_xfer_retry(slot, 0x80, 6, 1 << 8, 0, 18,
                                               ctrl_buf_phys);
 
