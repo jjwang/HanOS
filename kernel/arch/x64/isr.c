@@ -28,6 +28,7 @@
 #include <proc/syscall.h>
 #include <ipc/irq.h>
 #include <mm/uaccess.h>
+#include <mm/mm.h>
 
 #include <printf.h>
 
@@ -161,6 +162,25 @@ void exc_handler_proc(
         read_cr("cr2", &cr2val);
 
         if ((tr->cs & 3) == 3) {
+            process_t *pfp = sched_get_current_process();
+            addrspace_t *pfa = (pfp != NULL) ? pfp->addrspace : NULL;
+            uint64_t pfcr3 = 0;
+            uint64_t pfpml4 = 0;
+            uint64_t pfpte = 0;
+
+            read_cr("cr3", &pfcr3);
+            if (pfa != NULL) {
+                pfpml4 = (uint64_t) VIRT_TO_PHYS((uint64_t) pfa->PML4);
+                /* Only walk the tables when CR3 already is this process's
+                 * PML4; otherwise the tables may belong to a freed space. */
+                if ((pfcr3 & ~0xfffULL) == (pfpml4 & ~0xfffULL))
+                    pfpte = vmm_query(pfa, tr->rip & ~0xfffULL);
+            }
+            kloge("PFDBG pid %ld name %s cr2 0x%016lx rip 0x%016lx cr3 "
+                  "0x%016lx pml4 0x%016lx refs %u pte 0x%016lx\n",
+                  pfp ? (long) pfp->pid : -1L, pfp ? pfp->name : "?",
+                  cr2val, tr->rip, pfcr3, pfpml4,
+                  pfa ? pfa->refs : 0u, pfpte);
             kloge("User page fault at RIP 0x%016lx, addr 0x%016lx\n",
                   tr->rip, cr2val);
             kill_faulting_process(excno, tr);
