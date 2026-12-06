@@ -1198,7 +1198,10 @@ static struct {
     uint32_t tx_cap;
 } ch340;
 
-#define CH340_RING 8192
+/* Large enough to hold the kernel log produced before the USB serial adapter
+ * enumerates, so those lines are not lost on machines whose only serial path
+ * is the CH340/FTDI. */
+#define CH340_RING 32768
 static char ch340_ring[CH340_RING];
 static volatile uint32_t ch340_head, ch340_tail;
 
@@ -1236,13 +1239,16 @@ static uint32_t ftdi_232bm_divisor(uint32_t baud)
 }
 
 /* Called from the serial layer for every logged byte. The kernel log holds
- * its own lock, so this is a single producer; drop when the ring is full. */
+ * its own lock, so this is a single producer; drop when the ring is full.
+ *
+ * Buffer even before the adapter is present: bring-up and the early kernel
+ * log run before the flush thread exists, and on a machine that only has the
+ * USB serial path those bytes would otherwise be lost. The flush thread
+ * drains the ring once ch340.present is set, replaying the buffered log. */
 void usb_serial_putc(char c)
 {
     uint32_t next;
 
-    if (!ch340.present)
-        return;
     next = (ch340_head + 1u) % CH340_RING;
     if (next == ch340_tail)
         return;
