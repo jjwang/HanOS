@@ -60,6 +60,7 @@ void sched_wait_fds_ready(process_t *t);
 process_t *sched_get_current_process(void);
 uint16_t sched_get_cpu_num(void);
 uint64_t sched_get_ticks(void);
+uint64_t sched_cpu_switch_seq(uint16_t cpu);
 pid_t sched_get_pid(void);
 
 process_t *sched_execve(const char *path, const char *argv[],

@@ -30,6 +30,7 @@
 #include <srv/process_srv.h>
 #include <lib/spinlock.h>
 #include <arch/x64/cpu.h>
+#include <arch/x64/smp.h>
 #include <arch/x64/hpet.h>
 #include <arch/x64/apic.h>
 #include <arch/x64/panic.h>
@@ -389,12 +390,10 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
     return tc;
 }
 
-void process_free_addrspace(addrspace_t * as)
+/* Destroy an address space: drop its mappings and return its page tables and
+ * PML4 to the allocator. */
+static void addrspace_destroy(addrspace_t * as)
 {
-    if (as == NULL
-        || __atomic_fetch_sub(&as->refs, 1, __ATOMIC_ACQ_REL) != 1)
-        return;
-
     vma_destroy(as, &as->vmas);
     addrspace_owned_destroy(as);
 
@@ -410,6 +409,100 @@ void process_free_addrspace(addrspace_t * as)
 
     kmfree_pages((void *) as->PML4, __func__, __LINE__);
     kmfree((void *) as);
+}
+
+/* A retired address space waits here until every CPU has context-switched at
+ * least once since it was queued. A freed PML4 physical page is handed to the
+ * next create_addrspace() and zeroed; if a CPU still carried it in CR3, that
+ * running process would lose its own code and stack and fault. The grace
+ * period closes that window. */
+#define ADDRSPACE_ZOMBIES   128
+
+typedef struct {
+    addrspace_t *as;
+    uint64_t seen[CPU_MAX];
+    bool used;
+} addrspace_zombie_t;
+
+static addrspace_zombie_t addrspace_zombies[ADDRSPACE_ZOMBIES];
+static spinlock_t addrspace_zombie_lock;
+
+static uint16_t addrspace_cpu_count(void)
+{
+    smp_info_t *info = smp_get_info();
+
+    if (info == NULL || info->num_cpus == 0)
+        return 1;
+
+    return info->num_cpus;
+}
+
+void process_free_addrspace(addrspace_t * as)
+{
+    if (as == NULL
+        || __atomic_fetch_sub(&as->refs, 1, __ATOMIC_ACQ_REL) != 1)
+        return;
+
+    uint16_t ncpu = addrspace_cpu_count();
+
+    spinlock_acquire(&addrspace_zombie_lock);
+
+    for (uint32_t i = 0; i < ADDRSPACE_ZOMBIES; i++) {
+        if (addrspace_zombies[i].used)
+            continue;
+
+        addrspace_zombies[i].used = true;
+        addrspace_zombies[i].as = as;
+        for (uint16_t c = 0; c < CPU_MAX; c++)
+            addrspace_zombies[i].seen[c] =
+                (c < ncpu) ? sched_cpu_switch_seq(c) : 0;
+        spinlock_release(&addrspace_zombie_lock);
+        return;
+    }
+
+    spinlock_release(&addrspace_zombie_lock);
+
+    /* The queue is sized far above the number of live address spaces; if it
+     * ever fills, free at once rather than leak. */
+    klogw("MM: address-space zombie queue full, freeing PML4 0x%016lx\n",
+          as->PML4);
+    addrspace_destroy(as);
+}
+
+/* Free retired address spaces whose grace period has closed. Runs from each
+ * CPU's idle loop while holding nothing else. */
+void addrspace_reap(void)
+{
+    uint16_t ncpu = addrspace_cpu_count();
+
+    spinlock_acquire(&addrspace_zombie_lock);
+
+    for (uint32_t i = 0; i < ADDRSPACE_ZOMBIES; i++) {
+        if (!addrspace_zombies[i].used)
+            continue;
+
+        bool safe = true;
+
+        for (uint16_t c = 0; c < ncpu; c++) {
+            if (sched_cpu_switch_seq(c) == addrspace_zombies[i].seen[c]) {
+                safe = false;
+                break;
+            }
+        }
+        if (!safe)
+            continue;
+
+        addrspace_t *as = addrspace_zombies[i].as;
+
+        addrspace_zombies[i].used = false;
+        addrspace_zombies[i].as = NULL;
+
+        spinlock_release(&addrspace_zombie_lock);
+        addrspace_destroy(as);
+        spinlock_acquire(&addrspace_zombie_lock);
+    }
+
+    spinlock_release(&addrspace_zombie_lock);
 }
 
 void process_free(process_t * t)

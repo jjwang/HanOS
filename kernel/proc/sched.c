@@ -53,6 +53,9 @@
 static process_t *running_process[CPU_MAX] = { 0 };
 static process_t *idle_process[CPU_MAX] = { 0 };
 static uint64_t tick_count[CPU_MAX] = { 0 };
+/* Increments on every context switch on a CPU. An address space is freed only
+ * after this has advanced on every CPU, so no CR3 can still point at it. */
+static volatile uint64_t cpu_switch_seq[CPU_MAX] = { 0 };
 static spinlock_t run_queue_lock[CPU_MAX] = {0};
 
 /* Vector used to notify a core that new work was queued on it. */
@@ -129,6 +132,9 @@ _Noreturn void process_idle(pid_t pid)
 
     while (true) {
         process_t *t = NULL;
+
+        /* Reclaim retired address spaces whose grace period has closed. */
+        addrspace_reap();
 
         /* Step 1: Find a dead process in this core's run queue */
         spinlock_acquire(&(run_queue_lock[cpu_id]));
@@ -267,6 +273,7 @@ void do_context_switch(void *stack, int64_t mode)
     cpu->syscall_kstack = (uint64_t) next->kstack_top;
 
     tick_count[cpu_id]++;
+    __atomic_add_fetch(&cpu_switch_seq[cpu_id], 1, __ATOMIC_RELEASE);
 
     if (!(cpu->tss.rsp0 & 0xFFFF000000000000) || next->pid < 1) {
         kpanic("SCHED: CPU %ld kernel stack 0x%016lx addrspace 0x%016lx corrputed "
@@ -314,6 +321,13 @@ void do_context_switch(void *stack, int64_t mode)
     }
 
     exit_context_switch(next->context, next_cr3);
+}
+
+uint64_t sched_cpu_switch_seq(uint16_t cpu)
+{
+    if (cpu >= CPU_MAX)
+        return 0;
+    return __atomic_load_n(&cpu_switch_seq[cpu], __ATOMIC_ACQUIRE);
 }
 
 pid_t sched_get_pid()
