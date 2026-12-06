@@ -168,19 +168,35 @@ void exc_handler_proc(
             uint64_t pfpml4 = 0;
             uint64_t pfpte = 0;
 
+            uint64_t cr2pte = 0;
+            uint64_t ustack_lo = 0, ustack_hi = 0;
+            bool in_stack = false;
+
             read_cr("cr3", &pfcr3);
             if (pfa != NULL) {
                 pfpml4 = (uint64_t) VIRT_TO_PHYS((uint64_t) pfa->PML4);
                 /* Only walk the tables when CR3 already is this process's
                  * PML4; otherwise the tables may belong to a freed space. */
-                if ((pfcr3 & ~0xfffULL) == (pfpml4 & ~0xfffULL))
+                if ((pfcr3 & ~0xfffULL) == (pfpml4 & ~0xfffULL)) {
                     pfpte = vmm_query(pfa, tr->rip & ~0xfffULL);
+                    cr2pte = vmm_query(pfa, cr2val & ~0xfffULL);
+                }
+            }
+            if (pfp != NULL && pfp->ustack_limit != NULL) {
+                ustack_lo = (uint64_t) pfp->ustack_limit;
+                ustack_hi = (uint64_t) pfp->ustack_top;
+                in_stack = (cr2val >= ustack_lo && cr2val < ustack_hi);
             }
             kloge("PFDBG pid %ld name %s cr2 0x%016lx rip 0x%016lx cr3 "
                   "0x%016lx pml4 0x%016lx refs %u pte 0x%016lx\n",
                   pfp ? (long) pfp->pid : -1L, pfp ? pfp->name : "?",
                   cr2val, tr->rip, pfcr3, pfpml4,
                   pfa ? pfa->refs : 0u, pfpte);
+            kloge("PFDBG2 err 0x%lx present %ld write %ld fetch %ld "
+                  "cr2pte 0x%016lx in_stack %d [0x%016lx,0x%016lx)\n",
+                  errcode, (long) (errcode & 1), (long) ((errcode >> 1) & 1),
+                  (long) ((errcode >> 4) & 1), cr2pte, (int) in_stack,
+                  ustack_lo, ustack_hi);
             kloge("User page fault at RIP 0x%016lx, addr 0x%016lx\n",
                   tr->rip, cr2val);
             kill_faulting_process(excno, tr);
