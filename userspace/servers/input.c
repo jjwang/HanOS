@@ -124,40 +124,10 @@ static void mouse_init(void)
     mouse_read();
 }
 
-/* Send a keyboard command and drain its ACK. The controller may answer with
- * 0xFE (resend) instead of 0xFA, so retry the command rather than consuming
- * the next command's ACK. */
-static void keyboard_cmd(uint8_t cmd)
-{
-    for (uint32_t attempt = 0; attempt < 3; attempt++) {
-        mouse_wait(1);
-        outb(PORT_DATA, cmd);
-
-        for (uint32_t t = 0; t < 100000; t++) {
-            uint8_t s = inb(PORT_CMD);
-
-            if (!(s & 0x01))
-                continue;
-
-            uint8_t ack = inb(PORT_DATA);
-
-            if (ack == 0xfa)
-                return;
-            if (ack == 0xfe)
-                break;
-        }
-    }
-}
-
-/* Set a fixed typematic (30 cps after 250 ms), then start scanning. The
- * firmware often leaves scanning off, and a fixed typematic makes the repeat
- * rate independent of the keyboard's stored setting. */
-static void keyboard_init(void)
-{
-    keyboard_cmd(0xF3);
-    keyboard_cmd(0x00);
-    keyboard_cmd(0xF4);
-}
+/* Keyboard scanning is enabled by the kernel (see kbd_enable() in pit.c)
+ * before this server starts polling port 0x60, so it sends no keyboard
+ * commands here: a command's 0xFA ACK would otherwise appear in the polled
+ * scancode stream. */
 
 static void send_key(uint64_t key_ep, uint64_t ch)
 {
@@ -426,6 +396,11 @@ static void ps2_byte(uint64_t key_ep, uint8_t raw)
     }
 }
 
+/* Drain every pending 8042 byte. Aux bytes go to the mouse decoder, keyboard
+ * bytes to the scancode decoder. The input server owns port 0x60 for both: the
+ * IRQ1/IRQ12 notifications only wake it to poll. Delivering keyboard scancodes
+ * from the kernel PIT ISR dropped keys under load, so the input server reads
+ * them here instead, the same path the touchpad already uses reliably. */
 static void ps2_drain(uint64_t key_ep)
 {
     for (uint32_t n = 0; n < 32; n++) {
@@ -433,13 +408,13 @@ static void ps2_drain(uint64_t key_ep)
         if (status < 0 || !(status & 0x01))
             break;
 
-        if (!((uint8_t) status & 0x20))
-            break;              /* keyboard: read by the kernel PIT tick */
-
         int64_t code = sys_ioport_access(0, PORT_DATA, 1, 0);
         if (code < 0)
             break;
-        mouse_byte(key_ep, (uint8_t) code);
+        if ((uint8_t) status & 0x20)
+            mouse_byte(key_ep, (uint8_t) code);
+        else
+            ps2_byte(key_ep, (uint8_t) code);
     }
 }
 
@@ -502,7 +477,6 @@ int32_t main(void)
     }
 
     mouse_init();
-    keyboard_init();
 
     if (bi.io_port_count > 1)
         serial_base = (uint16_t) bi.io_ports[1].first;

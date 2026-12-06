@@ -21,6 +21,7 @@
 #include <arch/x64/pit.h>
 #include <arch/x64/cpu.h>
 #include <arch/x64/idt.h>
+#include <arch/x64/hpet.h>
 #include <arch/x64/cmos.h>
 #include <arch/x64/isr_base.h>
 #include <ipc/irq.h>
@@ -36,20 +37,11 @@ static void pit_callback()
 {
     pit_ticks++;
 
-
-    /* Drain the PS/2 keyboard every tick. IRQ1 can be missed for the first
-     * byte (edge lost while interrupts were off at startup); the 8042 holds
-     * only one byte, so the following break code would overwrite the make and
-     * lose the key. This reliable 1 kHz drain reads the make in time and hands
-     * it to the input server as an IRQ1 notification. Aux (mouse) bytes are
-     * left for the input server. */
-    for (;;) {
-        uint8_t st = port_inb(0x64);
-
-        if (!(st & 0x01) || (st & 0x20))
-            break;
-        irq_deliver_data(1, (uint64_t) port_inb(0x60));
-    }
+    /* The PS/2 keyboard and mouse are drained by the userspace input server
+     * polling port 0x60 (ps2_drain), the same path the touchpad already uses
+     * reliably. Delivering keyboard scancodes from this ISR through the IRQ
+     * notify endpoint dropped keys under load, so the ISR only keeps the tick
+     * and wakes the USB HID drain thread here. */
 
     /* Service the USB HID drain thread. A timed sched_sleep wakeup proved
      * unreliable under load; sched_wake_key wakes the owner explicitly. 250 Hz
@@ -64,9 +56,41 @@ uint64_t pit_get_ticks(void)
     return pit_ticks;
 }
 
+/* Enable keyboard scanning from the kernel before the input server starts
+ * polling port 0x60. The 0xAE/0xF4 command sequence and its 0xFA ACK must be
+ * drained by a single owner; a userspace command would race with the input
+ * server's own poll and leave the ACK in the stream as a bogus scancode. */
+static void kbd_enable(void)
+{
+    /* Enable the keyboard port, then discard any byte the firmware left. */
+    port_outb(0x64, 0xAE);
+    for (int i = 0; i < 16; i++) {
+        if (!(port_inb(0x64) & 0x01))
+            break;
+        (void) port_inb(0x60);
+    }
+
+    /* 0xF4 = enable scanning. Wait for the input buffer before writing. */
+    for (int t = 0; t < 100000 && (port_inb(0x64) & 0x02); t++)
+        ;
+    port_outb(0x60, 0xF4);
+
+    /* Drain the 0xFA acknowledge. */
+    for (int t = 0; t < 100000; t++) {
+        uint8_t s = port_inb(0x64);
+
+        if (s & 0x01) {
+            if (port_inb(0x60) == 0xFA)
+                break;
+        }
+    }
+}
+
 void pit_init(void)
 {
     klogi("PIT: Set frequency to %dHz\n", PIT_FREQ_HZ);
+
+    kbd_enable();
 
     uint16_t x = 1193182 / PIT_FREQ_HZ;
     if ((1193182 % PIT_FREQ_HZ) > (PIT_FREQ_HZ / 2))
@@ -88,10 +112,15 @@ void pit_init(void)
 
 void pit_wait(uint64_t ms)
 {
-    volatile uint64_t target_ticks = pit_ticks + ms;
+    uint64_t start = pit_ticks;
+    uint64_t deadline = hpet_get_nanos() + ms * 1000000ULL;
 
-    while (true) {
-        if (pit_ticks >= target_ticks)
+    /* Wait on the PIT tick, but fall back to the HPET main counter. If a PIT
+     * interrupt is ever lost (for example, an IRQ0 ISR that failed to send
+     * EOI) pit_ticks would stop advancing and a pure tick wait would hang
+     * forever. The HPET keeps counting from MMIO regardless of interrupts. */
+    while ((pit_ticks - start) < ms) {
+        if (hpet_get_nanos() >= deadline)
             break;
         asm volatile ("nop;");
     }
