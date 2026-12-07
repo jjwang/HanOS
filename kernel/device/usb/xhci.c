@@ -657,18 +657,7 @@ static bool port_reset(uint8_t port, uint8_t * speed)
      * firmware-Disabled port is retrained through RxDetect; a port already in
      * U0 is left alone. */
     if ((portsc & PORTSC_CCS) || pls == 4) {
-        if (pls == 1 || pls == 2) {
-            mmio_wr(op_base + OP_PORTSC(port), keep | (1u << 16));
-
-            for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-                portsc = mmio_rd(op_base + OP_PORTSC(port));
-                if ((portsc & PORTSC_CCS) && (((portsc >> 5) & 0xf) == 0))
-                    break;
-                usb_delay_ms(1);
-            }
-            if (!(portsc & PORTSC_CCS) || (((portsc >> 5) & 0xf) != 0))
-                return false;
-        } else if (pls == 4) {
+        if (pls == 4) {
             mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
             for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
@@ -677,6 +666,13 @@ static bool port_reset(uint8_t port, uint8_t * speed)
                     break;
                 usb_delay_ms(1);
             }
+        } else if (pls == 1 || pls == 2) {
+            /* Writing the link state to U0 on this controller drops the
+             * trained device, and Address Device on a suspended U2 link fails
+             * with a transaction error. Try the address as-is so a device that
+             * is already in U0 enumerates, and report the state otherwise. */
+            klogi("USB: port %u SuperSpeed in U%u, addressing as-is\n",
+                  (uint32_t) port, (uint32_t) pls);
         }
     }
 
