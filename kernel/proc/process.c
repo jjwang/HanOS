@@ -224,6 +224,7 @@ process_t *process_make(const char *name, void (*entry)(pid_t),
           nproc->pid, name, nproc);
 
     if (mode == PROC_USER_MODE && pas != NULL) {
+        vmm_set_unmap_reason("ustack_pas");
         vmm_unmap(pas, (uint64_t) nproc->ustack_limit,
                   NUM_PAGES(STACK_SIZE));
     }

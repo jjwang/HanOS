@@ -106,6 +106,8 @@ void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
 {
     uint32_t i = 0;
 
+    vmm_set_unmap_reason("vma_remove_range");
+
     if (start >= end)
         return;
 
@@ -145,6 +147,7 @@ void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
 
 void vma_destroy(struct addrspace *as, vma_map_t * map)
 {
+    vmm_set_unmap_reason("vma_destroy");
     for (uint32_t i = 0; i < map->len; i++) {
         vma_t *v = &map->tab[i];
 

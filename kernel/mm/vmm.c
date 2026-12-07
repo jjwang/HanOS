@@ -43,6 +43,15 @@ static bool debug_info = false;
 vec_new_static(mem_map_t, global_mmap_list);
 static spinlock_t global_mmap_lock;
 
+/* Diagnostics: the call site that triggered the current unmap, read by the
+ * UNMAP probe. Best effort across CPUs; it only annotates a log line. */
+static const char *vmm_unmap_reason = "?";
+
+void vmm_set_unmap_reason(const char *why)
+{
+    vmm_unmap_reason = why;
+}
+
 static bool table_owned(addrspace_t * as, uint64_t phys)
 {
     uint64_t n = vec_length(&as->page_tables);
@@ -161,14 +170,6 @@ static void unmap_page(addrspace_t * addrspace, uint64_t vaddr)
         goto done;
 
     pt[pte] = 0;
-
-    /* Probe: an unmap of a low user page (the ELF code at 0x4000000000 and
-     * above) must not happen for a live process. Correlate this line with a
-     * following PFDBG to find who drops a live mapping. */
-    if (as->initialized && as != &kaddrspace
-        && vaddr >= 0x4000000000ULL && vaddr < 0x80000000000ULL)
-        klogi("UNMAP pml4 0x%016lx va 0x%016lx\n",
-              (uint64_t) VIRT_TO_PHYS((uint64_t) as->PML4), vaddr);
 
     if (as->initialized) {
         uint64_t cr3val;
@@ -301,6 +302,18 @@ void vmm_unmap(addrspace_t * addrspace, uint64_t vaddr, uint64_t np)
         }
         spinlock_release(&global_mmap_lock);
     }
+
+    /* Probe: an unmap that covers a low user page (the ELF code at
+     * 0x4000000000 and above) must not happen for a live process. Correlate
+     * this line with a following PFDBG to name the call site that dropped a
+     * live mapping. */
+    addrspace_t *uas = (addrspace == NULL ? &kaddrspace : addrspace);
+
+    if (uas->initialized && uas != &kaddrspace
+        && vaddr + np * PAGE_SIZE > 0x4000000000ULL
+        && vaddr < 0x80000000000ULL)
+        klogi("UNMAP %s pml4 0x%016lx va 0x%016lx np %ld\n", vmm_unmap_reason,
+              (uint64_t) VIRT_TO_PHYS((uint64_t) uas->PML4), vaddr, np);
 
     for (uint64_t i = 0; i < np * PAGE_SIZE; i += PAGE_SIZE)
         unmap_page(addrspace, vaddr + i);

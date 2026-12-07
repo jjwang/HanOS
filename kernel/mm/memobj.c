@@ -92,6 +92,7 @@ int32_t memobj_unmap(memobj_t * m, addrspace_t * as, uint64_t vaddr)
     if (m == NULL || as == NULL || (vaddr & (PAGE_SIZE - 1)))
         return -1;
 
+    vmm_set_unmap_reason("memobj");
     vmm_unmap(as, vaddr, vec_length(&m->pages));
     return 0;
 }
