@@ -61,37 +61,25 @@ static uint64_t gpu_heap_next = GPU_HEAP_VADDR;
 
 static bool desktop_active;
 static gfx_fb_t desktop_tex;
-static gfx_fb_t desktop_sprite;
-/* The composed scan-out is double buffered: compose into the back buffer,
- * then point the plane at it, so the display never scans a buffer that is
- * being written (tearing) and an empty scene fully replaces the old one. */
-static gfx_fb_t desktop_sprite_b;
-static int sprite_front;
-/* Set after a compose fills the back buffer; the flip to it happens at the
- * next frame start, not mid-frame, so the display never scans part of the old
- * and part of the new buffer. */
-static bool sprite_pending;
+static gfx_fb_t desktop_sprite;     /* console-sized; names the composed size */
+/* The console/window scan-out is triple buffered. The plane surface is latched
+ * at vertical blank, and the compose always targets the buffer that is two
+ * frames old, so it never writes a buffer the display is scanning or that is
+ * queued for the next flip. This removes the tear a double buffer shows when a
+ * compose lands before the previous flip latches. */
+static gfx_fb_t spr_buf[3];
+static int spr_wr;
+static uint32_t compose_frame;
 /* Window layer owned by the GPU and double buffered. The compositor draws
  * into one through a shared mapping; the GPU composes from the other. No
  * external present buffer is mapped into the GPU, so there is no remap and
  * no write/read race. */
 static gfx_fb_t win_bo[2];
 static int win_active;
-
-static gfx_fb_t *spr_front(void)
-{
-    return sprite_front ? &desktop_sprite_b : &desktop_sprite;
-}
-
-static gfx_fb_t *spr_back(void)
-{
-    return sprite_front ? &desktop_sprite : &desktop_sprite_b;
-}
 /* Hardware cursor position in desktop coordinates. The compositor tracks its
  * pointer in the same space and clamps to the desktop, so the cursor and the
  * hit test stay aligned. */
 static int32_t cursor_desk_x, cursor_desk_y;
-static uint32_t compose_frame;
 /* Reply endpoint of the window presenter waiting for the compose. */
 static int64_t ack_window_ep;
 static int64_t present_keep = 0;
@@ -108,7 +96,6 @@ static bool desktop_dirty;
 
 static uint32_t desktop_period;
 static uint32_t desktop_scroll;
-static uint32_t desktop_last_frame;
 static uint32_t layer_rng = 0x9e3779b9u;
 
 void gpu_log(const char *fmt, ...)
@@ -483,12 +470,14 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
      * background first (above) so it wins the GPU address space; if the second
      * scan-out buffer does not fit the compositor falls back to the single
      * buffered path below. */
-    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite_b))
-        klogw("gpu: second scan-out buffer allocation failed\n");
-    else
-        gpu_flush((const void *)desktop_sprite_b.obj.cpu_addr,
-                  (uint64_t)desktop_sprite_b.stride
-                  * desktop_sprite_b.height);
+    for (int i = 0; i < 3; i++) {
+        if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &spr_buf[i])) {
+            kloge("gpu: scan-out buffer %d allocation failed\n", i);
+            return false;
+        }
+        gpu_flush((const void *)spr_buf[i].obj.cpu_addr,
+                  (uint64_t)spr_buf[i].stride * spr_buf[i].height);
+    }
 
     desktop_width = width;
     desktop_height = height;
@@ -587,11 +576,10 @@ static bool gpu_desktop_commit(void)
              PLANE_CTL_ENABLE | sprite_format
              | (gpu_pci.gen9 ? PLANE_CTL_ALPHA_SW_PREMULTIPLY : 0)
              | PLANE_CTL_TILED_LINEAR);
-    sprite_front = 0;
-    gfx_outd(&gpu_pci, sprite_surf, (uint32_t)desktop_sprite.obj.gfx_addr);
+    spr_wr = 0;
+    gfx_outd(&gpu_pci, sprite_surf, (uint32_t)spr_buf[0].obj.gfx_addr);
     (void)gfx_ind(&gpu_pci, sprite_surf);
 
-    desktop_last_frame = gfx_pipe_frame();
     desktop_active = true;
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
     cursor_desk_y = (int32_t) desktop_spr_h / 2;
@@ -608,17 +596,8 @@ static void gpu_desktop_tick(void)
     if (!desktop_active)
         return;
 
-    uint32_t now = gfx_pipe_frame();
-
-    if (now == desktop_last_frame)
-        return;
-    desktop_last_frame = now;
-    /* Adopt the buffer composed last frame now, at the frame start, before any
-     * scan-out fetch of this frame. */
-    if (sprite_pending) {
-        sprite_front ^= 1;
-        sprite_pending = false;
-    }
+    /* Scroll the rain on the primary plane; the window surface is armed by the
+     * compose, which latches at vertical blank like this offset. */
     if (desktop_scroll >= LAYER_SCROLL_SPEED)
         desktop_scroll -= LAYER_SCROLL_SPEED;
     else
@@ -626,10 +605,11 @@ static void gpu_desktop_tick(void)
     gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
     gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
              (uint32_t)desktop_tex.obj.gfx_addr);
-    /* Re-arm the console sprite surface every frame, like the rain plane, so
-     * text the terminal writes into it is fetched promptly by the display. */
-    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-             (uint32_t)spr_front()->obj.gfx_addr);
+
+    /* Pace to about one display frame with a sleeping poll, so the console
+     * service still runs; the flips are latched by the GPU, so exact timing is
+     * unnecessary here. */
+    gfx_wait_vblank_frame();
 }
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
@@ -680,9 +660,9 @@ static void gpu_compose_desktop(void)
     if (!desktop_active)
         return;
 
-    /* Compose into the back buffer, then flip the plane to it. */
-    gfx_fb_t *dst_fb = desktop_sprite_b.mem_handle > 0 ? spr_back()
-        : &desktop_sprite;
+    /* Compose into the oldest of the three buffers, which the display is not
+     * scanning and which is not queued for the next flip. */
+    gfx_fb_t *dst_fb = &spr_buf[spr_wr];
     uint32_t dwidth = dst_fb->width;
     uint32_t dheight = dst_fb->height;
     uint8_t *dst = (uint8_t *) dst_fb->obj.cpu_addr;
@@ -756,15 +736,12 @@ static void gpu_compose_desktop(void)
                       (uint64_t) ch * dstride);
     }
 
-    if (desktop_sprite_b.mem_handle > 0) {
-        /* Back is fully composed. Flip the plane to it at the next frame start
-         * (gpu_desktop_tick), not here: switching mid-frame makes the display
-         * scan the top rows from the old buffer and the bottom from the new. */
-        sprite_pending = true;
-    } else {
-        gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-                 (uint32_t)desktop_sprite.obj.gfx_addr);
-    }
+    /* The buffer is fully composed and flushed. Arm the plane to it; the
+     * display latches the surface at the next vertical blank, and the buffer is
+     * three frames old, so no flip ever tears. */
+    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+             (uint32_t)dst_fb->obj.gfx_addr);
+    spr_wr = (spr_wr + 1) % 3;
 }
 
 
@@ -1016,10 +993,10 @@ int main(void)
         }
         if (!desktop_active && desktop_prepared)
             (void)gpu_desktop_commit();
-        gpu_desktop_tick();
+        /* Compose at most once per display frame so the triple buffer rotates
+         * one step per flip; two composes between flips would move the write
+         * pointer onto a buffer the display may still scan. */
         if (desktop_dirty && desktop_active) {
-            /* Compose at most once per display frame, so a storm of console
-             * flushes does not turn into a full-desk compose per message. */
             uint32_t fr = gfx_pipe_frame();
 
             if (fr != compose_frame) {
@@ -1032,5 +1009,7 @@ int main(void)
             desktop_dirty = false;
             ack_window();
         }
+        if (desktop_active)
+            gpu_desktop_tick();
     }
 }
