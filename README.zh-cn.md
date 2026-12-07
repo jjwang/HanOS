@@ -141,6 +141,21 @@ QEMU 覆盖 BIOS 与 UEFI 启动、AHCI 盘、EHCI/xHCI USB 存储。
 
 托管 runner 没有 `/dev/kvm`，启动测试用 TCG。本机 `make run` 用 KVM。
 
+## 开发
+
+- 开发团队：HanOS Development Team
+- 主程序员：Beifang Dadonghua（北方大冬瓜）
+
+## 路线图
+
+- 2021：完成初始提交，建立物理与虚拟内存管理。
+- 2022：加入调度、文件系统、ELF 加载与初始图形。
+- 2023：加入用户态、Shell、管道与部分 coreutils。
+- 2024：支持真实硬件、UEFI、多核与内存管理。
+- 2025：优化调度、管道、锁与性能。
+- 2026：加入 USB、Wayland、共享内存与桌面合成。
+- 2027：加入图形桌面、自托管与网络（计划中）。
+
 ## 文档
 
 `doxygen Doxyfile` 生成 HTML 文档。

@@ -159,6 +159,21 @@ Three GitHub Actions workflows live in `.github/workflows/`:
 
 Hosted runners have no `/dev/kvm`, so the boot test uses TCG. Local `make run` uses KVM.
 
+## Development
+
+- Team: HanOS Development Team
+- Lead developer: Beifang Dadonghua
+
+## Roadmap
+
+- 2021: initial commit; physical and virtual memory management.
+- 2022: add scheduling, file system, ELF loading, and initial graphics.
+- 2023: add user space, shell, pipes, and some coreutils.
+- 2024: support real hardware, UEFI, multicore, and memory management.
+- 2025: improve scheduling, pipes, locks, and performance.
+- 2026: add USB, Wayland, shared memory, and desktop compositing.
+- 2027: add a graphical desktop, self-hosting, and networking (planned).
+
 ## Documentation
 
 `doxygen Doxyfile` generates the HTML docs.
