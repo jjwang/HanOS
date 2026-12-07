@@ -1463,13 +1463,24 @@ void usb_hid_init(void)
           dev->device_id, caplen, max_slots, max_ports);
 
 
-    /* Reset and wait for the controller to come back. */
+    /* Do not issue HCRST. The firmware enumerated the boot U-Disk; a host
+     * controller reset wedges its SuperSpeed link (U2, then any wake drops it)
+     * and the kernel can no longer read the very disk it booted from. Halt the
+     * running controller instead, which stops the firmware's command ring
+     * without resetting the ports, so the rings below can be installed while
+     * halted and the device link state is preserved. */
     mmio_wr(op_base + OP_USBCMD, 0);
-    mmio_wr(op_base + OP_USBCMD, USBCMD_HCRST);
-    while (mmio_rd(op_base + OP_USBCMD) & USBCMD_HCRST)
-        ;
-    while (mmio_rd(op_base + OP_USBSTS) & USBSTS_CNR)
-        ;
+
+    for (uint32_t i = 0; i < 1000; i++) {
+        if (mmio_rd(op_base + OP_USBSTS) & USBSTS_HCH)
+            break;
+        usb_delay_ms(1);
+    }
+    for (uint32_t i = 0; i < 1000; i++) {
+        if (!(mmio_rd(op_base + OP_USBSTS) & USBSTS_CNR))
+            break;
+        usb_delay_ms(1);
+    }
 
     dcbaa = dma_alloc((max_slots + 1) * sizeof(uint64_t), NULL);
     cmd_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t), &cmd_ring_phys);
