@@ -34,6 +34,11 @@ Broadwell 观察：`input` 与 `tty` 在启动早期这样死掉。键盘服务�
 - `void process_free_addrspace(addrspace_t *as)`：减引用，或退役。
 - `void addrspace_reap(void)`：越过宽限期后销毁退役空间。由 idle 调用。
 - `uint64_t sched_cpu_switch_seq(uint16_t cpu)`：读某 CPU 的切换计数。
+- `bool vmm_fault_remap(addrspace_t *as, uint64_t vaddr)`：从仍拥有该页的 VMA 重映射缺页。
+
+内核预映射每个用户页，所以用户缺页即 Bug。源头修好前，缺页路径先调 `vmm_fault_remap`：按覆盖该页的 VMA 重映射并重试。它覆盖代码、栈、堆，让服务存活。丢页源头尚未定位。
+
+探针：`unmap_page` 在用户低地址页（ELF 基址 `0x4000000000` 及以上）被解除时打印 `UNMAP pml4 va`；`addrspace_destroy` 打印 `ASFREE pml4 refs`。缺页转储紧随其一行时，即指认丢映射的操作。
 
 ## 3. 覆盖范围
 
@@ -45,10 +50,13 @@ Broadwell 观察：`input` 与 `tty` 在启动早期这样死掉。键盘服务�
 - 复用的 PML4 物理值不变时的陈旧 TLB。`do_context_switch` 对同值情形翻转 CR4.PGE，那是另一处补丁。
 - 某 CPU 在计时器推进前停住。它的序号不变，回收停摆，页被占住。
 
+VMA 缺页路径是网，不是修复。它让服务存活，等定位丢活映射的操作。
+
 ## 4. 后续完善
 
 - 用所有权取代时间宽限。记录每个 CR3 持有者，持有集合清空后再释放。
 - 给每个地址空间打上代际或 PCID 标记，让复用的页表物理页可区分。
 - 按统计确定退役表大小。128 项溢出时立即释放。
 - 排查地址空间生命周期的引用计数错误，不只盯着复用窗口。
+- 借 UNMAP 与 ASFREE 探针定位丢活映射的操作。
 - 考虑页表页隔离池，使其在限定时间内离开通用分配器。

@@ -34,6 +34,11 @@ Interfaces:
 - `void process_free_addrspace(addrspace_t *as)`: subtract a reference, or retire the space.
 - `void addrspace_reap(void)`: destroy retired spaces past the grace period; runs from the idle loop.
 - `uint64_t sched_cpu_switch_seq(uint16_t cpu)`: read a CPU's switch counter.
+- `bool vmm_fault_remap(addrspace_t *as, uint64_t vaddr)`: remap a faulting user page from the VMA that still owns it.
+
+The kernel pre-maps every user page, so a user fault is a bug. Until the source is fixed, the fault path calls `vmm_fault_remap` first: it remaps the page from the covering VMA and retries. This covers code, stack and heap and keeps the server alive. The lost mapping's source stays open.
+
+Diagnostics: `unmap_page` logs `UNMAP pml4 va` when a low user page (at or above the ELF base `0x4000000000`) is unmapped, and `addrspace_destroy` logs `ASFREE pml4 refs`. A page-fault dump that follows one of these lines names the operation that dropped the mapping.
 
 ## 3. Scope
 
@@ -45,10 +50,13 @@ It does not cover:
 - Stale TLB entries when a reused PML4 keeps the same physical value. `do_context_switch` toggles CR4.PGE for the same-value case; that is a separate patch.
 - A CPU that stops before its timer advances. Its sequence does not change, reclamation stalls, and the pages stay held.
 
+The VMA fault path is a net, not the fix. It keeps servers alive while the operation that drops a live mapping is found.
+
 ## 4. Future Work
 
 - Replace the time grace with ownership. Record every CR3 holder and free when the holder set empties.
 - Tag each address space with a generation or a PCID, so a reused page-table physical page stays distinguishable.
 - Size the retire table by accounting. The 128-slot table frees at once on overflow.
 - Audit the address-space lifetime for a reference-count bug, not only the reuse window.
+- Find the operation that drops a live mapping, using the UNMAP and ASFREE probes.
 - Consider a quarantine pool for page-table pages, so they leave the general allocator for a bounded time.
