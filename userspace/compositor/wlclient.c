@@ -8,17 +8,90 @@
 #include <poll.h>
 #include <time.h>
 #include <wayland-client.h>
+#include "xdg-shell-client-protocol.h"
 
 static struct wl_display *dpy;
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct wl_seat *seat;
+static struct wl_output *output;
+static struct xdg_wm_base *wm_base;
 static struct wl_surface *surf;
+static struct xdg_surface *xdg_surf;
+static struct xdg_toplevel *xdg_top;
 static struct wl_buffer *buf;
 static uint32_t *px;
 static int W, H;
 static const char *role = "X";
 static uint32_t fill_c, edge_c;
+static volatile int configured;
+static volatile int frame_done;
+
+/* wl_output: read the geometry/mode so the client learns the display the way a
+ * standard client does. The test only needs the events to arrive. */
+static void out_geom(void *d, struct wl_output *o, int32_t x, int32_t y,
+                     int32_t pw, int32_t ph, int32_t sub, const char *make,
+                     const char *model, int32_t tr)
+{
+    (void) d; (void) o; (void) x; (void) y; (void) pw; (void) ph; (void) sub;
+    (void) make; (void) model; (void) tr;
+}
+
+static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w,
+                     int32_t h, int32_t refresh)
+{
+    (void) d; (void) o; (void) flags; (void) w; (void) h; (void) refresh;
+}
+
+static void out_done(void *d, struct wl_output *o)
+{
+    (void) d; (void) o;
+}
+
+static void out_scale(void *d, struct wl_output *o, int32_t f)
+{
+    (void) d; (void) o; (void) f;
+}
+
+static void out_name(void *d, struct wl_output *o, const char *n)
+{
+    (void) d; (void) o; (void) n;
+}
+
+static void out_desc(void *d, struct wl_output *o, const char *s)
+{
+    (void) d; (void) o; (void) s;
+}
+
+static const struct wl_output_listener outl = {
+    out_geom, out_mode, out_done, out_scale, out_name, out_desc
+};
+
+static void xdgs_configure(void *d, struct xdg_surface *s, uint32_t serial)
+{
+    (void) d;
+    xdg_surface_ack_configure(s, serial);
+    configured = 1;
+}
+
+static const struct xdg_surface_listener xdgs_listener = { xdgs_configure };
+
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial)
+{
+    (void) d;
+    xdg_wm_base_pong(b, serial);
+}
+
+static const struct xdg_wm_base_listener wm_listener = { wm_ping };
+
+static void frame_done_cb(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void) d; (void) t;
+    frame_done = 1;
+    wl_callback_destroy(cb);
+}
+
+static const struct wl_callback_listener frame_listener = { frame_done_cb };
 
 static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
                       uint32_t size)
@@ -94,6 +167,10 @@ static void g(void *d, struct wl_registry *r, uint32_t name, const char *iface,
         shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, wl_seat_interface.name))
         seat = wl_registry_bind(r, name, &wl_seat_interface, 7);
+    else if (!strcmp(iface, wl_output_interface.name))
+        output = wl_registry_bind(r, name, &wl_output_interface, 4);
+    else if (!strcmp(iface, xdg_wm_base_interface.name))
+        wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
 }
 
 static void rm(void *d, struct wl_registry *r, uint32_t n)
@@ -171,7 +248,15 @@ int main(int argc, char **argv)
         READY("E");
         return 1;
     }
+    if (wm_base == NULL) {
+        printf("wlc: %s no xdg_wm_base\n", role);
+        READY("E");
+        return 1;
+    }
     wl_seat_add_listener(seat, &sl, NULL);
+    xdg_wm_base_add_listener(wm_base, &wm_listener, NULL);
+    if (output != NULL)
+        wl_output_add_listener(output, &outl, NULL);
     wl_display_roundtrip(dpy);
 
     int stride = W * 4, size = stride * H;
@@ -194,7 +279,24 @@ int main(int argc, char **argv)
                                     WL_SHM_FORMAT_ARGB8888);
     wl_buffer_add_listener(buf, &bl, NULL);
     surf = wl_compositor_create_surface(comp);
-    wl_display_roundtrip(dpy);
+    xdg_surf = xdg_wm_base_get_xdg_surface(wm_base, surf);
+    xdg_surface_add_listener(xdg_surf, &xdgs_listener, NULL);
+    xdg_top = xdg_surface_get_toplevel(xdg_surf);
+    xdg_toplevel_set_title(xdg_top, role);
+    /* Initial commit without a buffer asks the compositor to configure. */
+    wl_surface_commit(surf);
+    wl_display_flush(dpy);
+    for (int w = 0; w < 200 && !configured; w++) {
+        struct pollfd pfd = {.fd = wl_display_get_fd(dpy), .events = POLLIN };
+
+        if (poll(&pfd, 1, 50) > 0)
+            wl_display_dispatch(dpy);
+    }
+    if (!configured) {
+        printf("wlc: %s configure FAIL\n", role);
+        READY("E");
+        return 1;
+    }
     READY("R");
     printf("wlc: %s ready %dx%d frames=%d\n", role, W, H, frames);
     fflush(stdout);
@@ -214,29 +316,30 @@ int main(int argc, char **argv)
             if (elapsed >= 10000)
                 break;
         }
-        /* Wait for the compositor to release the buffer from the previous
-         * frame before repainting it. The compositor copies the shm buffer into
-         * its own snapshot on commit, then sends wl_buffer.release; repainting
-         * earlier let that copy catch a half-drawn frame and tore the window.
-         * A bounded poll keeps the client from hanging if the compositor stops. */
-        while (buf_busy) {
-            struct pollfd pfd = { .fd = wl_display_get_fd(dpy),
-                .events = POLLIN };
+        /* Pace each frame to the compositor: ask for a frame callback, draw,
+         * commit, then wait for that callback and for the buffer release before
+         * touching the buffer again. The compositor answers the callback at its
+         * next composite. */
+        frame_done = 0;
+        struct wl_callback *fcb = wl_surface_frame(surf);
 
-            if (poll(&pfd, 1, 200) <= 0)
-                break;
-            if (wl_display_dispatch(dpy) < 0) {
-                printf("wlc: %s dispatch FAIL\n", role);
-                return 1;
-            }
-        }
-
+        wl_callback_add_listener(fcb, &frame_listener, NULL);
         paint(f);
         wl_surface_attach(surf, buf, 0, 0);
         wl_surface_damage_buffer(surf, 0, 0, W, H);
         buf_busy = 1;
         wl_surface_commit(surf);
         wl_display_flush(dpy);
+
+        for (int guard = 0; (!frame_done || buf_busy) && guard < 400; guard++) {
+            struct pollfd pfd = {.fd = wl_display_get_fd(dpy),
+                .events = POLLIN };
+
+            if (poll(&pfd, 1, 25) > 0 && wl_display_dispatch(dpy) < 0) {
+                printf("wlc: %s dispatch FAIL\n", role);
+                return 1;
+            }
+        }
         if ((f % 25) == 0 && f < frames) {
             printf("wlc: %s frame %d\n", role, f);
             fflush(stdout);

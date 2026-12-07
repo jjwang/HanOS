@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <protocol.h>
+#include "xdg-shell-server-protocol.h"
 
 #define DESK_W 800
 #define DESK_H 600
@@ -37,6 +38,13 @@ struct surface {
     int slot;
     int prev_x, prev_y, prev_w, prev_h;
     bool prev_has;
+    /* xdg-shell role: an xdg_surface (and its toplevel) attached to this
+     * wl_surface, the window geometry and the initial configure handshake. */
+    struct wl_resource *xdg_surface;
+    struct wl_resource *xdg_toplevel;
+    bool xdg_configured;
+    int win_w, win_h;
+    char title[64];
 };
 
 struct seat_client {
@@ -140,6 +148,10 @@ static void surface_free(struct wl_resource *r)
     if (s == NULL)
         return;
     surface_remove(s);
+    if (s->frame_cb != NULL) {
+        wl_resource_destroy(s->frame_cb);
+        s->frame_cb = NULL;
+    }
     if (s->px != NULL)
         munmap(s->px, (size_t) s->w * s->h * 4);
     if (s->fd >= 0)
@@ -201,6 +213,8 @@ static void place_surface(struct surface *s)
     s->placed = true;
 }
 
+static void xdg_send_configure(struct surface *s);
+
 static void s_destroy(struct wl_client *c, struct wl_resource *r)
 {
     (void) c;
@@ -226,17 +240,37 @@ static void s_damage(struct wl_client *c, struct wl_resource *r, int32_t x,
 
 static void s_frame(struct wl_client *c, struct wl_resource *r, uint32_t cb)
 {
-    (void) r;
-    /* Answer the frame request at once. The client may draw now; pacing comes
-     * from its own loop. Holding the callback until the next composite and
-     * destroying it later collides with the client-side object lifetime. */
+    struct surface *s = wl_resource_get_user_data(r);
     struct wl_resource *res = wl_resource_create(c, &wl_callback_interface, 1,
                                                  cb);
 
     if (res == NULL)
         return;
-    wl_callback_send_done(res, now_ms());
-    wl_resource_destroy(res);
+    if (s == NULL) {
+        wl_resource_destroy(res);
+        return;
+    }
+    /* Keep the callback and answer it at the next composite, so the client
+     * paces its repaint to the display instead of spinning. */
+    if (s->frame_cb != NULL)
+        wl_resource_destroy(s->frame_cb);
+    wl_resource_set_implementation(res, NULL, NULL, NULL);
+    s->frame_cb = res;
+}
+
+/* Send wl_callback.done to every surface waiting on a frame and drop the
+ * callbacks. The main loop calls this about once per display frame. */
+static void fire_frames(void)
+{
+    for (int i = 0; i < g_nsurf; i++) {
+        struct surface *s = g_surf[i];
+
+        if (s->frame_cb != NULL) {
+            wl_callback_send_done(s->frame_cb, now_ms());
+            wl_resource_destroy(s->frame_cb);
+            s->frame_cb = NULL;
+        }
+    }
 }
 
 static void s_set_region(struct wl_client *c, struct wl_resource *r,
@@ -249,6 +283,15 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
 {
     (void) c;
     struct surface *s = wl_resource_get_user_data(r);
+
+    /* xdg role: the first commit (normally with no buffer) asks the compositor
+     * to configure the window. Send the configure and wait for the client to
+     * ack and attach a buffer. */
+    if (s->xdg_surface != NULL && !s->xdg_configured) {
+        xdg_send_configure(s);
+        s->xdg_configured = true;
+        return;
+    }
 
     if (s->buffer != NULL) {
         struct wl_shm_buffer *b = wl_shm_buffer_get(s->buffer);
@@ -322,6 +365,242 @@ static const struct wl_surface_interface surface_impl = {
     s_destroy, s_attach, s_damage, s_frame, s_set_region, s_set_region,
     s_commit, s_transform, s_scale, s_damage_buffer, s_offset
 };
+
+/* ------------------------------------------------------------------ *
+ * xdg-shell: give a wl_surface a standard desktop role. The window is
+ * still placed and dragged by the compositor (see place_surface and the
+ * pointer handler); xdg only adds the configure/ack handshake so a normal
+ * Wayland client maps its surface.
+ * ------------------------------------------------------------------ */
+
+static void xdg_n0(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    (void) r;
+}
+
+static void xdg_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    wl_resource_destroy(r);
+}
+
+static void xdg_n_u(struct wl_client *c, struct wl_resource *r, uint32_t v)
+{
+    (void) c; (void) r; (void) v;
+}
+
+static void xdg_n_wh(struct wl_client *c, struct wl_resource *r, int32_t w,
+                     int32_t h)
+{
+    (void) c; (void) r; (void) w; (void) h;
+}
+
+static void xdg_n_xy(struct wl_client *c, struct wl_resource *r, int32_t x,
+                     int32_t y)
+{
+    (void) c; (void) r; (void) x; (void) y;
+}
+
+static void xdg_n_xywh(struct wl_client *c, struct wl_resource *r, int32_t x,
+                       int32_t y, int32_t w, int32_t h)
+{
+    (void) c; (void) r; (void) x; (void) y; (void) w; (void) h;
+}
+
+static void xdg_n_obj(struct wl_client *c, struct wl_resource *r,
+                      struct wl_resource *o)
+{
+    (void) c; (void) r; (void) o;
+}
+
+static void xdg_n_move(struct wl_client *c, struct wl_resource *r,
+                       struct wl_resource *seat, uint32_t serial)
+{
+    (void) c; (void) r; (void) seat; (void) serial;
+}
+
+static void xdg_n_resize(struct wl_client *c, struct wl_resource *r,
+                         struct wl_resource *seat, uint32_t serial,
+                         uint32_t edges)
+{
+    (void) c; (void) r; (void) seat; (void) serial; (void) edges;
+}
+
+static void xdg_n_show(struct wl_client *c, struct wl_resource *r,
+                       struct wl_resource *seat, uint32_t serial, int32_t x,
+                       int32_t y)
+{
+    (void) c; (void) r; (void) seat; (void) serial; (void) x; (void) y;
+}
+
+static void xdg_n_str(struct wl_client *c, struct wl_resource *r,
+                      const char *s)
+{
+    (void) c; (void) r; (void) s;
+}
+
+static void xdg_set_title(struct wl_client *c, struct wl_resource *r,
+                          const char *title)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL && title != NULL)
+        snprintf(s->title, sizeof(s->title), "%s", title);
+}
+
+/* xdg_popup: no popups are supported, but every request needs a handler so a
+ * client that creates one does not hit an unimplemented-request error. */
+static const struct xdg_popup_interface xdg_popup_impl = {
+    .destroy = xdg_destroy,
+    .grab = xdg_n_move,
+};
+
+static const struct xdg_positioner_interface xdg_positioner_impl = {
+    .destroy = xdg_destroy,
+    .set_size = xdg_n_wh,
+    .set_anchor_rect = xdg_n_xywh,
+    .set_anchor = xdg_n_u,
+    .set_gravity = xdg_n_u,
+    .set_constraint_adjustment = xdg_n_u,
+    .set_offset = xdg_n_xy,
+    .set_reactive = xdg_n0,
+    .set_parent_size = xdg_n_wh,
+    .set_parent_configure = xdg_n_u,
+};
+
+static void xdg_send_configure(struct surface *s)
+{
+    if (s->xdg_toplevel == NULL || s->xdg_surface == NULL)
+        return;
+
+    struct wl_array states;
+
+    wl_array_init(&states);
+    /* width/height 0 lets the client pick its own size; it draws at its
+     * natural dimensions, which the compositor reads from the buffer. */
+    xdg_toplevel_send_configure(s->xdg_toplevel, 0, 0, &states);
+    xdg_surface_send_configure(s->xdg_surface, ++g_serial);
+    wl_array_release(&states);
+}
+
+static void xdg_surface_ack_configure(struct wl_client *c,
+                                      struct wl_resource *r, uint32_t serial)
+{
+    (void) c; (void) r; (void) serial;
+}
+
+static void xdg_surface_set_geom(struct wl_client *c, struct wl_resource *r,
+                                 int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    (void) c; (void) x; (void) y;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL && w > 0 && h > 0) {
+        s->win_w = w;
+        s->win_h = h;
+    }
+}
+
+static void xdg_surface_get_popup(struct wl_client *c, struct wl_resource *r,
+                                  uint32_t id, struct wl_resource *parent,
+                                  struct wl_resource *positioner)
+{
+    (void) parent; (void) positioner;
+    struct surface *s = wl_resource_get_user_data(r);
+    struct wl_resource *res = wl_resource_create(c, &xdg_popup_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res != NULL)
+        wl_resource_set_implementation(res, &xdg_popup_impl, s, NULL);
+}
+
+static const struct xdg_toplevel_interface xdg_toplevel_impl = {
+    .destroy = xdg_destroy,
+    .set_parent = xdg_n_obj,
+    .set_title = xdg_set_title,
+    .set_app_id = xdg_n_str,
+    .show_window_menu = xdg_n_show,
+    .move = xdg_n_move,
+    .resize = xdg_n_resize,
+    .set_max_size = xdg_n_wh,
+    .set_min_size = xdg_n_wh,
+    .set_maximized = xdg_n0,
+    .unset_maximized = xdg_n0,
+    .set_fullscreen = xdg_n_obj,
+    .unset_fullscreen = xdg_n0,
+    .set_minimized = xdg_n0,
+};
+
+static void xdg_surface_get_toplevel(struct wl_client *c,
+                                     struct wl_resource *r, uint32_t id)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+    struct wl_resource *res = wl_resource_create(c, &xdg_toplevel_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res == NULL)
+        return;
+    wl_resource_set_implementation(res, &xdg_toplevel_impl, s, NULL);
+    if (s != NULL)
+        s->xdg_toplevel = res;
+}
+
+static const struct xdg_surface_interface xdg_surface_impl = {
+    .destroy = xdg_destroy,
+    .get_toplevel = xdg_surface_get_toplevel,
+    .get_popup = xdg_surface_get_popup,
+    .set_window_geometry = xdg_surface_set_geom,
+    .ack_configure = xdg_surface_ack_configure,
+};
+
+static void xdg_get_xdg_surface(struct wl_client *c, struct wl_resource *r,
+                                uint32_t id, struct wl_resource *surface)
+{
+    struct surface *s = wl_resource_get_user_data(surface);
+
+    if (s == NULL)
+        return;
+    struct wl_resource *res = wl_resource_create(c, &xdg_surface_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res == NULL)
+        return;
+    wl_resource_set_implementation(res, &xdg_surface_impl, s, NULL);
+    s->xdg_surface = res;
+}
+
+static void xdg_create_positioner(struct wl_client *c, struct wl_resource *r,
+                                  uint32_t id)
+{
+    struct wl_resource *res = wl_resource_create(c, &xdg_positioner_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res != NULL)
+        wl_resource_set_implementation(res, &xdg_positioner_impl, NULL, NULL);
+}
+
+static const struct xdg_wm_base_interface xdg_wm_base_impl = {
+    .destroy = xdg_destroy,
+    .create_positioner = xdg_create_positioner,
+    .get_xdg_surface = xdg_get_xdg_surface,
+    .pong = xdg_n_u,
+};
+
+static void bind_xdg_wm_base(struct wl_client *c, void *data, uint32_t v,
+                             uint32_t id)
+{
+    (void) data;
+    struct wl_resource *r = wl_resource_create(c, &xdg_wm_base_interface, v, id);
+
+    if (r != NULL)
+        wl_resource_set_implementation(r, &xdg_wm_base_impl, NULL, NULL);
+}
 
 static void comp_create_surface(struct wl_client *c, struct wl_resource *r,
                                 uint32_t id)
@@ -913,7 +1192,9 @@ int main(int argc, char **argv)
     wl_display_init_shm(wd);
     if (!wl_global_create(wd, &wl_compositor_interface, 4, NULL, bind_compositor)
         || !wl_global_create(wd, &wl_output_interface, 4, NULL, bind_output)
-        || !wl_global_create(wd, &wl_seat_interface, 7, NULL, bind_seat)) {
+        || !wl_global_create(wd, &wl_seat_interface, 7, NULL, bind_seat)
+        || !wl_global_create(wd, &xdg_wm_base_interface, 1, NULL,
+                             bind_xdg_wm_base)) {
         printf("compositor: global FAIL\n");
         return 1;
     }
@@ -977,6 +1258,16 @@ int main(int argc, char **argv)
         if (g_dirty) {
             g_dirty = false;
             render();
+        }
+        /* Answer frame callbacks about once per display frame so clients pace
+         * their repaint to the compositor. */
+        {
+            static uint32_t last_frame;
+
+            if (now_ms() - last_frame >= 16) {
+                last_frame = now_ms();
+                fire_frames();
+            }
         }
         wl_display_flush_clients(wd);
         wl_event_loop_dispatch(wl_display_get_event_loop(wd), 2);
