@@ -45,6 +45,13 @@ struct surface {
     bool xdg_configured;
     int win_w, win_h;
     char title[64];
+    /* Subsurface: rendered above its parent at (sx,sy) in parent-local space
+     * instead of as an independent window. */
+    struct surface *parent;
+    struct surface *child[MAX_SURF];
+    int nchild;
+    int sx, sy;
+    bool is_subsurf;
 };
 
 struct seat_client {
@@ -148,6 +155,22 @@ static void surface_free(struct wl_resource *r)
     if (s == NULL)
         return;
     surface_remove(s);
+    if (s->is_subsurf && s->parent != NULL) {
+        struct surface *p = s->parent;
+
+        for (int i = 0; i < p->nchild; i++) {
+            if (p->child[i] == s) {
+                for (int j = i; j + 1 < p->nchild; j++)
+                    p->child[j] = p->child[j + 1];
+                p->nchild--;
+                break;
+            }
+        }
+        s->parent = NULL;
+    }
+    /* Orphan any children so they stop drawing once their parent is gone. */
+    for (int i = 0; i < s->nchild; i++)
+        s->child[i]->parent = NULL;
     if (s->frame_cb != NULL) {
         wl_resource_destroy(s->frame_cb);
         s->frame_cb = NULL;
@@ -327,7 +350,7 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
                         memcpy((uint8_t *) s->px + (size_t) y * w * 4,
                                data + (size_t) y * stride, (size_t) w * 4);
                     s->has = true;
-                    if (!s->placed)
+                    if (!s->placed && !s->is_subsurf)
                         place_surface(s);
                     g_dirty = true;
                 }
@@ -600,6 +623,75 @@ static void bind_xdg_wm_base(struct wl_client *c, void *data, uint32_t v,
 
     if (r != NULL)
         wl_resource_set_implementation(r, &xdg_wm_base_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ *
+ * wl_subcompositor / wl_subsurface: a subsurface draws above its parent
+ * at a parent-local offset, not as an independent window.
+ * ------------------------------------------------------------------ */
+
+static void sub_set_position(struct wl_client *c, struct wl_resource *r,
+                             int32_t x, int32_t y)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL) {
+        s->sx = x;
+        s->sy = y;
+        g_dirty = true;
+    }
+}
+
+static const struct wl_subsurface_interface subsurface_impl = {
+    .destroy = xdg_destroy,
+    .set_position = sub_set_position,
+    .place_above = xdg_n_obj,
+    .place_below = xdg_n_obj,
+    .set_sync = xdg_n0,
+    .set_desync = xdg_n0,
+};
+
+static void sub_get_subsurface(struct wl_client *c, struct wl_resource *r,
+                               uint32_t id, struct wl_resource *surface,
+                               struct wl_resource *parent)
+{
+    (void) r;
+    struct surface *cs = wl_resource_get_user_data(surface);
+    struct surface *ps = wl_resource_get_user_data(parent);
+
+    if (cs == NULL || ps == NULL)
+        return;
+    struct wl_resource *res = wl_resource_create(c, &wl_subsurface_interface,
+                                                 1, id);
+
+    if (res == NULL)
+        return;
+    wl_resource_set_implementation(res, &subsurface_impl, cs, NULL);
+    surface_remove(cs);
+    cs->is_subsurf = true;
+    cs->parent = ps;
+    cs->sx = 0;
+    cs->sy = 0;
+    if (ps->nchild < MAX_SURF)
+        ps->child[ps->nchild++] = cs;
+    g_dirty = true;
+}
+
+static const struct wl_subcompositor_interface subcompositor_impl = {
+    .destroy = xdg_destroy,
+    .get_subsurface = sub_get_subsurface,
+};
+
+static void bind_subcompositor(struct wl_client *c, void *data, uint32_t v,
+                               uint32_t id)
+{
+    (void) data;
+    struct wl_resource *r = wl_resource_create(c, &wl_subcompositor_interface,
+                                               v, id);
+
+    if (r != NULL)
+        wl_resource_set_implementation(r, &subcompositor_impl, NULL, NULL);
 }
 
 static void comp_create_surface(struct wl_client *c, struct wl_resource *r,
@@ -1078,6 +1170,36 @@ static void setup_gpu_window(void)
     comp_log("compositor: window layer unavailable, framebuffer path\n");
 }
 
+/* Draw a surface at screen (bx,by), then its subsurfaces above it at their
+ * parent-local offsets. */
+static void draw_surface(uint32_t *desk, int rw, struct surface *s, int bx,
+                         int by)
+{
+    if (s->has && s->px != NULL) {
+        for (int y = 0; y < s->h; y++) {
+            int ty = by + y;
+            int tx = bx, sx = 0, w = s->w;
+
+            if (ty < 0 || ty >= g_desk_h)
+                continue;
+            if (tx < 0) {
+                sx = -tx;
+                w += tx;
+                tx = 0;
+            }
+            if (tx + w > rw)
+                w = rw - tx;
+            if (w <= 0)
+                continue;
+            memcpy(&desk[(size_t) ty * rw + tx],
+                   &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
+        }
+    }
+    for (int i = 0; i < s->nchild; i++)
+        draw_surface(desk, rw, s->child[i], bx + s->child[i]->sx,
+                     by + s->child[i]->sy);
+}
+
 static void render(void)
 {
     int rw = g_desk_w;
@@ -1100,26 +1222,7 @@ static void render(void)
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
-        if (!s->has || s->px == NULL)
-            continue;
-        for (int y = 0; y < s->h; y++) {
-            int ty = s->y + y;
-            int tx = s->x, sx = 0, w = s->w;
-
-            if (ty < 0 || ty >= g_desk_h)
-                continue;
-            if (tx < 0) {
-                sx = -tx;
-                w += tx;
-                tx = 0;
-            }
-            if (tx + w > rw)
-                w = rw - tx;
-            if (w <= 0)
-                continue;
-            memcpy(&desk[(size_t) ty * rw + tx],
-                   &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
-        }
+        draw_surface(desk, rw, s, s->x, s->y);
     }
     if (g_win_active) {
         present_win(g_win_back);
@@ -1194,7 +1297,9 @@ int main(int argc, char **argv)
         || !wl_global_create(wd, &wl_output_interface, 4, NULL, bind_output)
         || !wl_global_create(wd, &wl_seat_interface, 7, NULL, bind_seat)
         || !wl_global_create(wd, &xdg_wm_base_interface, 1, NULL,
-                             bind_xdg_wm_base)) {
+                             bind_xdg_wm_base)
+        || !wl_global_create(wd, &wl_subcompositor_interface, 1, NULL,
+                             bind_subcompositor)) {
         printf("compositor: global FAIL\n");
         return 1;
     }
