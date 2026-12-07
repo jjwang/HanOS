@@ -165,8 +165,10 @@ int32_t main(void)
             printf("init: exec sh failed\n");
             sys_exit(1);
         } else {
-            /* This is parent process, note that child process id is pid. */
-            sys_wait(-1);
+            /* Wait for this shell/login child only. sys_wait(-1) waits for every
+             * child to exit, and the compositor forked above never exits, so it
+             * would block forever and never restart login. */
+            sys_wait(pid);
         }
     }
     return 0;
