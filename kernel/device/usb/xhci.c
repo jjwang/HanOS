@@ -650,26 +650,14 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         return true;
     }
 
-    /* SuperSpeed (or firmware-Disabled) port. If the link is already up (U0,
-     * pls 0) leave it alone: forcing RxDetect here tears down a trained link
-     * and the immediate retrain races, which made a SuperSpeed device
-     * enumerate only intermittently. Only revive a port still polling or left
-     * Disabled by the firmware. */
+    /* SuperSpeed (or firmware-Disabled) port. On this controller any link
+     * write to a SuperSpeed port drops the trained link: a Link State Write to
+     * U0 clears CCS, and a warm reset leaves the port Disabled with no device.
+     * Leave the port untouched and let the device's USB2 companion carry it at
+     * High Speed instead. Only a firmware-Disabled port is retrained through
+     * RxDetect. */
     if ((portsc & PORTSC_CCS) || pls == 4) {
-        if (pls == 1 || pls == 2) {
-            /* U1/U2: the link is enabled but in a low-power sub-state. Bring it
-             * back to U0 with a Link State Write instead of RxDetect, which
-             * would tear a trained SuperSpeed link down and race its retrain. */
-            mmio_wr(op_base + OP_PORTSC(port), keep | (1u << 16));
-
-            for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-                portsc = mmio_rd(op_base + OP_PORTSC(port));
-                if (((portsc >> 5) & 0xf) == 0)
-                    break;
-                usb_delay_ms(1);
-            }
-        } else if (pls != 0) {
-            /* Polling/Disabled/RxDetect: retrain through RxDetect. */
+        if (pls == 4) {
             mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
             for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
@@ -679,6 +667,9 @@ static bool port_reset(uint8_t port, uint8_t * speed)
                 usb_delay_ms(1);
             }
         }
+        /* A connected SuperSpeed port is left untouched: the firmware already
+         * trained the link and any write to it drops the device. A control
+         * transfer wakes it from U2, so Address Device is attempted as-is. */
     }
 
     if (!(portsc & PORTSC_CCS))
@@ -1652,21 +1643,45 @@ void usb_hid_init(void)
         uint16_t vid = (uint16_t) (desc[8] | (desc[9] << 8));
         uint16_t pid = (uint16_t) (desc[10] | (desc[11] << 8));
 
-        /* Configuration descriptor: read the 9-byte header first to learn
+        /* Configuration descriptor: read the 9-byte header to learn
          * wTotalLength, then read exactly that many bytes. A large single
-         * control read of 255 bytes fails on real controllers. */
-        uint32_t cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, 9,
-                                             ctrl_buf_phys);
-        uint16_t cfg_total = (uint16_t) (desc[2] | (desc[3] << 8));
+         * control read of 255 bytes fails on real controllers, and a stalled
+         * transfer can leave the bounce buffer holding stale bytes, which once
+         * classified a U-Disk as an audio device. Validate the header and the
+         * length, retry, then parse only within the reported size. */
+        uint32_t cfg_cc = 0;
+        uint16_t cfg_total = 0;
+        bool cfg_ok = false;
 
-        if (cfg_cc == CC_SUCCESS && cfg_total > 9) {
-            if (cfg_total > 255)
-                cfg_total = 255;
+        for (uint32_t attempt = 0; attempt < 3; attempt++) {
+            cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, 9,
+                                        ctrl_buf_phys);
+            if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2) {
+                usb_delay_ms(5);
+                continue;
+            }
+
+            cfg_total = (uint16_t) (desc[2] | (desc[3] << 8));
+            if (cfg_total < 9 || cfg_total > 255) {
+                usb_delay_ms(5);
+                continue;
+            }
+
             cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, cfg_total,
                                         ctrl_buf_phys);
+            if (cfg_cc == CC_SUCCESS && desc[0] == 9 && desc[1] == 2
+                && (uint16_t) (desc[2] | (desc[3] << 8)) == cfg_total) {
+                cfg_ok = true;
+                break;
+            }
+
+            usb_delay_ms(5);
         }
-        if (cfg_cc != CC_SUCCESS) {
-            kloge("USB: config descriptor on port %u failed cc %u total %u\n",
+        /* A transfer can report success yet leave the bounce buffer stale. Do
+         * not parse a descriptor that never passed validation: classify the
+         * device only from a buffer whose header and length check out. */
+        if (!cfg_ok) {
+            kloge("USB: config descriptor on port %u invalid (cc %u total %u)\n",
                   port, cfg_cc, cfg_total);
             continue;
         }
@@ -1696,7 +1711,7 @@ void usb_hid_init(void)
             uint8_t len = desc[off];
             uint8_t dtype = desc[off + 1];
 
-            if (len < 2)
+            if (len < 2 || (uint32_t) off + len > total)
                 break;
             if (dtype == 4) {           /* interface */
                 if (!have_iface) {
