@@ -1653,29 +1653,56 @@ void usb_hid_init(void)
         uint16_t cfg_total = 0;
         bool cfg_ok = false;
 
-        for (uint32_t attempt = 0; attempt < 3; attempt++) {
+        for (uint32_t attempt = 0; attempt < 6; attempt++) {
             cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, 9,
                                         ctrl_buf_phys);
             if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2) {
-                usb_delay_ms(5);
+                usb_delay_ms(3);
                 continue;
             }
 
             cfg_total = (uint16_t) (desc[2] | (desc[3] << 8));
             if (cfg_total < 9 || cfg_total > 255) {
-                usb_delay_ms(5);
+                usb_delay_ms(3);
                 continue;
             }
 
             cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, cfg_total,
                                         ctrl_buf_phys);
-            if (cfg_cc == CC_SUCCESS && desc[0] == 9 && desc[1] == 2
-                && (uint16_t) (desc[2] | (desc[3] << 8)) == cfg_total) {
+            if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2
+                || (uint16_t) (desc[2] | (desc[3] << 8)) != cfg_total) {
+                usb_delay_ms(3);
+                continue;
+            }
+
+            /* A transfer can report success yet return stale bytes. Walk the
+             * descriptor chain: every bLength must be sane and the walk must
+             * land exactly on wTotalLength, and at least one interface must be
+             * present. A garbage read fails this, so read again. This is what
+             * stops a U-Disk from being classified as an audio device. */
+            uint32_t off = 0;
+            bool chain_ok = true;
+            bool has_iface = false;
+
+            while (off < cfg_total) {
+                uint8_t len = desc[off];
+                uint8_t dt = desc[off + 1];
+
+                if (len < 2 || off + len > cfg_total) {
+                    chain_ok = false;
+                    break;
+                }
+                if (dt == 4)
+                    has_iface = true;
+                off += len;
+            }
+
+            if (chain_ok && off == cfg_total && has_iface) {
                 cfg_ok = true;
                 break;
             }
 
-            usb_delay_ms(5);
+            usb_delay_ms(3);
         }
         /* A transfer can report success yet leave the bounce buffer stale. Do
          * not parse a descriptor that never passed validation: classify the
