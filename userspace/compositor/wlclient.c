@@ -103,9 +103,15 @@ static void rm(void *d, struct wl_registry *r, uint32_t n)
 
 static const struct wl_registry_listener rl = { g, rm };
 
+/* Set when this client still owns the single shm buffer. The compositor copies
+ * it into its own snapshot on commit and then releases it; repainting before
+ * the release tears the copy the compositor is making. */
+static volatile int buf_busy;
+
 static void buf_rel(void *d, struct wl_buffer *b)
 {
     (void) d; (void) b;
+    buf_busy = 0;
 }
 
 static const struct wl_buffer_listener bl = { buf_rel };
@@ -208,19 +214,29 @@ int main(int argc, char **argv)
             if (elapsed >= 10000)
                 break;
         }
-        paint(f);
-        wl_surface_attach(surf, buf, 0, 0);
-        wl_surface_damage_buffer(surf, 0, 0, W, H);
-        wl_surface_commit(surf);
-        wl_display_flush(dpy);
-        struct pollfd pfd = { .fd = wl_display_get_fd(dpy), .events = POLLIN };
+        /* Wait for the compositor to release the buffer from the previous
+         * frame before repainting it. The compositor copies the shm buffer into
+         * its own snapshot on commit, then sends wl_buffer.release; repainting
+         * earlier let that copy catch a half-drawn frame and tore the window.
+         * A bounded poll keeps the client from hanging if the compositor stops. */
+        while (buf_busy) {
+            struct pollfd pfd = { .fd = wl_display_get_fd(dpy),
+                .events = POLLIN };
 
-        if (poll(&pfd, 1, 30) > 0 && (pfd.revents & POLLIN)) {
+            if (poll(&pfd, 1, 200) <= 0)
+                break;
             if (wl_display_dispatch(dpy) < 0) {
                 printf("wlc: %s dispatch FAIL\n", role);
                 return 1;
             }
         }
+
+        paint(f);
+        wl_surface_attach(surf, buf, 0, 0);
+        wl_surface_damage_buffer(surf, 0, 0, W, H);
+        buf_busy = 1;
+        wl_surface_commit(surf);
+        wl_display_flush(dpy);
         if ((f % 25) == 0 && f < frames) {
             printf("wlc: %s frame %d\n", role, f);
             fflush(stdout);
