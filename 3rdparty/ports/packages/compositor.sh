@@ -20,3 +20,8 @@ echo "wlclient: $STAGE/bin/wlclient"
     "$SRC/wltest.c" -lwayland-client -lffi -o "$STAGE/bin/wltest"
 "$STRIP" --strip-unneeded "$STAGE/bin/wltest"
 echo "wltest: $STAGE/bin/wltest"
+
+"$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
+    "$SRC/wlsub.c" -lwayland-client -lffi -o "$STAGE/bin/wlsub"
+"$STRIP" --strip-unneeded "$STAGE/bin/wlsub"
+echo "wlsub: $STAGE/bin/wlsub"

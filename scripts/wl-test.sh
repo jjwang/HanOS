@@ -56,7 +56,7 @@ else:
 log = open(log_path, "ab", buffering=0)
 seen = False
 tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n"]
+lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n", b"/data/bin/wlsub\n"]
 
 while True:
     try:
@@ -185,7 +185,8 @@ fi
 
 i=0
 while [ "$i" -lt "$WAIT_TEST" ]; do
-    grep -aq 'wltest: launcher done' "$LOG" 2>/dev/null && break
+    grep -aq 'wlsub: done' "$LOG" 2>/dev/null && break
+    grep -aq 'wlsub: no wl_subcompositor\|wlsub: globals FAIL\|wlsub: buffer FAIL' "$LOG" 2>/dev/null && break
     sleep 1; i=$((i + 1))
 done
 
@@ -212,6 +213,8 @@ check 'wlc: B key code='                'key routed to focused client'
 check 'wltest: A exited status=0'       'client A exit'
 check 'wltest: B exited status=0'       'client B exit'
 check 'wltest: launcher done' 'launcher completion'
+check 'wlsub: ready' 'subsurface created'
+check 'wlsub: done' 'subsurface test completed'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then
     echo "wl: guest reported failure" >&2
