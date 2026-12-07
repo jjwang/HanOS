@@ -650,14 +650,25 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         return true;
     }
 
-    /* SuperSpeed (or firmware-Disabled) port. On this controller any link
-     * write to a SuperSpeed port drops the trained link: a Link State Write to
-     * U0 clears CCS, and a warm reset leaves the port Disabled with no device.
-     * Leave the port untouched and let the device's USB2 companion carry it at
-     * High Speed instead. Only a firmware-Disabled port is retrained through
-     * RxDetect. */
+    /* SuperSpeed port. A device in U1/U2 leaves Address Device with a
+     * transaction error (cc 4) because the link is suspended. Write the link
+     * state to U0 and wait for the device to answer; CCS can drop for a moment
+     * while the link retrains, so wait for it to come back at U0. A
+     * firmware-Disabled port is retrained through RxDetect; a port already in
+     * U0 is left alone. */
     if ((portsc & PORTSC_CCS) || pls == 4) {
-        if (pls == 4) {
+        if (pls == 1 || pls == 2) {
+            mmio_wr(op_base + OP_PORTSC(port), keep | (1u << 16));
+
+            for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
+                portsc = mmio_rd(op_base + OP_PORTSC(port));
+                if ((portsc & PORTSC_CCS) && (((portsc >> 5) & 0xf) == 0))
+                    break;
+                usb_delay_ms(1);
+            }
+            if (!(portsc & PORTSC_CCS) || (((portsc >> 5) & 0xf) != 0))
+                return false;
+        } else if (pls == 4) {
             mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
             for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
@@ -667,9 +678,6 @@ static bool port_reset(uint8_t port, uint8_t * speed)
                 usb_delay_ms(1);
             }
         }
-        /* A connected SuperSpeed port is left untouched: the firmware already
-         * trained the link and any write to it drops the device. A control
-         * transfer wakes it from U2, so Address Device is attempted as-is. */
     }
 
     if (!(portsc & PORTSC_CCS))
@@ -1607,7 +1615,17 @@ void usb_hid_init(void)
             if (speed < 1)
                 break;
 
-            uint32_t addr_cc = address_device(slot, port, speed, dev_ctx);
+            /* A SuperSpeed device waking from U2 can answer the first Address
+             * Device with a transaction error; retry the same speed briefly
+             * before falling back to a slower one. */
+            uint32_t addr_cc = 0;
+
+            for (int32_t r = 0; r < 3; r++) {
+                addr_cc = address_device(slot, port, speed, dev_ctx);
+                if (addr_cc == CC_SUCCESS)
+                    break;
+                usb_delay_ms(10);
+            }
 
             if (addr_cc != CC_SUCCESS) {
                 klogi("USB: port %u speed %u address cc %u\n", port, speed,
