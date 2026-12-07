@@ -394,6 +394,11 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
  * PML4 to the allocator. */
 static void addrspace_destroy(addrspace_t * as)
 {
+    /* Probe: match this PML4 against a later PFDBG. An address space destroyed
+     * while one of its processes still runs is the source of the lost pages. */
+    klogi("ASFREE pml4 0x%016lx refs %u\n",
+          (uint64_t) VIRT_TO_PHYS((uint64_t) as->PML4), as->refs);
+
     vma_destroy(as, &as->vmas);
     addrspace_owned_destroy(as);
 

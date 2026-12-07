@@ -162,6 +162,14 @@ static void unmap_page(addrspace_t * addrspace, uint64_t vaddr)
 
     pt[pte] = 0;
 
+    /* Probe: an unmap of a low user page (the ELF code at 0x4000000000 and
+     * above) must not happen for a live process. Correlate this line with a
+     * following PFDBG to find who drops a live mapping. */
+    if (as->initialized && as != &kaddrspace
+        && vaddr >= 0x4000000000ULL && vaddr < 0x80000000000ULL)
+        klogi("UNMAP pml4 0x%016lx va 0x%016lx\n",
+              (uint64_t) VIRT_TO_PHYS((uint64_t) as->PML4), vaddr);
+
     if (as->initialized) {
         uint64_t cr3val;
         read_cr("cr3", &cr3val);
@@ -233,6 +241,41 @@ uint64_t vmm_query(addrspace_t * addrspace, uint64_t vaddr)
         return 0;
 
     return pt[pte];
+}
+
+/* Resolve a user page fault from the process's own VMA table. A page whose VMA
+ * still owns its physical range is remapped from that range when the leaf is
+ * absent or lost its writable bit; the fault then retries successfully. This
+ * covers code, stack and heap, and keeps a server alive through a lost mapping
+ * instead of killing it. Returns false when the page is genuinely unmapped (no
+ * VMA) or already correct, which lets the fault path kill the process. */
+bool vmm_fault_remap(addrspace_t * as, uint64_t vaddr)
+{
+    if (as == NULL)
+        return false;
+
+    uint64_t pg = vaddr & ~0xfffULL;
+
+    for (uint32_t i = 0; i < as->vmas.len; i++) {
+        vma_t *v = &as->vmas.tab[i];
+
+        if (pg < v->start || pg >= v->end)
+            continue;
+
+        uint64_t cur = vmm_query(as, pg);
+        bool lost = (cur == 0);
+        bool readonly = !(cur & VMM_FLAG_READWRITE);
+
+        if (!lost && !(readonly && (v->flags & VMM_FLAG_READWRITE)))
+            return false;
+
+        uint64_t phys = (v->paddr + (pg - v->start)) & ~0xfffULL;
+
+        vmm_map(as, pg, phys, 1, v->flags);
+        return true;
+    }
+
+    return false;
 }
 
 /* Map a physical range into a process address space. Intended for device MMIO and

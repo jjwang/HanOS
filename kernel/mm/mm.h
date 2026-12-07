@@ -136,6 +136,7 @@ void vmm_map(addrspace_t * addrspace, uint64_t vaddr, uint64_t paddr,
 void vmm_unmap(addrspace_t * addrspace, uint64_t vaddr, uint64_t np);
 uint64_t vmm_get_paddr(addrspace_t * addrspace, uint64_t vaddr);
 uint64_t vmm_query(addrspace_t * addrspace, uint64_t vaddr);
+bool vmm_fault_remap(addrspace_t * as, uint64_t vaddr);
 void vmm_map_process_phys(addrspace_t * addrspace, uint64_t vaddr,
                        uint64_t paddr, uint64_t np, uint64_t flags);
 void addrspace_owned_add(addrspace_t * as, const mem_map_t * m);

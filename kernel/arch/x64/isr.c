@@ -187,6 +187,17 @@ void exc_handler_proc(
                 ustack_hi = (uint64_t) pfp->ustack_top;
                 in_stack = (cr2val >= ustack_lo && cr2val < ustack_hi);
             }
+
+            /* Resolve the fault from the process's VMA table: a page that a VMA
+             * still owns is re-mapped and retried, so a lost or de-writable
+             * leaf does not kill the server (code, stack or heap). Only act
+             * when CR3 already is this process's PML4. */
+            if (pfa != NULL
+                && (pfcr3 & ~0xfffULL) == (pfpml4 & ~0xfffULL)
+                && vmm_fault_remap(pfa, cr2val)) {
+                return;
+            }
+
             kloge("PFDBG pid %ld name %s cr2 0x%016lx rip 0x%016lx cr3 "
                   "0x%016lx pml4 0x%016lx refs %u pte 0x%016lx\n",
                   pfp ? (long) pfp->pid : -1L, pfp ? pfp->name : "?",
