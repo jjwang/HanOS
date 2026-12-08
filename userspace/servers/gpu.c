@@ -44,14 +44,7 @@
 #define LAYER_SCROLL_SPEED  8
 #define LAYER_PERIOD_SCREENS 4
 
-typedef struct {
-    uint8_t magic[2];
-    uint8_t mode;
-    uint8_t charsize;
-    uint8_t data[];
-} psf1_t;
-
-extern psf1_t term_font_norm;
+#include "gpu_rain_font.h"
 
 static gfx_pci_t gpu_pci;
 static gfx_gtt_t gpu_gtt;
@@ -341,13 +334,14 @@ static uint32_t layer_get(gfx_fb_t *fb, int32_t x, int32_t y)
 static void layer_glyph(gfx_fb_t *fb, int32_t x, int32_t y, uint8_t ch,
                         uint32_t color)
 {
-    const psf1_t *font = &term_font_norm;
-    const uint8_t *glyph = font->data + (uint32_t)ch * font->charsize;
+    if (ch < 0x20 || ch > 0x7e)
+        ch = ' ';
+    const unsigned char *glyph = gpu_font_ascii[ch - 0x20];
 
-    for (uint32_t i = 0; i < font->charsize; i++) {
+    for (uint32_t i = 0; i < GPU_FONT_H; i++) {
         uint8_t bits = glyph[i];
 
-        for (uint32_t k = 0; k < 8; k++)
+        for (uint32_t k = 0; k < GPU_FONT_W; k++)
             if (bits & (0x80u >> k))
                 layer_pixel(fb, x + (int32_t)k, y + (int32_t)i, color);
     }
@@ -376,7 +370,7 @@ static void layer_tex_build(gfx_fb_t *tex, uint32_t period_rows,
         "01010101010101011123456789ABCDEF#$%&*<>[]{}()/=+-:.";
     uint32_t ns = sizeof(set) - 1;
     uint32_t ncol = tex->width / 8;
-    uint32_t fh = term_font_norm.charsize;
+    uint32_t fh = GPU_FONT_H;
 
     memset((void *)tex->obj.cpu_addr, 0, (uint64_t)tex->stride * tex->height);
 
@@ -436,10 +430,9 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     if (width == 0 || height == 0)
         return false;
 
-    screen_rows = (height + term_font_norm.charsize - 1)
-        / term_font_norm.charsize;
+    screen_rows = (height + GPU_FONT_H - 1) / GPU_FONT_H;
     desktop_period_rows = LAYER_PERIOD_SCREENS * screen_rows;
-    tex_h = (desktop_period_rows + screen_rows) * term_font_norm.charsize;
+    tex_h = (desktop_period_rows + screen_rows) * GPU_FONT_H;
 
     if (!gpu_fb_alloc(width, tex_h, &desktop_tex)) {
         kloge("gpu: rain texture allocation failed\n");
@@ -542,7 +535,7 @@ static bool gpu_desktop_commit(void)
 
     ctl = gfx_ind(&gpu_pci, primary_ctl);
     gfx_outd(&gpu_pci, primary_ctl, 0);
-    desktop_scroll = desktop_period_rows * term_font_norm.charsize;
+    desktop_scroll = desktop_period_rows * GPU_FONT_H;
     desktop_period = desktop_scroll;
     gfx_outd(&gpu_pci, primary_pos, 0);
     gfx_outd(&gpu_pci, primary_size,

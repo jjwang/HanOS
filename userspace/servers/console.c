@@ -37,18 +37,6 @@
 #include FT_FREETYPE_H
 #endif
 
-/**
- * @brief PSF1 bitmap font header
- */
-typedef struct {
-    uint8_t magic[2];
-    uint8_t mode;
-    uint8_t charsize;
-    uint8_t data[];
-} psf1_t;
-
-extern psf1_t term_font_norm;
-extern psf1_t term_font_bold;
 
 static void clog(const char *fmt, ...);
 
@@ -361,16 +349,12 @@ static void draw_glyph_px(uint32_t x, uint32_t y, uint8_t ch, uint32_t fgc,
     }
 #endif
 
-    psf1_t *f = bold ? &term_font_bold : &term_font_norm;
-    uint32_t off = (uint32_t) ch * f->charsize;
-    static const uint8_t masks[8] = { 128, 64, 32, 16, 8, 4, 2, 1 };
-
+    (void) fgc;
+    (void) bold;
+    /* Fonts load only once the VFS is up; before that, fill the cell. */
     for (uint32_t i = 0; i < FONT_H; i++) {
-        for (uint32_t k = 0; k < FONT_W; k++) {
-            uint32_t c = (i < f->charsize && (f->data[off + i] & masks[k]))
-                ? fgc : bgc;
-            putpixel(x + k, y + i, c);
-        }
+        for (uint32_t k = 0; k < FONT_W; k++)
+            putpixel(x + k, y + i, bgc);
         mark_row(y + i);
     }
 }
@@ -402,10 +386,13 @@ static void draw_glyph_cp(uint32_t col, uint32_t row, uint32_t cp,
         return;
     }
 #endif
-    uint8_t ch = (cp < 0x100) ? (uint8_t) cp : '?';
-
-    for (uint32_t w = 0; w < width; w++)
-        draw_glyph_px(x + w * FONT_W, y, (w == 0) ? ch : ' ', fgc, bgc, bold);
+    (void) fgc;
+    (void) bold;
+    for (uint32_t i = 0; i < FONT_H; i++) {
+        for (uint32_t k = 0; k < pixw; k++)
+            putpixel(x + k, y + i, bgc);
+        mark_row(y + i);
+    }
 }
 
 static void fill_cell(uint32_t col, uint32_t row, uint32_t color)
