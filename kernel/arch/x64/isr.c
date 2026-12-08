@@ -209,6 +209,15 @@ void exc_handler_proc(
                   errcode, (long) (errcode & 1), (long) ((errcode >> 1) & 1),
                   (long) ((errcode >> 4) & 1), cr2pte, (int) in_stack,
                   ustack_lo, ustack_hi);
+            /* Dump the VMA ranges so a fault with no covering VMA shows
+             * whether the segment list itself is intact. */
+            if (pfa != NULL) {
+                uint32_t nv = (uint32_t) pfa->vmas.len;
+
+                for (uint32_t vi = 0; vi < nv && vi < 8; vi++)
+                    kloge("PFVMA [%u] 0x%016lx-0x%016lx\n", vi,
+                          pfa->vmas.tab[vi].start, pfa->vmas.tab[vi].end);
+            }
             kloge("User page fault at RIP 0x%016lx, addr 0x%016lx\n",
                   tr->rip, cr2val);
             kill_faulting_process(excno, tr);
