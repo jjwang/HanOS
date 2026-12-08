@@ -182,7 +182,7 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports-hdd/lib/; \
 	done
 	if [ -f $(PORTS_STAGE)/bin/bash ]; then cp -f $(PORTS_STAGE)/bin/bash initrd-ports-hdd/bin/bash; fi
-	for app in compositor wlclient wltest wlsub; do \
+	for app in compositor wlclient wltest wlsub wlpop; do \
 		[ -f $(PORTS_STAGE)/bin/$$app ] && cp -f $(PORTS_STAGE)/bin/$$app initrd-ports-hdd/bin/; \
 	done
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin

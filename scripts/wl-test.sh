@@ -56,7 +56,7 @@ else:
 log = open(log_path, "ab", buffering=0)
 seen = False
 tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n", b"/data/bin/wlsub\n"]
+lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n", b"/data/bin/wlsub\n", b"/bin/wlpop\n"]
 
 while True:
     try:
@@ -185,8 +185,9 @@ fi
 
 i=0
 while [ "$i" -lt "$WAIT_TEST" ]; do
-    grep -aq 'wlsub: done' "$LOG" 2>/dev/null && break
+    grep -aq 'wlpop: done' "$LOG" 2>/dev/null && break
     grep -aq 'wlsub: no wl_subcompositor\|wlsub: globals FAIL\|wlsub: buffer FAIL' "$LOG" 2>/dev/null && break
+    grep -aq 'wlpop: no xdg_wm_base\|wlpop: globals FAIL\|wlpop: buffer FAIL\|wlpop: .* configure FAIL' "$LOG" 2>/dev/null && break
     sleep 1; i=$((i + 1))
 done
 
@@ -215,6 +216,11 @@ check 'wltest: B exited status=0'       'client B exit'
 check 'wltest: launcher done' 'launcher completion'
 check 'wlsub: ready' 'subsurface created'
 check 'wlsub: done' 'subsurface test completed'
+check 'wlpop: toplevel ready' 'popup parent toplevel'
+check 'wlpop: popup configure' 'popup configure handshake'
+check 'compositor: popup' 'popup placed by positioner'
+check 'wlpop: popup configured' 'popup buffer applied'
+check 'wlpop: done' 'popup test completed'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then
     echo "wl: guest reported failure" >&2
