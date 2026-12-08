@@ -14,12 +14,14 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-client-protocol.h"
+#include "viewporter-client-protocol.h"
 
 static struct wl_display *dpy;
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct xdg_wm_base *wm;
 static struct zxdg_decoration_manager_v1 *deco_mgr;
+static struct wp_viewporter *viewporter;
 static int top_cfg, pop_cfg;
 
 static struct wl_buffer *make_buf(int w, int h, uint32_t color, int *out_fd)
@@ -103,6 +105,8 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name,
     else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name))
         deco_mgr = wl_registry_bind(r, name,
                                     &zxdg_decoration_manager_v1_interface, 1);
+    else if (!strcmp(iface, wp_viewporter_interface.name))
+        viewporter = wl_registry_bind(r, name, &wp_viewporter_interface, 1);
 }
 
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n)
@@ -175,6 +179,15 @@ int main(void)
             ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
     } else {
         printf("wlpop: no decoration manager\n");
+    }
+    if (viewporter != NULL) {
+        struct wp_viewport *vp = wp_viewporter_get_viewport(viewporter, top);
+
+        wp_viewport_set_destination(vp, 120, 80);
+        printf("wlpop: viewport set\n");
+        fflush(stdout);
+    } else {
+        printf("wlpop: no viewporter\n");
     }
     wl_surface_commit(top);
     wl_display_flush(dpy);

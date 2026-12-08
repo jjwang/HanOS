@@ -221,6 +221,8 @@ check 'wlpop: popup configure' 'popup configure handshake'
 check 'compositor: popup' 'popup placed by positioner'
 check 'wlpop: popup configured' 'popup buffer applied'
 check 'wlpop: decoration mode' 'server-side decoration negotiation'
+check 'wlpop: viewport set' 'viewporter used by client'
+check 'compositor: viewport dest 120x80' 'viewporter destination applied'
 check 'wlpop: done' 'popup test completed'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then

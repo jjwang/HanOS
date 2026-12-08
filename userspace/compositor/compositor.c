@@ -16,6 +16,7 @@
 #include <protocol.h>
 #include "xdg-shell-server-protocol.h"
 #include "xdg-decoration-server-protocol.h"
+#include "viewporter-server-protocol.h"
 
 #define DESK_W 800
 #define DESK_H 600
@@ -45,6 +46,10 @@ struct surface {
     struct wl_resource *xdg_toplevel;
     struct wl_resource *xdg_popup;
     struct wl_resource *decoration;
+    struct wl_resource *viewport;
+    int vp_dw, vp_dh;           /* wp_viewport destination size, 0 = unset */
+    bool vp_src_set;
+    int vp_sx, vp_sy, vp_sw, vp_sh;     /* wp_viewport source rect, pixels */
     bool xdg_configured;
     bool is_popup;
     int popup_rel_x, popup_rel_y;   /* popup origin in parent-local coords */
@@ -187,6 +192,20 @@ static void surface_free(struct wl_resource *r)
     /* Orphan any children so they stop drawing once their parent is gone. */
     for (int i = 0; i < s->nchild; i++)
         s->child[i]->parent = NULL;
+    /* libwayland may destroy the wl_surface before its xdg_popup / viewport /
+     * decoration / xdg_surface resources. Drop their back-pointers now so
+     * their destructors cannot touch this freed surface. */
+    struct wl_resource **drops[] = {
+        &s->xdg_popup, &s->viewport, &s->decoration,
+        &s->xdg_toplevel, &s->xdg_surface
+    };
+
+    for (size_t di = 0; di < sizeof(drops) / sizeof(drops[0]); di++) {
+        if (*drops[di] != NULL) {
+            wl_resource_set_user_data(*drops[di], NULL);
+            *drops[di] = NULL;
+        }
+    }
     if (s->frame_cb != NULL) {
         wl_resource_destroy(s->frame_cb);
         s->frame_cb = NULL;
@@ -953,6 +972,107 @@ static void bind_decoration(struct wl_client *c, void *data, uint32_t v,
 }
 
 /* ------------------------------------------------------------------ *
+ * wp_viewporter / wp_viewport: crop and scale a surface. set_destination
+ * sets the on-screen size the buffer is scaled to; set_source crops a buffer
+ * rectangle that is scaled to that size. The renderer applies both.
+ * ------------------------------------------------------------------ */
+
+static void vp_set_source(struct wl_client *c, struct wl_resource *r,
+                          wl_fixed_t x, wl_fixed_t y, wl_fixed_t w,
+                          wl_fixed_t h)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s == NULL)
+        return;
+    int sx = wl_fixed_to_int(x), sy = wl_fixed_to_int(y);
+    int sw = wl_fixed_to_int(w), sh = wl_fixed_to_int(h);
+
+    if (sw <= 0 || sh <= 0) {
+        s->vp_src_set = false;
+        return;
+    }
+    s->vp_sx = sx < 0 ? 0 : sx;
+    s->vp_sy = sy < 0 ? 0 : sy;
+    s->vp_sw = sw;
+    s->vp_sh = sh;
+    s->vp_src_set = true;
+    g_dirty = true;
+}
+
+static void vp_set_destination(struct wl_client *c, struct wl_resource *r,
+                               int32_t w, int32_t h)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s == NULL)
+        return;
+    if (w > 0 && h > 0) {
+        s->vp_dw = w;
+        s->vp_dh = h;
+    } else {
+        s->vp_dw = 0;
+        s->vp_dh = 0;
+    }
+    g_dirty = true;
+    comp_log("compositor: viewport dest %dx%d\n", s->vp_dw, s->vp_dh);
+}
+
+static void vp_res_destroy(struct wl_resource *r)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL) {
+        if (s->viewport == r)
+            s->viewport = NULL;
+        s->vp_dw = 0;
+        s->vp_dh = 0;
+        s->vp_src_set = false;
+    }
+}
+
+static const struct wp_viewport_interface vp_impl = {
+    .destroy = xdg_destroy,
+    .set_source = vp_set_source,
+    .set_destination = vp_set_destination,
+};
+
+static void vp_get_viewport(struct wl_client *c, struct wl_resource *r,
+                            uint32_t id, struct wl_resource *surface)
+{
+    struct surface *s = wl_resource_get_user_data(surface);
+
+    if (s == NULL)
+        return;
+    struct wl_resource *res = wl_resource_create(c, &wp_viewport_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res == NULL)
+        return;
+    wl_resource_set_implementation(res, &vp_impl, s, vp_res_destroy);
+    s->viewport = res;
+}
+
+static const struct wp_viewporter_interface vp_mgr_impl = {
+    .destroy = xdg_destroy,
+    .get_viewport = vp_get_viewport,
+};
+
+static void bind_viewporter(struct wl_client *c, void *data, uint32_t v,
+                            uint32_t id)
+{
+    (void) data;
+    struct wl_resource *r = wl_resource_create(c, &wp_viewporter_interface, v,
+                                               id);
+
+    if (r != NULL)
+        wl_resource_set_implementation(r, &vp_mgr_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ *
  * wl_subcompositor / wl_subsurface: a subsurface draws above its parent
  * at a parent-local offset, not as an independent window.
  * ------------------------------------------------------------------ */
@@ -1502,24 +1622,83 @@ static void setup_gpu_window(void)
 static void draw_surface(uint32_t *desk, int rw, struct surface *s, int bx,
                          int by)
 {
-    if (s->has && s->px != NULL) {
-        for (int y = 0; y < s->h; y++) {
-            int ty = by + y;
-            int tx = bx, sx = 0, w = s->w;
+    /* wp_viewport: output size and cropped source rect, in buffer pixels. */
+    int ow = s->w, oh = s->h;
+    int sx0 = 0, sy0 = 0, sw = s->w, sh = s->h;
+    bool scaled = false;
 
-            if (ty < 0 || ty >= g_desk_h)
-                continue;
-            if (tx < 0) {
-                sx = -tx;
-                w += tx;
-                tx = 0;
+    if (s->vp_dw > 0 && s->vp_dh > 0) {
+        ow = s->vp_dw;
+        oh = s->vp_dh;
+        scaled = true;
+    }
+    if (s->vp_src_set) {
+        sx0 = s->vp_sx;
+        sy0 = s->vp_sy;
+        sw = s->vp_sw;
+        sh = s->vp_sh;
+        if (sx0 < 0)
+            sx0 = 0;
+        if (sy0 < 0)
+            sy0 = 0;
+        if (sx0 + sw > s->w)
+            sw = s->w - sx0;
+        if (sy0 + sh > s->h)
+            sh = s->h - sy0;
+        if (sw < 1)
+            sw = 1;
+        if (sh < 1)
+            sh = 1;
+        scaled = true;
+    }
+
+    if (s->has && s->px != NULL) {
+        if (!scaled) {
+            for (int y = 0; y < s->h; y++) {
+                int ty = by + y;
+                int tx = bx, sx = 0, w = s->w;
+
+                if (ty < 0 || ty >= g_desk_h)
+                    continue;
+                if (tx < 0) {
+                    sx = -tx;
+                    w += tx;
+                    tx = 0;
+                }
+                if (tx + w > rw)
+                    w = rw - tx;
+                if (w <= 0)
+                    continue;
+                memcpy(&desk[(size_t) ty * rw + tx],
+                       &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
             }
-            if (tx + w > rw)
-                w = rw - tx;
-            if (w <= 0)
-                continue;
-            memcpy(&desk[(size_t) ty * rw + tx],
-                   &s->px[(size_t) y * s->w + sx], (size_t) w * 4);
+        } else {
+            /* Nearest-neighbour scale of the source rect to the destination
+             * size. */
+            for (int oy = 0; oy < oh; oy++) {
+                int ty = by + oy;
+                int sy = sy0 + (oh > 0 ? oy * sh / oh : 0);
+
+                if (ty < 0 || ty >= g_desk_h)
+                    continue;
+                if (sy < 0)
+                    sy = 0;
+                if (sy >= s->h)
+                    sy = s->h - 1;
+                for (int ox = 0; ox < ow; ox++) {
+                    int tx = bx + ox;
+                    int sx = sx0 + (ow > 0 ? ox * sw / ow : 0);
+
+                    if (tx < 0 || tx >= rw)
+                        continue;
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= s->w)
+                        sx = s->w - 1;
+                    desk[(size_t) ty * rw + tx] =
+                        s->px[(size_t) sy * s->w + sx];
+                }
+            }
         }
     }
     for (int i = 0; i < s->nchild; i++)
@@ -1627,6 +1806,8 @@ int main(int argc, char **argv)
                              bind_xdg_wm_base)
         || !wl_global_create(wd, &zxdg_decoration_manager_v1_interface, 1, NULL,
                              bind_decoration)
+        || !wl_global_create(wd, &wp_viewporter_interface, 1, NULL,
+                             bind_viewporter)
         || !wl_global_create(wd, &wl_subcompositor_interface, 1, NULL,
                              bind_subcompositor)) {
         printf("compositor: global FAIL\n");

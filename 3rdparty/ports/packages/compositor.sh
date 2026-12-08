@@ -7,7 +7,8 @@ SRC="$ROOT/userspace/compositor"
 "$PORTS/cc-dynamic" -I"$ROOT/userspace/include" -I"$ROOT/include" \
     -I"$STAGE/include" -L"$STAGE/lib" \
     "$SRC/compositor.c" "$SRC/xdg-shell-protocol.c" \
-    "$SRC/xdg-decoration-protocol.c" "$ROOT/userspace/runtime/sysfunc.c" \
+    "$SRC/xdg-decoration-protocol.c" "$SRC/viewporter-protocol.c" \
+    "$ROOT/userspace/runtime/sysfunc.c" \
     -lwayland-server -lffi -o "$STAGE/bin/compositor"
 "$STRIP" --strip-unneeded "$STAGE/bin/compositor"
 echo "compositor: $STAGE/bin/compositor"
@@ -29,6 +30,6 @@ echo "wlsub: $STAGE/bin/wlsub"
 
 "$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
     "$SRC/wlpop.c" "$SRC/xdg-shell-protocol.c" "$SRC/xdg-decoration-protocol.c" \
-    -lwayland-client -lffi -o "$STAGE/bin/wlpop"
+    "$SRC/viewporter-protocol.c" -lwayland-client -lffi -o "$STAGE/bin/wlpop"
 "$STRIP" --strip-unneeded "$STAGE/bin/wlpop"
 echo "wlpop: $STAGE/bin/wlpop"
