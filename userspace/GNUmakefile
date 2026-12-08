@@ -83,6 +83,12 @@ BINS      := bin/cat bin/echo bin/hansh bin/help bin/init bin/ls bin/pwd bin/rm 
 CELF      := $(SERVERS) $(BINS)
 
 # The console server links libvterm, so it builds through its own rule.
+BASEFONTS := ../3rdparty/build/ports/base-fonts
+ifeq ($(CONSOLE_FT),1)
+LC_FLAGS += -DCONSOLE_FT -I$(BASEFONTS)/include -I$(BASEFONTS)/include/freetype2
+CONSOLE_FT_LIBS := $(BASEFONTS)/lib/libfreetype.a $(BASEFONTS)/lib/libpng.a $(BASEFONTS)/lib/libz.a
+endif
+
 CONSOLE   := servers/console
 
 # The GPU server links the Intel display driver.
@@ -203,6 +209,7 @@ servers/gpu: servers/gpu.o servers/gpu_cursor.o $(HONOS_RT) _help.o font.o $(MUS
 servers/console: servers/console.o $(VTERM_OBJS) $(HONOS_RT) _help.o font.o $(MUSL_CRT1)
 	$(LD) $(LD_FLAGS) \
 		$(MUSL_CRT1) $(MUSL_CRTI) $< $(VTERM_OBJS) $(HONOS_RT) font.o _help.o \
+		$(CONSOLE_FT_LIBS) \
 		-L$(MUSL_LIB) -lc -lgcc $(MUSL_CRTN) -o $@
 	$(STRIP) --strip-unneeded $@
 

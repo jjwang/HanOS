@@ -55,6 +55,7 @@ $(PORTS_STAMP): 3rdparty/ports/build.sh 3rdparty/ports/cc \
 		3rdparty/ports/common.sh $(wildcard 3rdparty/ports/packages/*.sh) \
 		$(MUSL_LIB)
 	3rdparty/ports/build.sh $(PORTS_PACKAGES)
+	3rdparty/ports/build-fonts-large.sh
 
 $(MUSL_SHARED): 3rdparty/musl/build-shared.sh $(MUSL_LIB)
 	3rdparty/musl/build-shared.sh
@@ -144,7 +145,7 @@ indent:
 	$(MAKE) indent -C kernel
 	$(MAKE) indent -C userspace
 
-initrd: $(MUSL_SHARED) $(SYSROOT_STAMP)
+initrd: $(MUSL_SHARED) $(SYSROOT_STAMP) $(PORTS_DEP)
 	mkdir -p initrd initrd/lib
 	cp -rf sysroot/* initrd
 	mkdir -p initrd/usr/include
@@ -156,7 +157,7 @@ initrd: $(MUSL_SHARED) $(SYSROOT_STAMP)
 	mkdir -p initrd/usr/local/bin
 	mkdir -p initrd/lib
 	if [ -f $(NATIVE_GCC)/lib/libstdc++.so.6 ]; then cp -f $(NATIVE_GCC)/lib/libstdc++.so.6 initrd/lib/; fi
-	$(MAKE) -C userspace
+	$(MAKE) -C userspace CONSOLE_FT=$(WITH_PORTS)
 
 # Both images carry the same initrd; build it once so a sequential or
 # parallel make does not race on the archive.

@@ -27,9 +27,15 @@
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sysfunc.h>
 
 #include <vterm.h>
+
+#ifdef CONSOLE_FT
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#endif
 
 /**
  * @brief PSF1 bitmap font header
@@ -43,6 +49,57 @@ typedef struct {
 
 extern psf1_t term_font_norm;
 extern psf1_t term_font_bold;
+
+static void clog(const char *fmt, ...);
+
+/* FreeType faces for the terminal grid. The PSF bitmap stays as a fallback if
+ * the fonts are missing, so the terminal never goes blank. */
+#ifdef CONSOLE_FT
+static FT_Library cft;
+static FT_Face f_mono, f_cjk, f_emoji;
+static bool cft_ok;
+
+static void ft_init(void)
+{
+    int ei = (int) FT_Init_FreeType(&cft);
+    int fdp = open("/usr/share/fonts/JetBrainsMono.ttf", 0);
+    long fsz = -1;
+
+    if (fdp >= 0) {
+        fsz = lseek(fdp, 0, SEEK_END);
+        close(fdp);
+    }
+    int e1 = ei ? -1 : (int) FT_New_Face(cft,
+        "/usr/share/fonts/JetBrainsMono.ttf", 0, &f_mono);
+    int e2 = ei ? -1 : (int) FT_New_Face(cft,
+        "/usr/share/fonts/NotoSansSC.ttf", 0, &f_cjk);
+    int e3 = ei ? -1 : (int) FT_New_Face(cft,
+        "/usr/share/fonts/NotoColorEmoji.ttf", 0, &f_emoji);
+
+    if (e1)
+        f_mono = NULL;
+    if (e2)
+        f_cjk = NULL;
+    if (e3)
+        f_emoji = NULL;
+    cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
+    clog("console: ft ei=%d open=%d size=%ld e=%d/%d/%d\n", ei, fdp, fsz,
+         e1, e2, e3);
+}
+
+static bool ft_ready;
+static int ft_attempts;
+
+static void ft_ensure(void)
+{
+    if (ft_ready || ft_attempts >= 64)
+        return;
+    ft_attempts++;
+    ft_init();
+    if (cft_ok)
+        ft_ready = true;
+}
+#endif
 
 #define FONT_W      8
 #define FONT_H      15
@@ -206,10 +263,104 @@ static void putpixel(uint32_t x, uint32_t y, uint32_t c)
     *(uint32_t *) (back + (uint64_t) y * fb_pitch + (uint64_t) x * 4) = c;
 }
 
-/* Draw one glyph at an absolute pixel position. */
+#ifdef CONSOLE_FT
+static uint32_t cft_over(uint32_t fg, uint32_t bg, uint32_t a)
+{
+    uint32_t r = ((((fg >> 16) & 0xff) * a + ((bg >> 16) & 0xff) * (255 - a))
+                  / 255);
+    uint32_t g = ((((fg >> 8) & 0xff) * a + ((bg >> 8) & 0xff) * (255 - a))
+                  / 255);
+    uint32_t b = (((fg & 0xff) * a + (bg & 0xff) * (255 - a)) / 255);
+
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static FT_Face cft_face_for(uint32_t cp)
+{
+    if (f_emoji != NULL
+        && ((cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF)))
+        return f_emoji;
+    if (f_cjk != NULL
+        && ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0x3000 && cp <= 0x30FF)
+            || (cp >= 0xFF00 && cp <= 0xFFEF)))
+        return f_cjk;
+    return (f_mono != NULL) ? f_mono : f_cjk;
+}
+
+/* Render one codepoint into a cell pixw pixels wide and FONT_H tall, with a
+ * filled background. Wide CJK/emoji glyphs use pixw == 2 * FONT_W. */
+static void draw_glyph_ft(uint32_t x, uint32_t y, uint32_t pixw, uint32_t cp,
+                          uint32_t fgc, uint32_t bgc)
+{
+    for (uint32_t i = 0; i < FONT_H; i++) {
+        for (uint32_t k = 0; k < pixw; k++)
+            putpixel(x + k, y + i, bgc);
+        mark_row(y + i);
+    }
+    FT_Face f = cft_face_for(cp);
+
+    if (f == NULL)
+        return;
+    if (FT_Get_Char_Index(f, cp) == 0 && f != f_mono && f_mono != NULL
+        && FT_Get_Char_Index(f_mono, cp) != 0)
+        f = f_mono;
+    FT_Set_Pixel_Sizes(f, 0, FONT_H - 2);
+    FT_Int32 flags = FT_LOAD_RENDER;
+
+    if (f == f_emoji)
+        flags |= FT_LOAD_COLOR;
+    if (FT_Load_Char(f, cp, flags) != 0)
+        return;
+    FT_GlyphSlot g = f->glyph;
+    FT_Bitmap *bm = &g->bitmap;
+
+    if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bm->rows > 0) {
+        uint32_t th = FONT_H;
+        uint32_t tw = (uint32_t) (bm->width * (uint64_t) th / bm->rows);
+        uint32_t ox;
+
+        if (tw == 0)
+            tw = th;
+        ox = (pixw > tw) ? (pixw - tw) / 2 : 0;
+        for (uint32_t ty = 0; ty < th; ty++) {
+            uint32_t sy = (bm->rows > 1) ? ty * bm->rows / th : 0;
+
+            for (uint32_t tx = 0; tx < tw; tx++) {
+                uint32_t sx = (bm->width > 1) ? tx * bm->width / tw : 0;
+                uint8_t *q = &bm->buffer[sy * bm->pitch + sx * 4];
+                uint32_t col = ((uint32_t) q[2] << 16) | ((uint32_t) q[1] << 8)
+                    | q[0];
+
+                putpixel(x + ox + tx, y + ty, cft_over(col, bgc, q[3]));
+            }
+        }
+    } else if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
+        int32_t gx = (int32_t) x + ((int32_t) pixw - (int32_t) bm->width) / 2;
+        int32_t gy = (int32_t) (y + FONT_H - 3) - g->bitmap_top;
+
+        for (uint32_t ty = 0; ty < bm->rows; ty++)
+            for (uint32_t tx = 0; tx < bm->width; tx++) {
+                uint32_t cov = bm->buffer[ty * bm->pitch + tx];
+
+                if (cov)
+                    putpixel(gx + tx, gy + ty, cft_over(fgc, bgc, cov));
+            }
+    }
+}
+
+#endif
+/* Draw one glyph at an absolute pixel position (ASCII convenience path). */
 static void draw_glyph_px(uint32_t x, uint32_t y, uint8_t ch, uint32_t fgc,
                           uint32_t bgc, bool bold)
 {
+#ifdef CONSOLE_FT
+    ft_ensure();
+    if (cft_ok) {
+        draw_glyph_ft(x, y, FONT_W, ch, fgc, bgc);
+        return;
+    }
+#endif
+
     psf1_t *f = bold ? &term_font_bold : &term_font_norm;
     uint32_t off = (uint32_t) ch * f->charsize;
     static const uint8_t masks[8] = { 128, 64, 32, 16, 8, 4, 2, 1 };
@@ -232,6 +383,29 @@ static void draw_glyph(uint32_t col, uint32_t row, uint8_t ch, uint32_t fgc,
         return;
     draw_glyph_px(term_x + col * FONT_W, term_y + row * FONT_H, ch, fgc, bgc,
                   bold);
+}
+
+/* Draw a codepoint cell; width is 1 or 2 grid columns. */
+static void draw_glyph_cp(uint32_t col, uint32_t row, uint32_t cp,
+                          uint32_t width, uint32_t fgc, uint32_t bgc,
+                          bool bold)
+{
+    if (col >= cols || row >= rows)
+        return;
+    uint32_t x = term_x + col * FONT_W, y = term_y + row * FONT_H;
+    uint32_t pixw = width * FONT_W;
+
+#ifdef CONSOLE_FT
+    ft_ensure();
+    if (cft_ok) {
+        draw_glyph_ft(x, y, pixw, cp, fgc, bgc);
+        return;
+    }
+#endif
+    uint8_t ch = (cp < 0x100) ? (uint8_t) cp : '?';
+
+    for (uint32_t w = 0; w < width; w++)
+        draw_glyph_px(x + w * FONT_W, y, (w == 0) ? ch : ' ', fgc, bgc, bold);
 }
 
 static void fill_cell(uint32_t col, uint32_t row, uint32_t color)
@@ -492,7 +666,7 @@ static void render_cell(uint32_t row, uint32_t col)
     VTermScreenCell cell;
     VTermPos pos;
     uint32_t cp;
-    uint8_t ch = ' ';
+    uint32_t width;
     uint32_t f;
     uint32_t b;
 
@@ -501,13 +675,15 @@ static void render_cell(uint32_t row, uint32_t col)
     if (!vterm_screen_get_cell(vs, pos, &cell))
         return;
 
+    /* The right half of a wide glyph is a continuation; its left cell already
+     * drew the whole glyph. */
+    if (cell.width == 0)
+        return;
+    width = (cell.width > 1) ? (uint32_t) cell.width : 1;
+
     cp = cell.chars[0];
-    if (cp >= 0x20 && cp < 0x7f)
-        ch = (uint8_t) cp;
-    else if (cp >= 0xa0 && cp < 0x100)
-        ch = (uint8_t) cp;
-    else if (cp != 0)
-        ch = '?';
+    if (cp < 0x20)
+        cp = ' ';
 
     f = color_of(&cell.fg, COLOR_BLACK, true);
     b = color_of(&cell.bg, COLOR_WHITE, false);
@@ -527,12 +703,12 @@ static void render_cell(uint32_t row, uint32_t col)
         f |= 0xFF000000u;
         b |= 0xFF000000u;
     }
-    draw_glyph(col, row, ch, f, b, cell.attrs.bold);
+    draw_glyph_cp(col, row, cp, width, f, b, cell.attrs.bold);
 
     if (cell.attrs.underline) {
         uint32_t y = term_y + row * FONT_H + FONT_H - 1;
 
-        for (uint32_t k = 0; k < FONT_W; k++)
+        for (uint32_t k = 0; k < width * FONT_W; k++)
             putpixel(term_x + col * FONT_W + k, y, f);
         mark_row(y);
     }
@@ -817,6 +993,10 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     while (sys_bootinfo(&bi) < 0 || bi.magic != BOOTINFO_MAGIC) {
         /* The kernel sets bootinfo before the process is runnable. */
     }
+
+#ifdef CONSOLE_FT
+    /* Fonts load lazily once the VFS is up; see ft_ensure(). */
+#endif
 
     if (!gpu_console_surface(&bi)) {
         fbio = (uint8_t *) bi.fb_vaddr;
