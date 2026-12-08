@@ -8,6 +8,9 @@ set -e
 
 OUT="$BUILD/base-fonts"
 SRCROOT="$SRC"
+fetch_extract zlib-1.3.1 "https://zlib.net/fossils/zlib-1.3.1.tar.gz" zlib-1.3.1.tar.gz
+fetch_extract libpng-1.6.43 "https://codeload.github.com/pnggroup/libpng/tar.gz/refs/tags/v1.6.43" libpng-1.6.43.tar.gz
+fetch_extract freetype-VER-2-13-2 "https://codeload.github.com/freetype/freetype/tar.gz/refs/tags/VER-2-13-2" freetype-VER-2-13-2.tar.gz
 rm -rf "$OUT"
 mkdir -p "$OUT/lib" "$OUT/include"
 
