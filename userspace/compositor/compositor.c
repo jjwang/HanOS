@@ -18,8 +18,15 @@
 #include "xdg-decoration-server-protocol.h"
 #include "viewporter-server-protocol.h"
 
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
 #define DESK_W 800
 #define DESK_H 600
+
+/* Server-side window chrome: a title bar drawn above each toplevel. */
+#define TITLE_H 28
+#define TITLE_RADIUS 8
 
 static int g_desk_w = DESK_W;
 static int g_desk_h = DESK_H;
@@ -234,6 +241,10 @@ static struct surface *surface_at(int32_t x, int32_t y)
 
         if (s->has && x >= s->x && x < s->x + s->w
             && y >= s->y && y < s->y + s->h)
+            return s;
+        /* The title bar above a toplevel is part of the window. */
+        if (s->has && s->xdg_toplevel != NULL && x >= s->x
+            && x < s->x + s->w && y >= s->y - TITLE_H && y < s->y)
             return s;
     }
     return NULL;
@@ -1492,14 +1503,30 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
         struct surface *s = surface_at(g_ptr_x, g_ptr_y);
 
         if (s != NULL) {
+            bool closed = false;
+
+            if (s->xdg_toplevel != NULL && g_ptr_y < s->y
+                && g_ptr_y >= s->y - TITLE_H) {
+                int ly = s->y - TITLE_H / 2;
+                int dx = g_ptr_x - (s->x + 16), dy = g_ptr_y - ly;
+
+                if (dx * dx + dy * dy <= 49) {
+                    xdg_toplevel_send_close(s->xdg_toplevel);
+                    comp_log("compositor: close %dx%d\n", s->w, s->h);
+                    fflush(stdout);
+                    closed = true;
+                }
+            }
             surface_raise(s);
             focus_surface(s);
-            g_drag = s;
-            g_drag_ox = g_ptr_x - s->x;
-            g_drag_oy = g_ptr_y - s->y;
-            comp_log("compositor: click focus %dx%d at %d,%d\n",
-                     s->w, s->h, s->x, s->y);
-            fflush(stdout);
+            if (!closed) {
+                g_drag = s;
+                g_drag_ox = g_ptr_x - s->x;
+                g_drag_oy = g_ptr_y - s->y;
+                comp_log("compositor: click focus %dx%d at %d,%d\n",
+                         s->w, s->h, s->x, s->y);
+                fflush(stdout);
+            }
         }
     }
     if (released & 0x1) {
@@ -1619,6 +1646,251 @@ static void setup_gpu_window(void)
 
 /* Draw a surface at screen (bx,by), then its subsurfaces above it at their
  * parent-local offsets. */
+/* ------------------------------------------------------------------ *
+ * Server-side window chrome and FreeType text.
+ * ------------------------------------------------------------------ */
+
+static FT_Library g_ft;
+static FT_Face g_ui, g_cjk, g_emoji;
+static bool g_ft_ok;
+
+static void chrome_init(void)
+{
+    if (FT_Init_FreeType(&g_ft) != 0) {
+        comp_log("compositor: freetype init failed\n");
+        return;
+    }
+    if (FT_New_Face(g_ft, "/usr/share/fonts/Inter.ttf", 0, &g_ui) != 0)
+        g_ui = NULL;
+    if (FT_New_Face(g_ft, "/usr/share/fonts/NotoSansSC.ttf", 0, &g_cjk) != 0)
+        g_cjk = NULL;
+    if (FT_New_Face(g_ft, "/usr/share/fonts/NotoColorEmoji.ttf", 0,
+                    &g_emoji) != 0)
+        g_emoji = NULL;
+    g_ft_ok = (g_ui != NULL || g_cjk != NULL || g_emoji != NULL);
+    comp_log("compositor: fonts ui=%d cjk=%d emoji=%d\n", g_ui != NULL,
+             g_cjk != NULL, g_emoji != NULL);
+}
+
+static void chrome_px(uint32_t * desk, int rw, int x, int y, uint32_t c)
+{
+    if (x < 0 || x >= rw || y < 0 || y >= g_desk_h)
+        return;
+    desk[(size_t) y * rw + x] = c;
+}
+
+/* Straight-alpha over of argb onto the pixel, result opaque. */
+static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
+{
+    if (x < 0 || x >= rw || y < 0 || y >= g_desk_h)
+        return;
+    uint32_t sa = (argb >> 24) & 0xff;
+
+    if (sa == 0)
+        return;
+    if (sa >= 250) {
+        desk[(size_t) y * rw + x] = argb | 0xFF000000u;
+        return;
+    }
+    uint32_t d = desk[(size_t) y * rw + x];
+    uint32_t sr = (argb >> 16) & 0xff, sg = (argb >> 8) & 0xff, sb = argb & 0xff;
+    uint32_t dr = (d >> 16) & 0xff, dg = (d >> 8) & 0xff, db = d & 0xff;
+    uint32_t r = (sr * sa + dr * (255 - sa)) / 255;
+    uint32_t g = (sg * sa + dg * (255 - sa)) / 255;
+    uint32_t b = (sb * sa + db * (255 - sa)) / 255;
+
+    desk[(size_t) y * rw + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
+                         uint32_t c)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            chrome_px(desk, rw, x + i, y + j, c);
+}
+
+static int isqrt_i(int v)
+{
+    int s = 0;
+
+    while ((s + 1) * (s + 1) <= v)
+        s++;
+    return s;
+}
+
+/* Filled rectangle rounded on the top corners only. */
+static void chrome_round_top( uint32_t * desk, int rw, int x, int y, int w,
+                              int h, int r, uint32_t c)
+{
+    for (int yy = 0; yy < h; yy++) {
+        int inset = 0;
+
+        if (yy < r) {
+            int d = r - yy;
+
+            inset = r - isqrt_i(r * r - d * d);
+            if (inset < 0)
+                inset = 0;
+        }
+        for (int xx = inset; xx < w - inset; xx++)
+            chrome_px(desk, rw, x + xx, y + yy, c);
+    }
+}
+
+static void chrome_circle( uint32_t * desk, int rw, int cx, int cy, int r,
+                           uint32_t c)
+{
+    for (int dy = -r; dy <= r; dy++)
+        for (int dx = -r; dx <= r; dx++)
+            if (dx * dx + dy * dy <= r * r)
+                chrome_px(desk, rw, cx + dx, cy + dy, c);
+}
+
+static uint32_t utf8_next(const char **ps)
+{
+    const uint8_t *p = (const uint8_t *) *ps;
+    uint32_t c = *p++;
+
+    if (c >= 0x80) {
+        if ((c & 0xE0) == 0xC0) {
+            c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
+        } else if ((c & 0xF0) == 0xE0) {
+            c = ((c & 0x0F) << 12) | ((*p++ & 0x3F) << 6);
+            c |= *p++ & 0x3F;
+        } else if ((c & 0xF8) == 0xF0) {
+            c = ((c & 0x07) << 18) | ((*p++ & 0x3F) << 12);
+            c |= (*p++ & 0x3F) << 6;
+            c |= *p++ & 0x3F;
+        } else {
+            c = 0xFFFD;
+        }
+    }
+    *ps = (const char *) p;
+    return c;
+}
+
+static FT_Face face_for(uint32_t cp)
+{
+    if (g_emoji != NULL
+        && ((cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF)
+            || (cp >= 0x1F1E6 && cp <= 0x1F1FF)))
+        return g_emoji;
+    if (g_cjk != NULL
+        && ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
+            || (cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0xFF00 && cp <= 0xFFEF)))
+        return g_cjk;
+    return (g_ui != NULL) ? g_ui : g_cjk;
+}
+
+/* Draw a UTF-8 string with the FreeType faces. y is the top of the line. */
+static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
+                        const char *s, uint32_t fg, int maxw)
+{
+    int pen = x;
+
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+
+        if (cp == 0)
+            break;
+        FT_Face f = face_for(cp);
+
+        if (f == NULL) {
+            pen += px / 2;
+            continue;
+        }
+        if (FT_Get_Char_Index(f, cp) == 0) {
+            FT_Face alt = (f == g_ui) ? g_cjk : g_ui;
+
+            if (alt != NULL && FT_Get_Char_Index(alt, cp) != 0)
+                f = alt;
+        }
+        bool emoji = (f == g_emoji);
+
+        FT_Set_Pixel_Sizes(f, 0, (FT_UInt) px);
+        FT_Int32 flags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL;
+
+        if (emoji)
+            flags |= FT_LOAD_COLOR;
+        if (FT_Load_Char(f, cp, flags) != 0) {
+            pen += px / 2;
+            continue;
+        }
+        FT_GlyphSlot g = f->glyph;
+        FT_Bitmap *bm = &g->bitmap;
+        int adv = g->advance.x >> 6;
+
+        if (adv == 0)
+            adv = px / 2;
+        if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bm->rows > 0) {
+            int th = px, tw = (int) (bm->width * (unsigned) th / bm->rows);
+
+            if (tw <= 0)
+                tw = th;
+            for (int ty = 0; ty < th; ty++) {
+                int sy = (bm->rows > 1) ? ty * bm->rows / th : 0;
+
+                for (int tx = 0; tx < tw; tx++) {
+                    int sx = (bm->width > 1) ? tx * bm->width / tw : 0;
+                    uint8_t *q = &bm->buffer[sy * bm->pitch + sx * 4];
+                    uint32_t a = q[3];
+
+                    if (a)
+                        chrome_blend(desk, rw, pen + tx, y + ty,
+                                     (a << 24) | (q[2] << 16) | (q[1] << 8)
+                                     | q[0]);
+                }
+            }
+        } else if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
+            int gx = pen + g->bitmap_left, gy = y + px - g->bitmap_top;
+
+            for (int ty = 0; ty < bm->rows; ty++)
+                for (int tx = 0; tx < bm->width; tx++) {
+                    uint32_t cov = bm->buffer[ty * bm->pitch + tx];
+
+                    if (cov)
+                        chrome_blend(desk, rw, gx + tx, gy + ty,
+                                     (cov << 24) | (fg & 0xFFFFFF));
+                }
+        }
+        pen += adv;
+        if (maxw > 0 && pen - x > maxw)
+            break;
+    }
+    return pen - x;
+}
+
+static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
+{
+    if (s->xdg_toplevel == NULL || s->w <= 0)
+        return;
+
+    bool active = (s == g_focus);
+    int x = s->x, y = s->y - TITLE_H, w = s->w;
+    uint32_t bar = active ? 0xFF3B3B3D : 0xFF2A2A2C;
+
+    /* Soft drop shadow: a darker rounded rect offset down-right. */
+    chrome_fill(desk, rw, x + 4, y + 6, w, TITLE_H, 0x40000000);
+    chrome_round_top(desk, rw, x, y, w, TITLE_H, TITLE_RADIUS, bar);
+
+    int ly = y + TITLE_H / 2;
+    uint32_t lc = active ? 0 : 0xFF565658;
+
+    chrome_circle(desk, rw, x + 16, ly, 6, active ? 0xFFFF5F57 : lc);
+    chrome_circle(desk, rw, x + 36, ly, 6, active ? 0xFFFEBC2E : lc);
+    chrome_circle(desk, rw, x + 56, ly, 6, active ? 0xFF28C840 : lc);
+
+    if (s->title[0] && g_ft_ok) {
+        int th = TITLE_H - 12;
+
+        if (th < 10)
+            th = 10;
+        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2, th, s->title,
+                    active ? 0xFFEDEDED : 0xFF9A9A9C, w - 80);
+    }
+}
+
 static void draw_surface(uint32_t *desk, int rw, struct surface *s, int bx,
                          int by)
 {
@@ -1728,6 +2000,7 @@ static void render(void)
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
+        draw_chrome(desk, rw, s);
         draw_surface(desk, rw, s, s->x, s->y);
     }
     if (g_win_active) {
@@ -1816,6 +2089,7 @@ int main(int argc, char **argv)
 
     query_display_size();
     setup_gpu_window();
+    chrome_init();
     g_ptr_x = g_desk_w / 2;
     g_ptr_y = g_desk_h / 2;
 

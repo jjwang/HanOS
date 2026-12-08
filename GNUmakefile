@@ -8,7 +8,7 @@ DISK_APPS = games/tetris games/2048 games/snake
 # Optional Linux packages. `make ports` builds them and regenerates both
 # images; a plain `make` never includes them.
 WITH_PORTS   ?= 0
-PORTS_PACKAGES = bash coreutils grep sed tar make m4 gawk gzip patch diffutils python libffi expat wayland zlib libpng freetype compositor
+PORTS_PACKAGES = bash coreutils grep sed tar make m4 gawk gzip patch diffutils python libffi expat wayland zlib libpng freetype fonts compositor
 PORTS_BUILD  = 3rdparty/build/ports
 PORTS_STAGE  = $(PORTS_BUILD)/root
 PORTS_STAMP  = $(PORTS_BUILD)/.installed
@@ -82,7 +82,7 @@ $(PORTS_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	mkdir -p initrd-ports
 	tar -xpf $(INITRD_TAR) -C initrd-ports
 	touch initrd-ports/etc/ports-image
-	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so*; do \
+	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so* $(PORTS_STAGE)/lib/libpng16.so* $(PORTS_STAGE)/lib/libz.so*; do \
 		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports/lib/; \
 	done
 	for app in $(PORTS_STAGE)/bin/*; do \
@@ -94,6 +94,8 @@ $(PORTS_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 		esac; \
 		cp -fL $$app initrd-ports/bin/; \
 	done
+	mkdir -p initrd-ports/usr/share/fonts
+	cp -f $(PORTS_STAGE)/share/fonts/* initrd-ports/usr/share/fonts/ 2>/dev/null || true
 	tar -cpf $@ -C initrd-ports bin assets etc usr root data lib sbin
 	rm -rf initrd-ports
 
@@ -178,13 +180,15 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	tar -xpf $(INITRD_TAR) -C initrd-ports-hdd
 	mkdir -p initrd-ports-hdd/etc
 	touch initrd-ports-hdd/etc/ports-image
-	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so*; do \
+	for lib in $(PORTS_STAGE)/lib/libwayland-*.so* $(PORTS_STAGE)/lib/libffi.so* $(PORTS_STAGE)/lib/libpng16.so* $(PORTS_STAGE)/lib/libz.so*; do \
 		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports-hdd/lib/; \
 	done
 	if [ -f $(PORTS_STAGE)/bin/bash ]; then cp -f $(PORTS_STAGE)/bin/bash initrd-ports-hdd/bin/bash; fi
 	for app in compositor wlclient wltest wlsub wlpop; do \
 		[ -f $(PORTS_STAGE)/bin/$$app ] && cp -f $(PORTS_STAGE)/bin/$$app initrd-ports-hdd/bin/; \
 	done
+	mkdir -p initrd-ports-hdd/usr/share/fonts
+	cp -f $(PORTS_STAGE)/share/fonts/* initrd-ports-hdd/usr/share/fonts/ 2>/dev/null || true
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin
 	rm -rf initrd-ports-hdd
 

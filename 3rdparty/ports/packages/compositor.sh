@@ -5,10 +5,11 @@ set -e
 
 SRC="$ROOT/userspace/compositor"
 "$PORTS/cc-dynamic" -I"$ROOT/userspace/include" -I"$ROOT/include" \
-    -I"$STAGE/include" -L"$STAGE/lib" \
+    -I"$STAGE/include" -I"$STAGE/include/freetype2" -L"$STAGE/lib" \
     "$SRC/compositor.c" "$SRC/xdg-shell-protocol.c" \
     "$SRC/xdg-decoration-protocol.c" "$SRC/viewporter-protocol.c" \
     "$ROOT/userspace/runtime/sysfunc.c" \
+    "$STAGE/lib/libfreetype.a" -lpng16 -lz \
     -lwayland-server -lffi -o "$STAGE/bin/compositor"
 "$STRIP" --strip-unneeded "$STAGE/bin/compositor"
 echo "compositor: $STAGE/bin/compositor"

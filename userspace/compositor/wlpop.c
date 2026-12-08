@@ -169,7 +169,7 @@ int main(void)
 
     xdg_surface_add_listener(xt, &surfl, &top_cfg);
     tl = xdg_surface_get_toplevel(xt);
-    xdg_toplevel_set_title(tl, "wlpop");
+    xdg_toplevel_set_title(tl, "wlpop \u4e2d\u6587 \U0001F600");
     if (deco_mgr != NULL) {
         struct zxdg_toplevel_decoration_v1 *dec =
             zxdg_decoration_manager_v1_get_toplevel_decoration(deco_mgr, tl);
