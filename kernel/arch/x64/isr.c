@@ -199,10 +199,11 @@ void exc_handler_proc(
             }
 
             kloge("PFDBG pid %ld name %s cr2 0x%016lx rip 0x%016lx cr3 "
-                  "0x%016lx pml4 0x%016lx refs %u pte 0x%016lx\n",
+                  "0x%016lx pml4 0x%016lx refs %u pte 0x%016lx vmas %u\n",
                   pfp ? (long) pfp->pid : -1L, pfp ? pfp->name : "?",
                   cr2val, tr->rip, pfcr3, pfpml4,
-                  pfa ? pfa->refs : 0u, pfpte);
+                  pfa ? pfa->refs : 0u, pfpte,
+                  pfa ? (uint32_t) pfa->vmas.len : 0u);
             kloge("PFDBG2 err 0x%lx present %ld write %ld fetch %ld "
                   "cr2pte 0x%016lx in_stack %d [0x%016lx,0x%016lx)\n",
                   errcode, (long) (errcode & 1), (long) ((errcode >> 1) & 1),
