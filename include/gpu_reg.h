@@ -559,6 +559,7 @@
  * is the surface address; DSPxLINOFF (0x04) is not the surface address. */
 #define DSP_SURF(plane)                 (DSPACNTR + (plane) * 0x1000 + 0x1C)
 #define DSP_STRIDE(plane)               (DSPACNTR + (plane) * 0x1000 + 0x08)
+#define DSP_LINOFF(plane)               (DSPACNTR + (plane) * 0x1000 + 0x04)
 
 /* Skylake Gen9 Display — display core power well */
 #define PWR_WELL_CTL1                   0x45400

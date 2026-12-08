@@ -522,7 +522,8 @@ static bool gpu_desktop_commit(void)
     uint32_t primary_pos = gpu_pci.gen9 ? PLANE_POS_1_A : DSPACNTR + 0x0C;
     uint32_t primary_size = gpu_pci.gen9 ? PLANE_SIZE_1_A : DSPACNTR + 0x10;
     uint32_t primary_surf = gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0);
-    uint32_t primary_offset = PLANE_OFFSET_1_A;
+    uint32_t primary_offset =
+        gpu_pci.gen9 ? PLANE_OFFSET_1_A : DSP_LINOFF(0);
     uint32_t sprite_ctl = gpu_pci.gen9 ? PLANE_CTL_2_A : HSW_SPR_CTL_A;
     uint32_t sprite_stride = gpu_pci.gen9 ? PLANE_STRIDE_2_A : HSW_SPR_STRIDE_A;
     uint32_t sprite_pos = gpu_pci.gen9 ? PLANE_POS_2_A : HSW_SPR_POS_A;
@@ -531,7 +532,8 @@ static bool gpu_desktop_commit(void)
     uint32_t sprite_offset = gpu_pci.gen9 ? PLANE_OFFSET_2_A : HSW_SPR_OFFSET_A;
     uint32_t plane_format = gpu_pci.gen9 ? PLANE_CTL_FORMAT_XRGB
         : DISPPLANE_BGRX888;
-    uint32_t sprite_format = PLANE_CTL_FORMAT_XRGB;
+    uint32_t sprite_format = gpu_pci.gen9 ? PLANE_CTL_FORMAT_XRGB
+        : DISPPLANE_BGRX888;
 
     ctl = gfx_ind(&gpu_pci, primary_ctl);
     gfx_outd(&gpu_pci, primary_ctl, 0);
@@ -595,7 +597,11 @@ static void gpu_desktop_tick(void)
         desktop_scroll -= LAYER_SCROLL_SPEED;
     else
         desktop_scroll = desktop_period;
-    gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
+    if (gpu_pci.gen9)
+        gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
+    else
+        gfx_outd(&gpu_pci, DSP_LINOFF(0),
+                 desktop_scroll * desktop_tex.stride);
     gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
              (uint32_t)desktop_tex.obj.gfx_addr);
 
