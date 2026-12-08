@@ -13,11 +13,13 @@
 #include <time.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-client-protocol.h"
 
 static struct wl_display *dpy;
 static struct wl_compositor *comp;
 static struct wl_shm *shm;
 static struct xdg_wm_base *wm;
+static struct zxdg_decoration_manager_v1 *deco_mgr;
 static int top_cfg, pop_cfg;
 
 static struct wl_buffer *make_buf(int w, int h, uint32_t color, int *out_fd)
@@ -76,6 +78,18 @@ static void popup_done(void *d, struct xdg_popup *p)
 
 static const struct xdg_popup_listener popl = { popup_cfg, popup_done };
 
+static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dec,
+                           uint32_t mode)
+{
+    (void) d; (void) dec;
+    printf("wlpop: decoration mode %u\n", (unsigned) mode);
+    fflush(stdout);
+}
+
+static const struct zxdg_toplevel_decoration_v1_listener deco_l = {
+    deco_configure
+};
+
 static void reg_global(void *d, struct wl_registry *r, uint32_t name,
                        const char *iface, uint32_t v)
 {
@@ -86,6 +100,9 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name,
         shm = wl_registry_bind(r, name, &wl_shm_interface, 1);
     else if (!strcmp(iface, xdg_wm_base_interface.name))
         wm = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
+    else if (!strcmp(iface, zxdg_decoration_manager_v1_interface.name))
+        deco_mgr = wl_registry_bind(r, name,
+                                    &zxdg_decoration_manager_v1_interface, 1);
 }
 
 static void reg_remove(void *d, struct wl_registry *r, uint32_t n)
@@ -149,6 +166,16 @@ int main(void)
     xdg_surface_add_listener(xt, &surfl, &top_cfg);
     tl = xdg_surface_get_toplevel(xt);
     xdg_toplevel_set_title(tl, "wlpop");
+    if (deco_mgr != NULL) {
+        struct zxdg_toplevel_decoration_v1 *dec =
+            zxdg_decoration_manager_v1_get_toplevel_decoration(deco_mgr, tl);
+
+        zxdg_toplevel_decoration_v1_add_listener(dec, &deco_l, NULL);
+        zxdg_toplevel_decoration_v1_set_mode(dec,
+            ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    } else {
+        printf("wlpop: no decoration manager\n");
+    }
     wl_surface_commit(top);
     wl_display_flush(dpy);
     if (!pump_until(&top_cfg, 200)) {

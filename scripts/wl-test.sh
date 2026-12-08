@@ -220,6 +220,7 @@ check 'wlpop: toplevel ready' 'popup parent toplevel'
 check 'wlpop: popup configure' 'popup configure handshake'
 check 'compositor: popup' 'popup placed by positioner'
 check 'wlpop: popup configured' 'popup buffer applied'
+check 'wlpop: decoration mode' 'server-side decoration negotiation'
 check 'wlpop: done' 'popup test completed'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then

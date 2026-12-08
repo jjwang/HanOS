@@ -15,6 +15,7 @@
 #include <time.h>
 #include <protocol.h>
 #include "xdg-shell-server-protocol.h"
+#include "xdg-decoration-server-protocol.h"
 
 #define DESK_W 800
 #define DESK_H 600
@@ -43,6 +44,7 @@ struct surface {
     struct wl_resource *xdg_surface;
     struct wl_resource *xdg_toplevel;
     struct wl_resource *xdg_popup;
+    struct wl_resource *decoration;
     bool xdg_configured;
     bool is_popup;
     int popup_rel_x, popup_rel_y;   /* popup origin in parent-local coords */
@@ -874,6 +876,83 @@ static void bind_xdg_wm_base(struct wl_client *c, void *data, uint32_t v,
 }
 
 /* ------------------------------------------------------------------ *
+ * zxdg_decoration_manager_v1: a client asks whether it decorates its own
+ * toplevel or the compositor does. Honour the requested mode; the default is
+ * client-side, so a window is never left without chrome before the compositor
+ * draws its own.
+ * ------------------------------------------------------------------ */
+
+static void deco_set_mode(struct wl_client *c, struct wl_resource *r,
+                          uint32_t mode)
+{
+    (void) c;
+    uint32_t m = (mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)
+        ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE
+        : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
+
+    zxdg_toplevel_decoration_v1_send_configure(r, m);
+    comp_log("compositor: decoration mode %u\n", m);
+}
+
+static void deco_unset_mode(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    zxdg_toplevel_decoration_v1_send_configure(r,
+        ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+}
+
+static void deco_res_destroy(struct wl_resource *r)
+{
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL && s->decoration == r)
+        s->decoration = NULL;
+}
+
+static const struct zxdg_toplevel_decoration_v1_interface deco_impl = {
+    .destroy = xdg_destroy,
+    .set_mode = deco_set_mode,
+    .unset_mode = deco_unset_mode,
+};
+
+static void deco_get_toplevel(struct wl_client *c, struct wl_resource *r,
+                              uint32_t id, struct wl_resource *toplevel)
+{
+    struct surface *s = wl_resource_get_user_data(toplevel);
+
+    if (s == NULL)
+        return;
+    struct wl_resource *res =
+        wl_resource_create(c, &zxdg_toplevel_decoration_v1_interface,
+                           wl_resource_get_version(r), id);
+
+    if (res == NULL)
+        return;
+    wl_resource_set_implementation(res, &deco_impl, s, deco_res_destroy);
+    s->decoration = res;
+    /* Announce the default mode so the client knows it keeps its own chrome
+     * until it asks for server-side. */
+    zxdg_toplevel_decoration_v1_send_configure(res,
+        ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+}
+
+static const struct zxdg_decoration_manager_v1_interface deco_mgr_impl = {
+    .destroy = xdg_destroy,
+    .get_toplevel_decoration = deco_get_toplevel,
+};
+
+static void bind_decoration(struct wl_client *c, void *data, uint32_t v,
+                            uint32_t id)
+{
+    (void) data;
+    struct wl_resource *r = wl_resource_create(c,
+        &zxdg_decoration_manager_v1_interface, v, id);
+
+    if (r != NULL)
+        wl_resource_set_implementation(r, &deco_mgr_impl, NULL, NULL);
+}
+
+/* ------------------------------------------------------------------ *
  * wl_subcompositor / wl_subsurface: a subsurface draws above its parent
  * at a parent-local offset, not as an independent window.
  * ------------------------------------------------------------------ */
@@ -1546,6 +1625,8 @@ int main(int argc, char **argv)
         || !wl_global_create(wd, &wl_seat_interface, 7, NULL, bind_seat)
         || !wl_global_create(wd, &xdg_wm_base_interface, 1, NULL,
                              bind_xdg_wm_base)
+        || !wl_global_create(wd, &zxdg_decoration_manager_v1_interface, 1, NULL,
+                             bind_decoration)
         || !wl_global_create(wd, &wl_subcompositor_interface, 1, NULL,
                              bind_subcompositor)) {
         printf("compositor: global FAIL\n");
