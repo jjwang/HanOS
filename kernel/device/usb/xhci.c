@@ -603,6 +603,32 @@ static void take_ownership(void)
     }
 }
 
+/* Bring a connected port to Default through a USB reset (PORT_RESET). For a
+ * USB2 device this is a hot reset; for a SuperSpeed port it is a warm reset.
+ * Returns false when the reset does not complete or the device detaches. */
+static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
+                           uint8_t * speed)
+{
+    mmio_wr(op_base + OP_PORTSC(port), keep | PORTSC_PR);
+
+    uint32_t portsc = 0;
+
+    for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
+        portsc = mmio_rd(op_base + OP_PORTSC(port));
+        if (!(portsc & PORTSC_PR))
+            break;
+        usb_delay_ms(1);
+    }
+    if (portsc & PORTSC_PR)
+        return false;
+    if (!(portsc & PORTSC_CCS))
+        return false;
+
+    mmio_wr(op_base + OP_PORTSC(port), keep | change);
+    *speed = (uint8_t) ((portsc >> 10) & 0xf);
+    return true;
+}
+
 static bool port_reset(uint8_t port, uint8_t * speed)
 {
     uint32_t portsc = mmio_rd(op_base + OP_PORTSC(port));
@@ -615,10 +641,6 @@ static bool port_reset(uint8_t port, uint8_t * speed)
     uint32_t change = (1u << 17) | (1u << 18) | (1u << 19) | (1u << 20)
         | (1u << 21) | (1u << 22) | (1u << 23);
 
-    /* Bring a connected port to Default so Address Device can claim it. The
-     * reset type depends on the protocol: a USB reset for USB2, a Warm Reset
-     * for a suspended SuperSpeed link, RxDetect only for a Disabled port. An
-     * empty port needs nothing, and waiting on it would stall the scan. */
     uint8_t pls = (uint8_t) ((portsc >> 5) & 0xf);
     uint8_t psiv = (uint8_t) ((portsc >> 10) & 0xf);
 
@@ -626,36 +648,13 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         klogi("USB: port %u connect pls %u speed %u\n", (uint32_t) port,
               (uint32_t) pls, (uint32_t) psiv);
 
-    /* A USB2 port reaches Default through a USB reset on PORT_RESET. The
-     * RxDetect transition below only applies to USB3 ports. */
-    if ((portsc & PORTSC_CCS) && psiv >= 1 && psiv <= 3) {
-        mmio_wr(op_base + OP_PORTSC(port), keep | PORTSC_PR);
+    /* The firmware left the boot device suspended in U1/U2/U3. Address Device
+     * on a suspended link answers with a transaction error, and a Link State
+     * Write or a USB3 Warm Reset drops this controller's port to Disabled on
+     * this hardware. Re-plug the device by power-cycling the port, then let the
+     * normal reset below bring it to Default. */
+    bool replug = false;
 
-        for (uint32_t i = 0; i < XHCI_TIMEOUT_MS; i++) {
-            portsc = mmio_rd(op_base + OP_PORTSC(port));
-            if (!(portsc & PORTSC_PR))
-                break;
-            usb_delay_ms(1);
-        }
-
-        if (portsc & PORTSC_PR)
-            return false;
-        if (!(portsc & PORTSC_CCS))
-            return false;
-
-        mmio_wr(op_base + OP_PORTSC(port), keep | change);
-
-        *speed = (uint8_t) ((portsc >> 10) & 0xf);
-        return true;
-    }
-
-    /* SuperSpeed port whose link sits in U1/U2/U3. The firmware left the boot
-     * device suspended: Address Device on a suspended link answers with a
-     * transaction error (cc 4), a Link State Write to U0 drops this
-     * controller's port to Disabled, and a USB3 Warm Reset does the same here.
-     * The device is only recoverable by re-plugging it, so power-cycle the port
-     * (PP off then on). A freshly powered device reconnects in U0, where
-     * Address Device succeeds, instead of staying suspended in U2. */
     if ((portsc & PORTSC_CCS) && psiv >= 4 && pls >= 1 && pls <= 3) {
         klogi("USB: port %u SuperSpeed U%u at handoff, power-cycling\n",
               (uint32_t) port, (uint32_t) pls);
@@ -663,29 +662,50 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         mmio_wr(op_base + OP_PORTSC(port), keep & ~PORTSC_PP);
         usb_delay_ms(100);
         mmio_wr(op_base + OP_PORTSC(port), keep | PORTSC_PP);
+        replug = true;
 
-        /* Wait for the device to reconnect and train the link to U0. */
-        for (uint32_t i = 0; i < 2000; i++) {
-            portsc = mmio_rd(op_base + OP_PORTSC(port));
-            if ((portsc & PORTSC_CCS) && ((portsc >> 5) & 0xf) == 0)
-                break;
+        /* Wait for the device to reappear. A SuperSpeed link trains itself to
+         * U0; a USB2 device stays in Polling until the host resets it, so stop
+         * waiting once the port has stayed in Polling for a while. */
+        uint32_t poll = 0;
+
+        for (uint32_t i = 0; i < 3000; i++) {
             usb_delay_ms(1);
+            portsc = mmio_rd(op_base + OP_PORTSC(port));
+            uint8_t p = (uint8_t) ((portsc >> 5) & 0xf);
+
+            if ((portsc & PORTSC_CCS) && p == 0)
+                break;
+            if ((portsc & PORTSC_CCS) && p == 7)
+                poll++;
+            else
+                poll = 0;
+            if (poll >= 300)
+                break;
         }
+        pls = (uint8_t) ((portsc >> 5) & 0xf);
+        psiv = (uint8_t) ((portsc >> 10) & 0xf);
         klogi("USB: port %u power-cycle -> ccs %u pls %u speed %u\n",
               (uint32_t) port, (uint32_t) ((portsc & PORTSC_CCS) ? 1 : 0),
-              (uint32_t) ((portsc >> 5) & 0xf),
-              (uint32_t) ((portsc >> 10) & 0xf));
-
+              (uint32_t) pls, (uint32_t) psiv);
         if (!(portsc & PORTSC_CCS))
             return false;
-
-        mmio_wr(op_base + OP_PORTSC(port), keep | change);
-        *speed = (uint8_t) ((portsc >> 10) & 0xf);
-        return true;
     }
 
-    /* A firmware-Disabled SuperSpeed port (no CCS) is re-detected through
-     * RxDetect. A port already in U0 is left alone and addressed as-is. */
+    /* A USB2 device, or a re-plugged device that has not trained to U0, reaches
+     * Default through a USB reset. */
+    if ((portsc & PORTSC_CCS)
+        && ((replug && pls != 0) || (psiv >= 1 && psiv <= 3)))
+        return usb_reset_port(port, keep, change, speed);
+
+    /* A SuperSpeed link still suspended in U1/U2/U3 was not recovered. */
+    if ((portsc & PORTSC_CCS) && psiv >= 4 && pls >= 1 && pls <= 3) {
+        klogi("USB: port %u still suspended after power-cycle (pls %u)\n",
+              (uint32_t) port, (uint32_t) pls);
+        return false;
+    }
+
+    /* A firmware-Disabled port (no CCS) is re-detected through RxDetect. */
     if (pls == 4) {
         mmio_wr(op_base + OP_PORTSC(port), keep | (5u << 5) | (1u << 16));
 
@@ -700,9 +720,8 @@ static bool port_reset(uint8_t port, uint8_t * speed)
     if (!(portsc & PORTSC_CCS))
         return false;
 
-    /* Clear the change bits. */
+    /* A device already at U0 needs no reset and is addressed as-is. */
     mmio_wr(op_base + OP_PORTSC(port), keep | change);
-
     *speed = (uint8_t) ((portsc >> 10) & 0xf);
     return true;
 }
