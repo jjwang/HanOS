@@ -45,55 +45,11 @@ static void clog(const char *fmt, ...);
 #ifdef CONSOLE_FT
 static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
-static const uint8_t *g_initrd;   /* boot initrd mapping, for fonts */
-static uint64_t g_initrd_sz;
+static const uint8_t *g_mono;    /* mapped JetBrains Mono font bytes */
+static uint64_t g_mono_sz;
 static uint8_t *cjk_buf;
 static uint64_t cjk_buf_sz;
 static bool cft_ok;
-
-static int tar_find(const uint8_t * base, uint64_t sz, const char *want,
-                    const uint8_t ** out, uint64_t * olen)
-{
-    uint64_t off = 0;
-
-    while (off + 512 <= sz) {
-        const uint8_t *h = base + off;
-        int zero = 1;
-
-        for (int i = 0; i < 512; i++)
-            if (h[i]) {
-                zero = 0;
-                break;
-            }
-        if (zero)
-            break;
-        char name[101];
-        memcpy(name, h, 100);
-        name[100] = '\0';
-        uint64_t fsz = 0;
-
-        for (int i = 124; i < 136; i++) {
-            if (h[i] == ' ' || h[i] == 0)
-                continue;
-            if (h[i] < '0' || h[i] > '7')
-                break;
-            fsz = fsz * 8 + (uint64_t) (h[i] - '0');
-        }
-        const char *n = name;
-
-        while (n[0] == '.' && n[1] == '/')
-            n += 2;
-        while (n[0] == '/')
-            n++;
-        if (strcmp(n, want) == 0) {
-            *out = h + 512;
-            *olen = fsz;
-            return 0;
-        }
-        off += 512 + ((fsz + 511) & ~511ULL);
-    }
-    return -1;
-}
 
 static uint8_t *load_file(const char *path, uint64_t * out)
 {
@@ -136,9 +92,6 @@ static uint32_t ft_throttle;
  * live on the data partition and are retried until /data mounts. */
 static void ft_ensure(void)
 {
-    const uint8_t *p = NULL;
-    uint64_t l = 0;
-
     if (!ft_inited) {
         ft_inited = true;
         if (FT_Init_FreeType(&cft) != 0) {
@@ -147,43 +100,37 @@ static void ft_ensure(void)
         }
     }
     if (f_mono == NULL) {
-        if (g_initrd != NULL && g_initrd_sz > 0
-            && tar_find(g_initrd, g_initrd_sz,
-                        "usr/share/fonts/JetBrainsMono.ttf", &p, &l) == 0) {
-            if (FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_mono) != 0)
+        if (g_mono != NULL && g_mono_sz > 0) {
+            if (FT_New_Memory_Face(cft, g_mono, (FT_Long) g_mono_sz, 0,
+                                   &f_mono) != 0)
                 f_mono = NULL;
-        } else if (FT_New_Face(cft, "/usr/share/fonts/JetBrainsMono.ttf", 0,
-                               &f_mono) != 0) {
-            f_mono = NULL;
+        } else {
+            uint64_t n = 0;
+            uint8_t *b = load_file("/data/usr/share/fonts/JetBrainsMono.ttf",
+                                   &n);
+
+            if (b != NULL
+                && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_mono) != 0) {
+                b = NULL;
+                f_mono = NULL;
+            }
         }
         if (f_mono != NULL)
             clog("console: mono loaded\n");
     }
     if (f_cjk == NULL && (ft_throttle++ & 0x3f) == 0) {
-        if (g_initrd != NULL && g_initrd_sz > 0
-            && tar_find(g_initrd, g_initrd_sz,
-                        "usr/share/fonts/NotoSansSC.ttf", &p, &l) == 0) {
-            if (FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk) == 0)
-                clog("console: cjk loaded initrd %lu bytes\n",
-                     (unsigned long) l);
-            else
-                f_cjk = NULL;
-        }
-        if (f_cjk == NULL) {
-            uint64_t n = 0;
-            uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+        uint64_t n = 0;
+        uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
 
-            if (b != NULL
-                && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
-                b = NULL;
-                f_cjk = NULL;
-            }
-            if (b != NULL) {
-                cjk_buf = b;
-                cjk_buf_sz = n;
-                clog("console: cjk loaded file %lu bytes\n",
-                     (unsigned long) n);
-            }
+        if (b != NULL
+            && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
+            b = NULL;
+            f_cjk = NULL;
+        }
+        if (b != NULL) {
+            cjk_buf = b;
+            cjk_buf_sz = n;
+            clog("console: cjk loaded %lu bytes\n", (unsigned long) n);
         }
     }
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
@@ -1082,8 +1029,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     while (sys_bootinfo(&bi) < 0 || bi.magic != BOOTINFO_MAGIC) {
         /* The kernel sets bootinfo before the process is runnable. */
     }
-    g_initrd = (const uint8_t *) (uintptr_t) bi.initrd_vaddr;
-    g_initrd_sz = bi.initrd_size;
+    g_mono = (const uint8_t *) (uintptr_t) bi.mono_vaddr;
+    g_mono_sz = bi.mono_size;
 
 #ifdef CONSOLE_FT
     /* Fonts load lazily once the VFS is up; see ft_ensure(). */

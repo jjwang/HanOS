@@ -150,4 +150,8 @@ typedef struct {
     uint64_t misc_hpet_base;    /**< HPET counter at hpet_init. */
     uint64_t misc_boot_time;    /**< Boot wall-clock in seconds. */
     char misc_version[32];      /**< HanOS version string. */
+
+    /* Terminal font (JetBrains Mono) extracted from the initrd and mapped. */
+    uint64_t mono_vaddr;        /**< Mapped monospace font bytes. */
+    uint64_t mono_size;         /**< Monospace font size in bytes. */
 } bootinfo_t;

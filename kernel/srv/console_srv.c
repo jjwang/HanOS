@@ -33,7 +33,7 @@ static bool console_active = false;
 static pid_t console_spawner = PID_MAX;
 static uint64_t console_fb_size = 0;
 #define CONSOLE_FB_VADDR    0x20000000UL
-#define CONSOLE_INITRD_VADDR 0x31000000UL
+#define CONSOLE_MONO_VADDR  0x31000000UL
 
 /* Output from kprintf() is buffered here and forwarded by a kernel thread.
  * A syscall runs with interrupts disabled, so kprintf() must never wait for
@@ -85,14 +85,16 @@ static void console_spawn_attach(process_t * tc)
     vmm_map(tc->addrspace, CONSOLE_FB_VADDR, fb->bg_phys,
             NUM_PAGES(console_fb_size), VMM_FLAGS_FB_WC | VMM_FLAG_USER);
 
-    /* Map the boot initrd so the console can read the fonts straight from the
-     * ustar archive at start-up, without waiting for the VFS server. */
-    void *ird = NULL;
-    uint64_t ird_sz = 0;
-    initrd_get(&ird, &ird_sz);
-    if (ird != NULL && ird_sz > 0) {
-        vmm_map(tc->addrspace, CONSOLE_INITRD_VADDR,
-                VIRT_TO_PHYS((uint64_t) ird), NUM_PAGES(ird_sz),
+    /* Extract just the terminal font from the initrd and map that small buffer
+     * for the console, instead of mapping the whole archive into its address
+     * space. */
+    uint8_t *mono_buf = NULL;
+    uint64_t mono_len = 0;
+
+    if (initrd_load("/usr/share/fonts/JetBrainsMono.ttf", &mono_buf,
+                    &mono_len) == 0 && mono_buf != NULL) {
+        vmm_map(tc->addrspace, CONSOLE_MONO_VADDR,
+                VIRT_TO_PHYS((uint64_t) mono_buf), NUM_PAGES(mono_len),
                 VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
     }
 
@@ -126,8 +128,8 @@ static void console_spawn_attach(process_t * tc)
     bi->fb_pitch = fb->pitch;
     bi->fb_size = console_fb_size;
     bi->desktop = 0;
-    bi->initrd_vaddr = (ird != NULL && ird_sz > 0) ? CONSOLE_INITRD_VADDR : 0;
-    bi->initrd_size = ird_sz;
+    bi->mono_vaddr = (mono_buf != NULL) ? CONSOLE_MONO_VADDR : 0;
+    bi->mono_size = mono_len;
     bi->gpu_gen9 = gpu_srv_gen9() ? 1 : 0;
     bi->fgcolor = DEFAULT_FGCOLOR;
     bi->bgcolor = DEFAULT_BGCOLOR;
