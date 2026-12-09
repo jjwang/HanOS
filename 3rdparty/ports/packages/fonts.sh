@@ -6,7 +6,6 @@
 #   Inter            - Apple-like UI / Latin (SIL OFL)
 #   JetBrains Mono   - monospace terminal grid (SIL OFL)
 #   Noto Sans SC     - Simplified Chinese, subset to GB2312 (~3.8 MB) (SIL OFL)
-#   Noto Color Emoji - color emoji (~25 MB) (SIL OFL)
 set -e
 . "$(dirname "$0")/../common.sh"
 
@@ -26,11 +25,9 @@ get() {
 get "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/inter/Inter%5Bopsz,wght%5D.ttf" Inter.ttf
 get "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf" JetBrainsMono.ttf
 get "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf" NotoSansSC.ttf
-get "https://raw.githubusercontent.com/google/fonts/main/ofl/notocoloremoji/NotoColorEmoji-Regular.ttf" NotoColorEmoji.ttf
 
 cp -f "$DL/Inter.ttf" "$DEST/Inter.ttf"
 cp -f "$DL/JetBrainsMono.ttf" "$DEST/JetBrainsMono.ttf"
-cp -f "$DL/NotoColorEmoji.ttf" "$DEST/NotoColorEmoji.ttf"
 
 if command -v pyftsubset >/dev/null 2>&1; then
     python3 - > /tmp/hanos-gb2312.txt <<'PY'

@@ -124,7 +124,7 @@ static void ft_ensure(void)
         if (f_mono != NULL)
             clog("console: mono loaded\n");
     }
-    if ((f_cjk == NULL || f_emoji == NULL) && (ft_throttle++ & 0x3f) == 0) {
+    if (f_cjk == NULL && (ft_throttle++ & 0x3f) == 0) {
         if (f_cjk == NULL
             && !(g_initrd != NULL && g_initrd_sz > 0
                  && tar_find(g_initrd, g_initrd_sz,
@@ -136,17 +136,6 @@ static void ft_ensure(void)
         }
         if (f_cjk != NULL)
             clog("console: cjk loaded\n");
-        if (f_emoji == NULL
-            && !(g_initrd != NULL && g_initrd_sz > 0
-                 && tar_find(g_initrd, g_initrd_sz,
-                             "usr/share/fonts/NotoColorEmoji.ttf", &p, &l) == 0
-                 && FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_emoji) == 0)) {
-            if (FT_New_Face(cft, "/data/usr/share/fonts/NotoColorEmoji.ttf", 0,
-                            &f_emoji) != 0)
-                f_emoji = NULL;
-        }
-        if (f_emoji != NULL)
-            clog("console: emoji loaded\n");
     }
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
 }

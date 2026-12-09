@@ -1665,9 +1665,6 @@ static void chrome_init(void)
     if (FT_New_Face(g_ft, "/data/usr/share/fonts/NotoSansSC.ttf", 0,
                     &g_cjk) != 0)
         g_cjk = NULL;
-    if (FT_New_Face(g_ft, "/data/usr/share/fonts/NotoColorEmoji.ttf", 0,
-                    &g_emoji) != 0)
-        g_emoji = NULL;
     g_ft_ok = (g_ui != NULL || g_cjk != NULL || g_emoji != NULL);
     comp_log("compositor: fonts ui=%d cjk=%d emoji=%d\n", g_ui != NULL,
              g_cjk != NULL, g_emoji != NULL);
