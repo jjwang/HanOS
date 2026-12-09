@@ -45,25 +45,82 @@ static void clog(const char *fmt, ...);
 #ifdef CONSOLE_FT
 static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
+static const uint8_t *g_initrd;   /* boot initrd mapping, for fonts */
+static uint64_t g_initrd_sz;
 static bool cft_ok;
+
+static int tar_find(const uint8_t * base, uint64_t sz, const char *want,
+                    const uint8_t ** out, uint64_t * olen)
+{
+    uint64_t off = 0;
+
+    while (off + 512 <= sz) {
+        const uint8_t *h = base + off;
+        int zero = 1;
+
+        for (int i = 0; i < 512; i++)
+            if (h[i]) {
+                zero = 0;
+                break;
+            }
+        if (zero)
+            break;
+        char name[101];
+        memcpy(name, h, 100);
+        name[100] = '\0';
+        uint64_t fsz = 0;
+
+        for (int i = 124; i < 136; i++) {
+            if (h[i] == ' ' || h[i] == 0)
+                continue;
+            if (h[i] < '0' || h[i] > '7')
+                break;
+            fsz = fsz * 8 + (uint64_t) (h[i] - '0');
+        }
+        const char *n = name;
+
+        while (n[0] == '.' && n[1] == '/')
+            n += 2;
+        while (n[0] == '/')
+            n++;
+        if (strcmp(n, want) == 0) {
+            *out = h + 512;
+            *olen = fsz;
+            return 0;
+        }
+        off += 512 + ((fsz + 511) & ~511ULL);
+    }
+    return -1;
+}
 
 static void ft_init(void)
 {
     int ei = (int) FT_Init_FreeType(&cft);
-    int fdp = open("/usr/share/fonts/JetBrainsMono.ttf", 0);
-    long fsz = -1;
+    const uint8_t *p = NULL;
+    uint64_t l = 0;
+    int e1 = -1, e2 = -1, e3 = -1;
 
-    if (fdp >= 0) {
-        fsz = lseek(fdp, 0, SEEK_END);
-        close(fdp);
+    if (ei != 0) {
+        clog("console: FT_Init failed %d\n", ei);
+        return;
     }
-    int e1 = ei ? -1 : (int) FT_New_Face(cft,
-        "/usr/share/fonts/JetBrainsMono.ttf", 0, &f_mono);
-    int e2 = ei ? -1 : (int) FT_New_Face(cft,
-        "/usr/share/fonts/NotoSansSC.ttf", 0, &f_cjk);
-    int e3 = ei ? -1 : (int) FT_New_Face(cft,
-        "/usr/share/fonts/NotoColorEmoji.ttf", 0, &f_emoji);
-
+    if (g_initrd != NULL && g_initrd_sz > 0) {
+        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/JetBrainsMono.ttf",
+                     &p, &l) == 0)
+            e1 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_mono);
+        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/NotoSansSC.ttf",
+                     &p, &l) == 0)
+            e2 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk);
+        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/NotoColorEmoji.ttf",
+                     &p, &l) == 0)
+            e3 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_emoji);
+    } else {
+        e1 = (int) FT_New_Face(cft, "/usr/share/fonts/JetBrainsMono.ttf", 0,
+                               &f_mono);
+        e2 = (int) FT_New_Face(cft, "/usr/share/fonts/NotoSansSC.ttf", 0, &f_cjk);
+        e3 = (int) FT_New_Face(cft, "/usr/share/fonts/NotoColorEmoji.ttf", 0,
+                               &f_emoji);
+    }
     if (e1)
         f_mono = NULL;
     if (e2)
@@ -71,8 +128,8 @@ static void ft_init(void)
     if (e3)
         f_emoji = NULL;
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
-    clog("console: ft ei=%d open=%d size=%ld e=%d/%d/%d\n", ei, fdp, fsz,
-         e1, e2, e3);
+    clog("console: ft ei=%d initrd=%d e=%d/%d/%d\n", ei,
+         g_initrd != NULL, e1, e2, e3);
 }
 
 static bool ft_ready;
@@ -980,6 +1037,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     while (sys_bootinfo(&bi) < 0 || bi.magic != BOOTINFO_MAGIC) {
         /* The kernel sets bootinfo before the process is runnable. */
     }
+    g_initrd = (const uint8_t *) (uintptr_t) bi.initrd_vaddr;
+    g_initrd_sz = bi.initrd_size;
 
 #ifdef CONSOLE_FT
     /* Fonts load lazily once the VFS is up; see ft_ensure(). */
