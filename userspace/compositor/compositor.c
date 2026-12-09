@@ -1332,7 +1332,7 @@ static void subscribe_keys(void)
     m.xfer_count = 1;
     int r = sys_ipc_send(g_tty_ep, &m);
 
-    printf("compositor: seat tty_ep=%d notify_ep=%d sub=%d\n",
+    comp_log("compositor: seat tty_ep=%d notify_ep=%d sub=%d\n",
            (int) g_tty_ep, (int) g_notify_ep, r);
     fflush(stdout);
 }
@@ -2068,7 +2068,7 @@ int main(int argc, char **argv)
     struct wl_display *wd = wl_display_create();
 
     if (wd == NULL) {
-        printf("compositor: create FAIL\n");
+        comp_log("compositor: create FAIL\n");
         return 1;
     }
     wl_display_init_shm(wd);
@@ -2083,7 +2083,7 @@ int main(int argc, char **argv)
                              bind_viewporter)
         || !wl_global_create(wd, &wl_subcompositor_interface, 1, NULL,
                              bind_subcompositor)) {
-        printf("compositor: global FAIL\n");
+        comp_log("compositor: global FAIL\n");
         return 1;
     }
 
@@ -2111,11 +2111,11 @@ int main(int argc, char **argv)
     strcpy(sa.sun_path, "/tmp/wl0");
     if (sfd < 0 || bind(sfd, (struct sockaddr *) &sa, sizeof(sa)) != 0
         || listen(sfd, 128) != 0) {
-        printf("compositor: bind FAIL\n");
+        comp_log("compositor: bind FAIL\n");
         return 1;
     }
     if (wl_display_add_socket_fd(wd, sfd) != 0) {
-        printf("compositor: add_socket FAIL\n");
+        comp_log("compositor: add_socket FAIL\n");
         return 1;
     }
     comp_log("compositor: ready\n");
