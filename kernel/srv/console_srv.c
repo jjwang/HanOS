@@ -91,11 +91,22 @@ static void console_spawn_attach(process_t * tc)
     uint8_t *mono_buf = NULL;
     uint64_t mono_len = 0;
 
-    if (initrd_load("/usr/share/fonts/JetBrainsMono.ttf", &mono_buf,
-                    &mono_len) == 0 && mono_buf != NULL) {
+    if (initrd_load_data("/usr/share/fonts/JetBrainsMono.ttf", &mono_buf,
+                       &mono_len) == 0 && mono_buf != NULL) {
         vmm_map(tc->addrspace, CONSOLE_MONO_VADDR,
                 VIRT_TO_PHYS((uint64_t) mono_buf), NUM_PAGES(mono_len),
                 VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
+        uint64_t holes = 0, first = 0;
+        for (uint64_t va = CONSOLE_MONO_VADDR;
+             va < CONSOLE_MONO_VADDR + mono_len; va += PAGE_SIZE) {
+            if (vmm_query(tc->addrspace, va) == 0) {
+                if (holes == 0)
+                    first = va;
+                holes++;
+            }
+        }
+        klogi("console: mono map %lu bytes pages %u holes %lu first %lx\n",
+              mono_len, (unsigned) NUM_PAGES(mono_len), holes, first);
     }
 
     handle_t h = handle_alloc(&tc->handles, endpoint_object(console_in_ep),

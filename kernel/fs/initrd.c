@@ -14,6 +14,7 @@
 
  **-----------------------------------------------------------------------------
  */
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -82,7 +83,8 @@ static bool name_matches(const uint8_t * name, uint64_t name_len,
         && memcmp(name, path, name_len) == 0;
 }
 
-int64_t initrd_load(const char *path, uint8_t **out_buf, uint64_t *out_len)
+static int64_t initrd_read(const char *path, bool require_exec,
+                           uint8_t **out_buf, uint64_t *out_len)
 {
     *out_buf = NULL;
     *out_len = 0;
@@ -102,7 +104,7 @@ int64_t initrd_load(const char *path, uint8_t **out_buf, uint64_t *out_len)
             && name_matches(ptr + USTAR_NAME_OFF, USTAR_NAME_LEN, path)) {
             uint32_t fmode = (uint32_t) oct2bin(ptr + USTAR_MODE_OFF, 7);
 
-            if ((fmode & 0111u) == 0)
+            if (require_exec && (fmode & 0111u) == 0)
                 return -1;
 
             uint8_t *buf = NULL;
@@ -126,4 +128,15 @@ int64_t initrd_load(const char *path, uint8_t **out_buf, uint64_t *out_len)
     }
 
     return -1;
+}
+
+int64_t initrd_load(const char *path, uint8_t **out_buf, uint64_t *out_len)
+{
+    return initrd_read(path, true, out_buf, out_len);
+}
+
+int64_t initrd_load_data(const char *path, uint8_t **out_buf,
+                         uint64_t *out_len)
+{
+    return initrd_read(path, false, out_buf, out_len);
 }
