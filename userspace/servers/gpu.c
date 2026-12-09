@@ -532,8 +532,7 @@ static bool gpu_desktop_commit(void)
     uint32_t sprite_offset = gpu_pci.gen9 ? PLANE_OFFSET_2_A : HSW_SPR_OFFSET_A;
     uint32_t plane_format = gpu_pci.gen9 ? PLANE_CTL_FORMAT_XRGB
         : DISPPLANE_BGRX888;
-    uint32_t sprite_format = gpu_pci.gen9 ? PLANE_CTL_FORMAT_XRGB
-        : DISPPLANE_BGRX888;
+    uint32_t sprite_format = PLANE_CTL_FORMAT_XRGB;
 
     ctl = gfx_ind(&gpu_pci, primary_ctl);
     gfx_outd(&gpu_pci, primary_ctl, 0);
