@@ -109,7 +109,7 @@ static uint8_t *load_file(const char *path, uint64_t * out)
         return NULL;
     }
     lseek(fd, 0, SEEK_SET);
-    buf = malloc((size_t) n);
+    buf = sys_malloc((uint64_t) n);
     if (buf == NULL) {
         close(fd);
         return NULL;
@@ -122,10 +122,8 @@ static uint8_t *load_file(const char *path, uint64_t * out)
         got += r;
     }
     close(fd);
-    if (got != n) {
-        free(buf);
+    if (got != n)
         return NULL;
-    }
     *out = (uint64_t) n;
     return buf;
 }
@@ -177,7 +175,6 @@ static void ft_ensure(void)
 
             if (b != NULL
                 && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
-                free(b);
                 b = NULL;
                 f_cjk = NULL;
             }

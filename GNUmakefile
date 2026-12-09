@@ -193,7 +193,7 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 		[ -f $(PORTS_STAGE)/bin/$$app ] && cp -f $(PORTS_STAGE)/bin/$$app initrd-ports-hdd/bin/; \
 	done
 	mkdir -p initrd-ports-hdd/usr/share/fonts
-	cp -f $(PORTS_STAGE)/share/fonts/Inter.ttf $(PORTS_STAGE)/share/fonts/JetBrainsMono.ttf $(PORTS_STAGE)/share/fonts/NotoSansSC.ttf initrd-ports-hdd/usr/share/fonts/ 2>/dev/null || true
+	cp -f $(PORTS_STAGE)/share/fonts/Inter.ttf $(PORTS_STAGE)/share/fonts/JetBrainsMono.ttf initrd-ports-hdd/usr/share/fonts/ 2>/dev/null || true
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin
 	rm -rf initrd-ports-hdd
 
