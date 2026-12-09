@@ -5,7 +5,7 @@
 # fonts are large, so they stay on /data and are loaded lazily at run time.
 #   Inter            - Apple-like UI / Latin (SIL OFL)
 #   JetBrains Mono   - monospace terminal grid (SIL OFL)
-#   Noto Sans SC     - Simplified Chinese, subset to GB2312 (~3.8 MB) (SIL OFL)
+#   Noto Sans SC     - Simplified Chinese, full font (~17.7 MB) (SIL OFL)
 set -e
 . "$(dirname "$0")/../common.sh"
 
@@ -29,29 +29,12 @@ get "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSans
 cp -f "$DL/Inter.ttf" "$DEST/Inter.ttf"
 cp -f "$DL/JetBrainsMono.ttf" "$DEST/JetBrainsMono.ttf"
 
-if command -v pyftsubset >/dev/null 2>&1; then
-    python3 - > /tmp/hanos-gb2312.txt <<'PY'
-chars = set()
-ranges = list(range(0x20, 0x7f)) + list(range(0x4e00, 0x9fff + 1)) \
-    + list(range(0x3000, 0x303f + 1)) + list(range(0xff00, 0xffef + 1)) \
-    + list(range(0x2000, 0x206f + 1))
-for cp in ranges:
-    try:
-        chr(cp).encode('gb2312')
-        chars.add(chr(cp))
-    except Exception:
-        pass
-for cp in list(range(0x20, 0x7f)) + list(range(0x3000, 0x303f + 1)) \
-        + list(range(0xff00, 0xffef + 1)):
-    chars.add(chr(cp))
-print(''.join(sorted(chars)), end='')
-PY
-    pyftsubset "$DL/NotoSansSC.ttf" --text-file=/tmp/hanos-gb2312.txt \
-        --layout-features='*' --drop-tables+=DSIG \
-        --output-file="$DEST/NotoSansSC.ttf"
-    rm -f /tmp/hanos-gb2312.txt
+if command -v fonttools >/dev/null 2>&1; then
+    # Complete glyph coverage, instanced to static (no fvar): the variable font
+    # crashed the FreeType rasterizer at run time. ~10.6 MB.
+    fonttools varLib.instancer "$DL/NotoSansSC.ttf" wght=400 \
+        -o "$DEST/NotoSansSC.ttf"
 else
-    echo "fonts: pyftsubset missing; shipping full Noto Sans SC" >&2
     cp -f "$DL/NotoSansSC.ttf" "$DEST/NotoSansSC.ttf"
 fi
 

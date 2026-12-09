@@ -47,6 +47,8 @@ static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
 static const uint8_t *g_initrd;   /* boot initrd mapping, for fonts */
 static uint64_t g_initrd_sz;
+static uint8_t *cjk_buf;
+static uint64_t cjk_buf_sz;
 static bool cft_ok;
 
 static int tar_find(const uint8_t * base, uint64_t sz, const char *want,
@@ -93,6 +95,41 @@ static int tar_find(const uint8_t * base, uint64_t sz, const char *want,
     return -1;
 }
 
+static uint8_t *load_file(const char *path, uint64_t * out)
+{
+    int fd = open(path, 0);
+    long n, got = 0;
+    uint8_t *buf;
+
+    if (fd < 0)
+        return NULL;
+    n = (long) lseek(fd, 0, SEEK_END);
+    if (n <= 0) {
+        close(fd);
+        return NULL;
+    }
+    lseek(fd, 0, SEEK_SET);
+    buf = malloc((size_t) n);
+    if (buf == NULL) {
+        close(fd);
+        return NULL;
+    }
+    while (got < n) {
+        long r = read(fd, buf + got, (size_t) (n - got));
+
+        if (r <= 0)
+            break;
+        got += r;
+    }
+    close(fd);
+    if (got != n) {
+        free(buf);
+        return NULL;
+    }
+    *out = (uint64_t) n;
+    return buf;
+}
+
 static bool ft_inited;
 static uint32_t ft_throttle;
 
@@ -125,17 +162,32 @@ static void ft_ensure(void)
             clog("console: mono loaded\n");
     }
     if (f_cjk == NULL && (ft_throttle++ & 0x3f) == 0) {
-        if (f_cjk == NULL
-            && !(g_initrd != NULL && g_initrd_sz > 0
-                 && tar_find(g_initrd, g_initrd_sz,
-                             "usr/share/fonts/NotoSansSC.ttf", &p, &l) == 0
-                 && FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk) == 0)) {
-            if (FT_New_Face(cft, "/data/usr/share/fonts/NotoSansSC.ttf", 0,
-                            &f_cjk) != 0)
+        if (g_initrd != NULL && g_initrd_sz > 0
+            && tar_find(g_initrd, g_initrd_sz,
+                        "usr/share/fonts/NotoSansSC.ttf", &p, &l) == 0) {
+            if (FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk) == 0)
+                clog("console: cjk loaded initrd %lu bytes\n",
+                     (unsigned long) l);
+            else
                 f_cjk = NULL;
         }
-        if (f_cjk != NULL)
-            clog("console: cjk loaded\n");
+        if (f_cjk == NULL) {
+            uint64_t n = 0;
+            uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+
+            if (b != NULL
+                && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
+                free(b);
+                b = NULL;
+                f_cjk = NULL;
+            }
+            if (b != NULL) {
+                cjk_buf = b;
+                cjk_buf_sz = n;
+                clog("console: cjk loaded file %lu bytes\n",
+                     (unsigned long) n);
+            }
+        }
     }
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
 }
