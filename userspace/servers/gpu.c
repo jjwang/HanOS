@@ -41,7 +41,7 @@
 #define LAYER_UI_H          180
 #define LAYER_UI_X          80
 #define LAYER_UI_Y          80
-#define LAYER_SCROLL_SPEED  8
+#define LAYER_SCROLL_SPEED  5
 #define LAYER_PERIOD_SCREENS 4
 
 #include "gpu_rain_font.h"
