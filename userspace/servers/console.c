@@ -93,57 +93,64 @@ static int tar_find(const uint8_t * base, uint64_t sz, const char *want,
     return -1;
 }
 
-static void ft_init(void)
-{
-    int ei = (int) FT_Init_FreeType(&cft);
-    const uint8_t *p = NULL;
-    uint64_t l = 0;
-    int e1 = -1, e2 = -1, e3 = -1;
+static bool ft_inited;
+static uint32_t ft_throttle;
 
-    if (ei != 0) {
-        clog("console: FT_Init failed %d\n", ei);
-        return;
-    }
-    if (g_initrd != NULL && g_initrd_sz > 0) {
-        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/JetBrainsMono.ttf",
-                     &p, &l) == 0)
-            e1 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_mono);
-        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/NotoSansSC.ttf",
-                     &p, &l) == 0)
-            e2 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk);
-        if (tar_find(g_initrd, g_initrd_sz, "usr/share/fonts/NotoColorEmoji.ttf",
-                     &p, &l) == 0)
-            e3 = (int) FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_emoji);
-    } else {
-        e1 = (int) FT_New_Face(cft, "/usr/share/fonts/JetBrainsMono.ttf", 0,
-                               &f_mono);
-        e2 = (int) FT_New_Face(cft, "/usr/share/fonts/NotoSansSC.ttf", 0, &f_cjk);
-        e3 = (int) FT_New_Face(cft, "/usr/share/fonts/NotoColorEmoji.ttf", 0,
-                               &f_emoji);
-    }
-    if (e1)
-        f_mono = NULL;
-    if (e2)
-        f_cjk = NULL;
-    if (e3)
-        f_emoji = NULL;
-    cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
-    clog("console: ft ei=%d initrd=%d e=%d/%d/%d\n", ei,
-         g_initrd != NULL, e1, e2, e3);
-}
-
-static bool ft_ready;
-static int ft_attempts;
-
+/* Load the terminal fonts. JetBrains Mono (the grid) comes from the initrd,
+ * which the kernel maps into us immediately. The CJK and colour-emoji faces
+ * live on the data partition and are retried until /data mounts. */
 static void ft_ensure(void)
 {
-    if (ft_ready || ft_attempts >= 64)
-        return;
-    ft_attempts++;
-    ft_init();
-    if (cft_ok)
-        ft_ready = true;
+    const uint8_t *p = NULL;
+    uint64_t l = 0;
+
+    if (!ft_inited) {
+        ft_inited = true;
+        if (FT_Init_FreeType(&cft) != 0) {
+            clog("console: FT_Init failed\n");
+            return;
+        }
+    }
+    if (f_mono == NULL) {
+        if (g_initrd != NULL && g_initrd_sz > 0
+            && tar_find(g_initrd, g_initrd_sz,
+                        "usr/share/fonts/JetBrainsMono.ttf", &p, &l) == 0) {
+            if (FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_mono) != 0)
+                f_mono = NULL;
+        } else if (FT_New_Face(cft, "/usr/share/fonts/JetBrainsMono.ttf", 0,
+                               &f_mono) != 0) {
+            f_mono = NULL;
+        }
+        if (f_mono != NULL)
+            clog("console: mono loaded\n");
+    }
+    if ((f_cjk == NULL || f_emoji == NULL) && (ft_throttle++ & 0x3f) == 0) {
+        if (f_cjk == NULL
+            && !(g_initrd != NULL && g_initrd_sz > 0
+                 && tar_find(g_initrd, g_initrd_sz,
+                             "usr/share/fonts/NotoSansSC.ttf", &p, &l) == 0
+                 && FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_cjk) == 0)) {
+            if (FT_New_Face(cft, "/data/usr/share/fonts/NotoSansSC.ttf", 0,
+                            &f_cjk) != 0)
+                f_cjk = NULL;
+        }
+        if (f_cjk != NULL)
+            clog("console: cjk loaded\n");
+        if (f_emoji == NULL
+            && !(g_initrd != NULL && g_initrd_sz > 0
+                 && tar_find(g_initrd, g_initrd_sz,
+                             "usr/share/fonts/NotoColorEmoji.ttf", &p, &l) == 0
+                 && FT_New_Memory_Face(cft, p, (FT_Long) l, 0, &f_emoji) == 0)) {
+            if (FT_New_Face(cft, "/data/usr/share/fonts/NotoColorEmoji.ttf", 0,
+                            &f_emoji) != 0)
+                f_emoji = NULL;
+        }
+        if (f_emoji != NULL)
+            clog("console: emoji loaded\n");
+    }
+    cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
 }
+
 #endif
 
 #define FONT_W      8
@@ -1133,6 +1140,7 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     uint32_t status_ticks = 0;
 
     for (;;) {
+        ft_ensure();
         sys_ipc_msg_t m;
         int64_t sync_reply = 0;
         int32_t r = sys_ipc_recv_timeout((int64_t) bi.console_ep, &m,
