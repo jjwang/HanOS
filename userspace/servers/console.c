@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sysfunc.h>
 
 #include <vterm.h>
@@ -85,7 +86,31 @@ static uint8_t *load_file(const char *path, uint64_t * out)
 }
 
 static bool ft_inited;
-static uint32_t ft_throttle;
+/* Hold the large /data CJK face until the first frame is on screen, so the
+ * slow read does not leave the display black. */
+static bool cjk_gate;
+/* A loader thread reads the large CJK file from /data while the main thread
+ * keeps rendering. FreeType is not thread-safe, so the thread only fills the
+ * buffer; FT_New_Memory_Face() runs on the main thread once it is ready. */
+static bool cjk_started;
+static bool cjk_done;
+static volatile int cjk_ready;
+
+static void *cjk_loader(void *arg)
+{
+    uint64_t n = 0;
+    uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+
+    (void) arg;
+    if (b != NULL) {
+        cjk_buf = b;
+        cjk_buf_sz = n;
+        __atomic_store_n(&cjk_ready, 1, __ATOMIC_RELEASE);
+    } else {
+        cjk_done = true;
+    }
+    return NULL;
+}
 
 /* Load the terminal fonts. JetBrains Mono (the grid) comes from the initrd,
  * which the kernel maps into us immediately. The CJK and colour-emoji faces
@@ -118,19 +143,37 @@ static void ft_ensure(void)
         if (f_mono != NULL)
             clog("console: mono loaded\n");
     }
-    if (f_cjk == NULL && (ft_throttle++ & 0x3f) == 0) {
-        uint64_t n = 0;
-        uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+    if (cjk_gate && !cjk_started && !cjk_done) {
+        cjk_started = true;
 
-        if (b != NULL
-            && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
-            b = NULL;
-            f_cjk = NULL;
+        pthread_t th;
+
+        if (pthread_create(&th, NULL, cjk_loader, NULL) == 0) {
+            pthread_detach(th);
+        } else {
+            /* No thread: read on the main thread as a fallback. */
+            uint64_t n = 0;
+            uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+
+            clog("console: cjk thread failed, inline load\n");
+            if (b != NULL) {
+                cjk_buf = b;
+                cjk_buf_sz = n;
+                __atomic_store_n(&cjk_ready, 1, __ATOMIC_RELEASE);
+            } else {
+                cjk_done = true;
+            }
         }
-        if (b != NULL) {
-            cjk_buf = b;
-            cjk_buf_sz = n;
-            clog("console: cjk loaded %lu bytes\n", (unsigned long) n);
+    }
+    if (f_cjk == NULL && !cjk_done
+        && __atomic_load_n(&cjk_ready, __ATOMIC_ACQUIRE)) {
+        if (FT_New_Memory_Face(cft, cjk_buf, (FT_Long) cjk_buf_sz, 0,
+                               &f_cjk) != 0) {
+            f_cjk = NULL;
+            cjk_done = true;
+        } else {
+            clog("console: cjk loaded %lu bytes\n",
+                 (unsigned long) cjk_buf_sz);
         }
     }
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
@@ -1118,6 +1161,9 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     dmg_cmax = (int32_t) cols - 1;
     render_dirty();
     flush();
+
+    /* The first frame is visible; now allow the CJK face to load. */
+    cjk_gate = true;
 
     bool blink_on = true;
     uint32_t blink_ticks = 0;
