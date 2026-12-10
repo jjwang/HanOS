@@ -39,6 +39,7 @@ static long cy, cx;             /* cursor: row and column */
 static long rowoff, coloff;     /* first visible row and column */
 static char *filename;
 static int dirty;
+static char savemsg[48];
 
 static void die(const char *s)
 {
@@ -177,7 +178,8 @@ static void draw(void)
     o += snprintf(out + o, cap - (size_t) o, "\033[7m\033[K%s%s  %ld,%ld  %ld lines\033[0m\r\n",
                  filename, dirty ? " [+]" : "", cy + 1, cx + 1, nlines);
     o += snprintf(out + o, cap - (size_t) o,
-                 "\033[Karrows move  Ctrl-S save  Ctrl-Q quit  Backspace del");
+                 "\033[Karrows move  Ctrl-S save  Ctrl-Q quit  Backspace del  %s",
+                 savemsg);
 
     /* Place the cursor. */
     o += snprintf(out + o, cap - (size_t) o, "\033[%d;%dH\033[?25h", (int) (cy - rowoff) + 1,
@@ -225,15 +227,29 @@ static void save(void)
     int fd = sys_open(filename, O_RDWR | O_CREAT);
 
     if (fd < 0) {
-        dprintf(STDERR, "edit: cannot save %s (%d)\n", filename, fd);
+        snprintf(savemsg, sizeof(savemsg), "save failed: cannot open %s", filename);
         return;
     }
-    lseek(fd, 0, 0);
-    ftruncate(fd, buflen);
-    if (buflen > 0)
-        sys_write(fd, buf, (size_t) buflen);
+
+    /* Clear first so a shorter save does not leave the old tail behind. The
+     * write path moves at most one buffer per call, so loop until the whole
+     * file is out; a single write drops everything past the first chunk. */
+    ftruncate(fd, 0);
+    long off = 0;
+
+    while (off < buflen) {
+        int w = sys_write(fd, buf + off, (uint64_t) (buflen - off));
+
+        if (w <= 0) {
+            snprintf(savemsg, sizeof(savemsg), "save failed: write %d", w);
+            sys_close(fd);
+            return;
+        }
+        off += w;
+    }
     sys_close(fd);
     dirty = 0;
+    snprintf(savemsg, sizeof(savemsg), "saved %ld bytes", buflen);
 }
 
 static void load(void)
