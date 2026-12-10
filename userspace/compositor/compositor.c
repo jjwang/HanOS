@@ -1839,47 +1839,6 @@ static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
             chrome_px(desk, rw, x + i, y + j, c);
 }
 
-/* Filled rectangle rounded on the top corners only. */
-static void chrome_round_top( uint32_t * desk, int rw, int x, int y, int w,
-                              int h, int r, uint32_t c)
-{
-    int rr = r * r;
-
-    for (int yy = 0; yy < h; yy++) {
-        if (yy >= r) {
-            for (int xx = 0; xx < w; xx++)
-                chrome_px(desk, rw, x + xx, y + yy, c);
-            continue;
-        }
-        /* The top r rows carry the two rounded corners: supersample them. */
-        for (int xx = 0; xx < w; xx++) {
-            int inside = 0;
-
-            for (int sy = 0; sy < 4; sy++)
-                for (int sx = 0; sx < 4; sx++) {
-                    float fx = (float) xx - 0.5f + ((float) sx + 0.5f) * 0.25f;
-                    float fy = (float) yy - 0.5f + ((float) sy + 0.5f) * 0.25f;
-                    float ddx = 0.0f, ddy = 0.0f;
-                    bool near = false;
-
-                    if (fx < (float) r && fy < (float) r) {
-                        ddx = fx - (float) r;
-                        ddy = fy - (float) r;
-                        near = true;
-                    } else if (fx > (float) (w - r) && fy < (float) r) {
-                        ddx = fx - (float) (w - r);
-                        ddy = fy - (float) r;
-                        near = true;
-                    }
-                    if (!near || ddx * ddx + ddy * ddy <= (float) rr)
-                        inside++;
-                }
-            if (inside)
-                chrome_cover(desk, rw, x + xx, y + yy, c, inside);
-        }
-    }
-}
-
 static void chrome_circle( uint32_t * desk, int rw, int cx, int cy, int r,
                            uint32_t c)
 {
@@ -2028,7 +1987,8 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
 
     /* Soft drop shadow: a darker rounded rect offset down-right. */
     chrome_fill(desk, rw, x + 4, y + 6, w, TITLE_H, 0x40000000);
-    chrome_round_top(desk, rw, x, y, w, TITLE_H, TITLE_RADIUS, bar);
+    /* Full bar; the window corner mask rounds all four corners afterwards. */
+    chrome_fill(desk, rw, x, y, w, TITLE_H, bar);
 
     int ly = y + TITLE_H / 2;
     uint32_t lc = active ? 0 : 0xFF565658;
@@ -2042,7 +2002,7 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
 
         if (th < 10)
             th = 10;
-        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2, th, s->title,
+        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2 - 2, th, s->title,
                     active ? 0xFFEDEDED : 0xFF9A9A9C, w - 80);
     }
 }
@@ -2134,6 +2094,46 @@ static void draw_surface(uint32_t *desk, int rw, struct surface *s, int bx,
                      by + s->child[i]->sy);
 }
 
+/* Round the four corners of the whole window (title bar plus content) by
+ * clearing the outside pixels to transparent, so the console shows through.
+ * The GPU overlay tests alpha for zero, so this is what actually clips. */
+static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
+{
+    if (s->xdg_toplevel == NULL)
+        return;
+
+    int x = s->x, y0 = s->y - TITLE_H;
+    int w = dest_w(s), h = TITLE_H + dest_h(s);
+    int r = TITLE_RADIUS, rr = r * r;
+    int ox[4] = { x, x + w - r, x, x + w - r };
+    int oy[4] = { y0, y0, y0 + h - r, y0 + h - r };
+
+    for (int ci = 0; ci < 4; ci++) {
+        int cx = (ci == 0 || ci == 2) ? x + r : x + w - r;
+        int cy = (ci < 2) ? y0 + r : y0 + h - r;
+
+        for (int yy = 0; yy < r; yy++)
+            for (int xx = 0; xx < r; xx++) {
+                int px = ox[ci] + xx, py = oy[ci] + yy;
+                int inside = 0;
+
+                for (int sy = 0; sy < 4; sy++)
+                    for (int sx = 0; sx < 4; sx++) {
+                        float fx = (float) px - 0.5f
+                            + ((float) sx + 0.5f) * 0.25f - (float) cx;
+                        float fy = (float) py - 0.5f
+                            + ((float) sy + 0.5f) * 0.25f - (float) cy;
+
+                        if (fx * fx + fy * fy <= (float) rr)
+                            inside++;
+                    }
+                if (inside < 8 && px >= 0 && px < rw && py >= 0
+                    && py < g_desk_h)
+                    desk[(size_t) py * rw + px] = 0;
+            }
+    }
+}
+
 static void render(void)
 {
     int rw = g_desk_w;
@@ -2157,8 +2157,10 @@ static void render(void)
         struct surface *s = g_surf[i];
 
         draw_chrome(desk, rw, s);
-        if (!s->minimized)
+        if (!s->minimized) {
             draw_surface(desk, rw, s, s->x, s->y);
+            window_round_mask(desk, rw, s);
+        }
     }
     if (g_win_active) {
         present_win(g_win_back);
