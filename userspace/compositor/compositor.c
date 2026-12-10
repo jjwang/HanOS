@@ -69,6 +69,10 @@ struct surface {
     int nchild;
     int sx, sy;
     bool is_subsurf;
+    bool minimized;             /* collapsed to the title bar */
+    bool maximized;             /* filling the desktop */
+    int save_x, save_y;         /* geometry to restore after maximize */
+    int save_vp_dw, save_vp_dh;
 };
 
 struct seat_client {
@@ -97,6 +101,7 @@ static int g_nseat;
 
 static struct surface *g_focus;
 static struct surface *g_drag;
+static struct surface *g_resize;
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
@@ -234,17 +239,37 @@ static void surface_raise(struct surface *s)
         g_surf[g_nsurf++] = s;
 }
 
+/* On-screen size: the viewport destination when scaled, else the buffer. */
+static int dest_w(struct surface *s)
+{
+    return (s->vp_dw > 0) ? s->vp_dw : s->w;
+}
+
+static int dest_h(struct surface *s)
+{
+    return (s->vp_dh > 0) ? s->vp_dh : s->h;
+}
+
 static struct surface *surface_at(int32_t x, int32_t y)
 {
     for (int i = g_nsurf - 1; i >= 0; i--) {
         struct surface *s = g_surf[i];
+        int dw = dest_w(s), dh = dest_h(s);
 
-        if (s->has && x >= s->x && x < s->x + s->w
-            && y >= s->y && y < s->y + s->h)
+        if (!s->has)
+            continue;
+        /* A minimized window keeps only its title bar, which restores it. */
+        if (s->minimized) {
+            if (s->xdg_toplevel != NULL && x >= s->x && x < s->x + dw
+                && y >= s->y - TITLE_H && y < s->y)
+                return s;
+            continue;
+        }
+        if (x >= s->x && x < s->x + dw && y >= s->y && y < s->y + dh)
             return s;
         /* The title bar above a toplevel is part of the window. */
-        if (s->has && s->xdg_toplevel != NULL && x >= s->x
-            && x < s->x + s->w && y >= s->y - TITLE_H && y < s->y)
+        if (s->xdg_toplevel != NULL && x >= s->x && x < s->x + dw
+            && y >= s->y - TITLE_H && y < s->y)
             return s;
     }
     return NULL;
@@ -1472,6 +1497,54 @@ static void pointer_focus_event(struct surface *s)
     cur = s;
 }
 
+/* Configure a toplevel to a fixed size with the matching state. */
+static void xdg_configure_size(struct surface *s, int w, int h, bool maximized)
+{
+    if (s->xdg_toplevel == NULL)
+        return;
+
+    struct wl_array states;
+
+    wl_array_init(&states);
+    uint32_t st = maximized ? XDG_TOPLEVEL_STATE_MAXIMIZED
+        : XDG_TOPLEVEL_STATE_ACTIVATED;
+    uint32_t *p = wl_array_add(&states, sizeof st);
+
+    if (p != NULL)
+        *p = st;
+    xdg_toplevel_send_configure(s->xdg_toplevel, w, h, &states);
+    if (s->xdg_surface != NULL)
+        xdg_surface_send_configure(s->xdg_surface, ++g_serial);
+    wl_array_release(&states);
+}
+
+/* Toggle maximize/restore. The destination size scales the existing buffer so
+ * the window fills the desktop even before the client reacts to the configure. */
+static void win_maximize(struct surface *s)
+{
+    if (!s->maximized) {
+        s->save_x = s->x;
+        s->save_y = s->y;
+        s->save_vp_dw = s->vp_dw;
+        s->save_vp_dh = s->vp_dh;
+        s->maximized = true;
+        s->minimized = false;
+        s->x = 0;
+        s->y = TITLE_H;
+        s->vp_dw = g_desk_w;
+        s->vp_dh = g_desk_h - TITLE_H;
+        xdg_configure_size(s, g_desk_w, g_desk_h - TITLE_H, true);
+    } else {
+        s->maximized = false;
+        s->x = s->save_x;
+        s->y = s->save_y;
+        s->vp_dw = s->save_vp_dw;
+        s->vp_dh = s->save_vp_dh;
+        xdg_configure_size(s, dest_w(s), dest_h(s), false);
+    }
+    g_dirty = true;
+}
+
 static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
@@ -1480,6 +1553,22 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     if (g_drag != NULL && (buttons & 0x1)) {
         g_drag->x = clamp_i(g_ptr_x - g_drag_ox, 0, g_desk_w - g_drag->w);
         g_drag->y = clamp_i(g_ptr_y - g_drag_oy, 0, g_desk_h - g_drag->h);
+        g_dirty = true;
+    }
+    if (g_resize != NULL && (buttons & 0x1)) {
+        int nw = g_ptr_x - g_resize->x;
+        int nh = g_ptr_y - g_resize->y;
+
+        if (nw < 160)
+            nw = 160;
+        if (nh < 100)
+            nh = 100;
+        if (nw > g_desk_w - g_resize->x)
+            nw = g_desk_w - g_resize->x;
+        if (nh > g_desk_h - g_resize->y)
+            nh = g_desk_h - g_resize->y;
+        g_resize->vp_dw = nw;
+        g_resize->vp_dh = nh;
         g_dirty = true;
     }
 
@@ -1503,30 +1592,58 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
         struct surface *s = surface_at(g_ptr_x, g_ptr_y);
 
         if (s != NULL) {
-            bool closed = false;
+            int dw = dest_w(s), dh = dest_h(s);
+            bool handled = false;
 
             if (s->xdg_toplevel != NULL && g_ptr_y < s->y
                 && g_ptr_y >= s->y - TITLE_H) {
                 int ly = s->y - TITLE_H / 2;
-                int dx = g_ptr_x - (s->x + 16), dy = g_ptr_y - ly;
+                int ex, ey;
 
-                if (dx * dx + dy * dy <= 49) {
+                ex = g_ptr_x - (s->x + 16); ey = g_ptr_y - ly;
+                if (ex * ex + ey * ey <= 49) {
                     xdg_toplevel_send_close(s->xdg_toplevel);
                     comp_log("compositor: close %dx%d\n", s->w, s->h);
-                    fflush(stdout);
-                    closed = true;
+                    handled = true;
+                }
+                ex = g_ptr_x - (s->x + 36);
+                if (!handled && ex * ex + ey * ey <= 49) {
+                    s->minimized = !s->minimized;
+                    comp_log("compositor: minimize=%d\n", (int)s->minimized);
+                    handled = true;
+                }
+                ex = g_ptr_x - (s->x + 56);
+                if (!handled && ex * ex + ey * ey <= 49) {
+                    win_maximize(s);
+                    comp_log("compositor: maximize=%d\n", (int)s->maximized);
+                    handled = true;
+                }
+                if (!handled && s->maximized) {
+                    win_maximize(s);    /* clicking the title restores */
+                    handled = true;
                 }
             }
+            /* Bottom-right corner drag to resize. */
+            if (!handled && !s->minimized && !s->maximized
+                && g_ptr_x >= s->x + dw - 16 && g_ptr_y >= s->y + dh - 16) {
+                g_resize = s;
+                handled = true;
+                comp_log("compositor: resize %dx%d\n", dw, dh);
+            }
+
             surface_raise(s);
             focus_surface(s);
-            if (!closed) {
+            if (!handled && s->minimized) {
+                s->minimized = false;   /* click the collapsed title to restore */
+            } else if (!handled) {
                 g_drag = s;
                 g_drag_ox = g_ptr_x - s->x;
                 g_drag_oy = g_ptr_y - s->y;
                 comp_log("compositor: click focus %dx%d at %d,%d\n",
                          s->w, s->h, s->x, s->y);
-                fflush(stdout);
             }
+            if (handled)
+                fflush(stdout);
         }
     }
     if (released & 0x1) {
@@ -1534,6 +1651,11 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
             comp_log("compositor: drag end at %d,%d\n", g_drag->x,
                      g_drag->y);
             fflush(stdout);
+        }
+        if (g_resize != NULL) {
+            xdg_configure_size(g_resize, dest_w(g_resize), dest_h(g_resize),
+                               false);
+            g_resize = NULL;
         }
         g_drag = NULL;
     }
@@ -1865,7 +1987,7 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
         return;
 
     bool active = (s == g_focus);
-    int x = s->x, y = s->y - TITLE_H, w = s->w;
+    int x = s->x, y = s->y - TITLE_H, w = dest_w(s);
     uint32_t bar = active ? 0xFF3B3B3D : 0xFF2A2A2C;
 
     /* Soft drop shadow: a darker rounded rect offset down-right. */
@@ -1999,7 +2121,8 @@ static void render(void)
         struct surface *s = g_surf[i];
 
         draw_chrome(desk, rw, s);
-        draw_surface(desk, rw, s, s->x, s->y);
+        if (!s->minimized)
+            draw_surface(desk, rw, s, s->x, s->y);
     }
     if (g_win_active) {
         present_win(g_win_back);
