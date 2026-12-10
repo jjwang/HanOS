@@ -1822,6 +1822,15 @@ static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
     desk[(size_t) y * rw + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
+/* Blend color c at an 0..16 coverage so curved edges are antialiased. */
+static void chrome_cover(uint32_t * desk, int rw, int x, int y, uint32_t c,
+                         int inside)
+{
+    uint32_t a = ((c >> 24) & 0xffu) * (uint32_t) inside / 16u;
+
+    chrome_blend(desk, rw, x, y, (a << 24) | (c & 0xffffffu));
+}
+
 static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
                          uint32_t c)
 {
@@ -1830,41 +1839,68 @@ static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
             chrome_px(desk, rw, x + i, y + j, c);
 }
 
-static int isqrt_i(int v)
-{
-    int s = 0;
-
-    while ((s + 1) * (s + 1) <= v)
-        s++;
-    return s;
-}
-
 /* Filled rectangle rounded on the top corners only. */
 static void chrome_round_top( uint32_t * desk, int rw, int x, int y, int w,
                               int h, int r, uint32_t c)
 {
+    int rr = r * r;
+
     for (int yy = 0; yy < h; yy++) {
-        int inset = 0;
-
-        if (yy < r) {
-            int d = r - yy;
-
-            inset = r - isqrt_i(r * r - d * d);
-            if (inset < 0)
-                inset = 0;
+        if (yy >= r) {
+            for (int xx = 0; xx < w; xx++)
+                chrome_px(desk, rw, x + xx, y + yy, c);
+            continue;
         }
-        for (int xx = inset; xx < w - inset; xx++)
-            chrome_px(desk, rw, x + xx, y + yy, c);
+        /* The top r rows carry the two rounded corners: supersample them. */
+        for (int xx = 0; xx < w; xx++) {
+            int inside = 0;
+
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = (float) xx - 0.5f + ((float) sx + 0.5f) * 0.25f;
+                    float fy = (float) yy - 0.5f + ((float) sy + 0.5f) * 0.25f;
+                    float ddx = 0.0f, ddy = 0.0f;
+                    bool near = false;
+
+                    if (fx < (float) r && fy < (float) r) {
+                        ddx = fx - (float) r;
+                        ddy = fy - (float) r;
+                        near = true;
+                    } else if (fx > (float) (w - r) && fy < (float) r) {
+                        ddx = fx - (float) (w - r);
+                        ddy = fy - (float) r;
+                        near = true;
+                    }
+                    if (!near || ddx * ddx + ddy * ddy <= (float) rr)
+                        inside++;
+                }
+            if (inside)
+                chrome_cover(desk, rw, x + xx, y + yy, c, inside);
+        }
     }
 }
 
 static void chrome_circle( uint32_t * desk, int rw, int cx, int cy, int r,
                            uint32_t c)
 {
+    int rr = r * r;
+
     for (int dy = -r; dy <= r; dy++)
-        for (int dx = -r; dx <= r; dx++)
-            if (dx * dx + dy * dy <= r * r)
-                chrome_px(desk, rw, cx + dx, cy + dy, c);
+        for (int dx = -r; dx <= r; dx++) {
+            int inside = 0;
+
+            /* 4x4 subpixel samples give a smooth edge without libm. */
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    float fx = (float) dx - 0.5f + ((float) sx + 0.5f) * 0.25f;
+                    float fy = (float) dy - 0.5f + ((float) sy + 0.5f) * 0.25f;
+
+                    if (fx * fx + fy * fy <= (float) rr)
+                        inside++;
+                }
+            if (inside)
+                chrome_cover(desk, rw, cx + dx, cy + dy, c, inside);
+        }
 }
 
 static uint32_t utf8_next(const char **ps)
