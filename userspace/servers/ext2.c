@@ -17,8 +17,10 @@
 
  **-----------------------------------------------------------------------------
  */
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include <bootinfo.h>
 #include <protocol.h>
@@ -26,6 +28,21 @@
 #include <stdlib.h>
 #include <sysfunc.h>
 #include <time.h>
+
+/* Emit a diagnostic line on the serial port (the console is the framebuffer). */
+static void dbg(const char *fmt, ...)
+{
+    char b[192];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        sys_serial_write(b, (uint64_t) n < sizeof(b) ? (uint64_t) n :
+                         (uint64_t) (sizeof(b) - 1));
+}
 
 #define SEC                 512
 #define EXT2_BLK_ADDR       0x20000000  /* request memory-object mapping */
@@ -93,8 +110,12 @@ static uint32_t rd32(const uint8_t * p)
 /* Read `count` sectors starting at an absolute LBA through the block server. */
 static int32_t blk_read(uint32_t lba, uint8_t count, uint8_t *dst)
 {
-    return blk_client_read((int64_t) bi.block_ep, lba, count, dst,
-                           EXT2_BLKBUF_ADDR);
+    int32_t rc = blk_client_read((int64_t) bi.block_ep, lba, count, dst,
+                                 EXT2_BLKBUF_ADDR);
+
+    if (rc != 0)
+        dbg("ext2: blk_read lba %u cnt %u rc %d\n", lba, count, (int) rc);
+    return rc;
 }
 
 /* Ask the block server for a partition's LBA range. */
@@ -1174,6 +1195,8 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             uint8_t inode[256];
 
             if (inode_read(ino, inode) != 0) {
+                dbg("ext2: %s inode %u read failed\n",
+                    (m->tag == EXT2_STAT) ? "STAT" : "OPEN", ino);
                 rep->words[0] = (uint64_t) (int64_t) -5;
                 break;
             }
@@ -1363,6 +1386,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 break;
             }
             if (inode_read(fdtab[fd].ino, inode) != 0) {
+                dbg("ext2: READDIR inode %u read failed\n", fdtab[fd].ino);
                 rep->words[0] = (uint64_t) (int64_t) -5;
                 break;
             }

@@ -18,14 +18,31 @@
 
  **-----------------------------------------------------------------------------
  */
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <time.h>
 
 #include <bootinfo.h>
 #include <protocol.h>
 #include <string.h>
 #include <sysfunc.h>
+
+/* Emit a diagnostic line on the serial port (the console is the framebuffer). */
+static void dbg(const char *fmt, ...)
+{
+    char b[192];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        sys_serial_write(b, (uint64_t) n < sizeof(b) ? (uint64_t) n :
+                         (uint64_t) (sizeof(b) - 1));
+}
 
 /* Where the server maps an incoming request's memory object. */
 #define BLOCK_BUF_VADDR     0x20000000
@@ -385,9 +402,22 @@ static bool have_disk;
 
 static int32_t blk_read(uint32_t lba, uint8_t count, uint8_t *buf)
 {
-    if (use_usb)
-        return sys_usb_block_read(lba, count, buf) < 0 ? -1 : 0;
-    return ahci_read(lba, count, buf);
+    if (use_usb) {
+        int64_t r = sys_usb_block_read(lba, count, buf);
+
+        if (r < 0) {
+            dbg("block: usb_read lba %u cnt %u rc %ld\n", lba, count,
+                (long) r);
+            return -1;
+        }
+        return 0;
+    }
+
+    int32_t rc = ahci_read(lba, count, buf);
+
+    if (rc != 0)
+        dbg("block: ahci_read lba %u cnt %u rc %d\n", lba, count, (int) rc);
+    return rc;
 }
 
 static int32_t blk_write(uint32_t lba, uint8_t count, const uint8_t *buf)
@@ -560,9 +590,16 @@ int32_t main(void)
                     rc = blk_write((uint32_t) m.words[0], (uint8_t) m.words[1],
                                    buf);
                 sys_mem_unmap(memh, BLOCK_BUF_VADDR);
+            } else if (m.tag == BLOCK_READ) {
+                dbg("block: READ lba %u memmap failed\n",
+                    (uint32_t) m.words[0]);
             }
             rep.words[0] = (uint64_t) (int64_t) (rc == 0 ? BLOCK_OK : BLOCK_ERR);
             sys_handle_close(memh);
+        } else if (m.tag == BLOCK_READ || m.tag == BLOCK_WRITE) {
+            dbg("block: op %lu rejected have_disk %d xfer %lu\n",
+                (uint64_t) m.tag, (int) have_disk, (uint64_t) m.xfer_count);
+            rep.words[0] = (uint64_t) (int64_t) BLOCK_ERR;
         } else {
             rep.words[0] = (uint64_t) (int64_t) BLOCK_ERR;
         }
