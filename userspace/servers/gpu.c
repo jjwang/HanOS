@@ -693,8 +693,21 @@ static void gpu_compose_desktop(void)
             for (int32_t c = 0; c < cw; c++) {
                 uint32_t v = s[c];
 
-                if ((v >> 24) != 0)
+                uint32_t a = v >> 24;
+
+                if (a == 255) {
                     d[c] = v;
+                } else if (a != 0) {
+                    uint32_t dv = d[c];
+                    uint32_t r = (((v >> 16) & 0xff) * a
+                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
+                    uint32_t g = (((v >> 8) & 0xff) * a
+                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
+                    uint32_t b = ((v & 0xff) * a
+                                  + (dv & 0xff) * (255 - a)) / 255;
+
+                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
         }
         if (cw > 0 && ch > 0)
@@ -720,8 +733,21 @@ static void gpu_compose_desktop(void)
             for (int32_t c = 0; c < cw; c++) {
                 uint32_t v = s[c];
 
-                if ((v >> 24) != 0)
+                uint32_t a = v >> 24;
+
+                if (a == 255) {
                     d[c] = v;
+                } else if (a != 0) {
+                    uint32_t dv = d[c];
+                    uint32_t r = (((v >> 16) & 0xff) * a
+                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
+                    uint32_t g = (((v >> 8) & 0xff) * a
+                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
+                    uint32_t b = ((v & 0xff) * a
+                                  + (dv & 0xff) * (255 - a)) / 255;
+
+                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
         }
         if (cw > 0 && ch > 0)

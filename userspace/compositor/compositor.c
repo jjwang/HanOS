@@ -2127,9 +2127,15 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
                         if (fx * fx + fy * fy <= (float) rr)
                             inside++;
                     }
-                if (inside < 8 && px >= 0 && px < rw && py >= 0
-                    && py < g_desk_h)
-                    desk[(size_t) py * rw + px] = 0;
+                if (px < 0 || px >= rw || py < 0 || py >= g_desk_h)
+                    continue;
+                uint32_t *pp = &desk[(size_t) py * rw + px];
+
+                if (inside == 0)
+                    *pp = 0;
+                else if (inside < 16)
+                    *pp = ((uint32_t) (inside * 255 / 16) << 24)
+                        | (*pp & 0xffffffu);
             }
     }
 }
