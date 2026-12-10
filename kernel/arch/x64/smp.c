@@ -354,20 +354,33 @@ void smp_init()
         }
 
         if (!success) {
+            /* Do not count a core that never started. Counting it would make
+             * num_cpus larger than the number of APs that can run, so the
+             * wait below would never finish and the boot would hang. The slot
+             * is reused by the next AP. */
             klogi("SMP: core %ld initialization failed\n", coreid);
             kmfree(stack);
-        } else {
-            klogi("SMP: core %ld initialization successed\n", coreid);
-            smp_info->cpus[smp_info->num_cpus].is_bsp = false;
+            continue;
         }
+
+        klogi("SMP: core %ld initialization successed\n", coreid);
+        smp_info->cpus[coreid].is_bsp = false;
         smp_info->num_cpus++;
         /* Must sleep here to make sure CPU is initialized one by one */
         hpet_sleep(250);
     }
 
-    while (true) {
-        if (sched_get_cpu_num() == smp_info->num_cpus - 1)
+    /* Wait for the started APs to initialize their scheduler, but never spin
+     * forever: an AP that stopped halfway must not hang the boot. */
+    uint64_t waited = 0;
+
+    while (sched_get_cpu_num() + 1 < smp_info->num_cpus) {
+        if (++waited > 10000) {
+            klogw("SMP: only %u of %ld CPUs came up\n",
+                  (unsigned) sched_get_cpu_num() + 1,
+                  smp_info->num_cpus);
             break;
+        }
         hpet_sleep(1);
     }
 
