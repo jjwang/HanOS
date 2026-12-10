@@ -3422,7 +3422,9 @@ int32_t k_getcwd(char *buffer, uint64_t size)
         goto err_exit;
     }
 
-    return 0;
+    /* The getcwd syscall returns the length of the path; musl treats a zero
+     * return as failure (ENOENT), so report the copied length. */
+    return (int32_t) len;
 
   err_exit:
     return -1;
