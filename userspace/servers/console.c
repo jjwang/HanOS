@@ -86,9 +86,9 @@ static uint8_t *load_file(const char *path, uint64_t * out)
 
 static bool ft_inited;
 static uint32_t ft_throttle;
-/* Hold the large /data CJK face until the first frame is on screen, so the
- * slow read does not leave the display black. */
-static bool cjk_gate;
+/* The large /data CJK face loads on demand: the terminal opens at once with the
+ * initrd mono face and pays the /data read only when the first CJK glyph is
+ * drawn. */
 
 /* Load the terminal fonts. JetBrains Mono (the grid) comes from the initrd,
  * which the kernel maps into us immediately. The CJK and colour-emoji faces
@@ -121,22 +121,29 @@ static void ft_ensure(void)
         if (f_mono != NULL)
             clog("console: mono loaded\n");
     }
-    if (f_cjk == NULL && cjk_gate && (ft_throttle++ & 0x3f) == 0) {
-        uint64_t n = 0;
-        uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
-
-        if (b != NULL
-            && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
-            b = NULL;
-            f_cjk = NULL;
-        }
-        if (b != NULL) {
-            cjk_buf = b;
-            cjk_buf_sz = n;
-            clog("console: cjk loaded %lu bytes\n", (unsigned long) n);
-        }
-    }
     cft_ok = (f_mono != NULL || f_cjk != NULL || f_emoji != NULL);
+}
+
+/* Load the large CJK face from /data on first use. Throttled so a failed read
+ * (for example before /data is up) is retried later instead of per glyph. */
+static void ft_cjk_ready(void)
+{
+    if (f_cjk != NULL || (ft_throttle++ & 0x3f) != 0)
+        return;
+
+    uint64_t n = 0;
+    uint8_t *b = load_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+
+    if (b != NULL
+        && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_cjk) != 0) {
+        b = NULL;
+        f_cjk = NULL;
+    }
+    if (b != NULL) {
+        cjk_buf = b;
+        cjk_buf_sz = n;
+        clog("console: cjk loaded %lu bytes\n", (unsigned long) n);
+    }
 }
 
 #endif
@@ -337,6 +344,10 @@ static void draw_glyph_ft(uint32_t x, uint32_t y, uint32_t pixw, uint32_t cp,
             putpixel(x + k, y + i, bgc);
         mark_row(y + i);
     }
+    if (f_cjk == NULL
+        && ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0x3000 && cp <= 0x30FF)
+            || (cp >= 0xFF00 && cp <= 0xFFEF)))
+        ft_cjk_ready();
     FT_Face f = cft_face_for(cp);
 
     if (f == NULL)
@@ -1121,9 +1132,6 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     dmg_cmax = (int32_t) cols - 1;
     render_dirty();
     flush();
-
-    /* The first frame is visible; now allow the CJK face to load. */
-    cjk_gate = true;
 
     bool blink_on = true;
     uint32_t blink_ticks = 0;
