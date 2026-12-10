@@ -403,6 +403,8 @@ static bool have_disk;
 static int32_t blk_read(uint32_t lba, uint8_t count, uint8_t *buf)
 {
     if (use_usb) {
+        /* The USB driver splits by its own transfer cap, so pass the request
+         * through whole and keep full-speed bulk transfers. */
         int64_t r = sys_usb_block_read(lba, count, buf);
 
         if (r < 0) {

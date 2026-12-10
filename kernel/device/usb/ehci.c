@@ -798,20 +798,42 @@ uint32_t ehci_msc_sectors(void)
     return msc_sectors;
 }
 
+/* The 8 KiB control data buffer bounds one BOT data stage; continue a larger
+ * request in further stages. */
+#define EHCI_MSC_MAX_SECTORS (0x2000 / 512)
+
 bool ehci_msc_read(uint32_t lba, uint32_t count, void *buf)
 {
-    if (!msc_ready || count == 0 || count * 512 > 0x2000)
+    if (!msc_ready || count == 0)
         return false;
-    if (!msc_read10(lba, (uint16_t) count))
-        return false;
-    memcpy(buf, xfer + 0x9000, (size_t) count * 512);
+    for (uint32_t off = 0; off < count;) {
+        uint32_t n = count - off;
+
+        if (n > EHCI_MSC_MAX_SECTORS)
+            n = EHCI_MSC_MAX_SECTORS;
+        if (!msc_read10(lba + off, (uint16_t) n))
+            return false;
+        memcpy((uint8_t *) buf + (size_t) off * 512, xfer + 0x9000,
+               (size_t) n * 512);
+        off += n;
+    }
     return true;
 }
 
 bool ehci_msc_write(uint32_t lba, uint32_t count, const void *buf)
 {
-    if (!msc_ready || count == 0 || count * 512 > 0x2000)
+    if (!msc_ready || count == 0)
         return false;
-    memcpy(xfer + 0x9000, buf, (size_t) count * 512);
-    return msc_write10(lba, (uint16_t) count);
+    for (uint32_t off = 0; off < count;) {
+        uint32_t n = count - off;
+
+        if (n > EHCI_MSC_MAX_SECTORS)
+            n = EHCI_MSC_MAX_SECTORS;
+        memcpy(xfer + 0x9000, (const uint8_t *) buf + (size_t) off * 512,
+               (size_t) n * 512);
+        if (!msc_write10(lba + off, (uint16_t) n))
+            return false;
+        off += n;
+    }
+    return true;
 }

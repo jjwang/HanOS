@@ -1159,30 +1159,60 @@ bool usb_msc_read(uint32_t lba, uint32_t count, void *buf)
 {
     if (!msc.ready)
         return ehci_msc_read(lba, count, buf);
-    if (count == 0 || count * 512 > msc.data_cap)
+
+    uint32_t max = msc.data_cap / 512;
+
+    if (count == 0 || max == 0)
         return false;
 
     msc_lock();
-    if (!msc_read10(lba, (uint16_t) count)) {
-        msc_unlock();
-        return false;
+    bool ok = true;
+
+    /* One BOT command moves up to the bounce-buffer cap (64 KiB on a
+     * SuperSpeed link); only a larger request is continued in another. */
+    for (uint32_t off = 0; off < count;) {
+        uint32_t n = count - off;
+
+        if (n > max)
+            n = max;
+        if (!msc_read10(lba + off, (uint16_t) n)) {
+            ok = false;
+            break;
+        }
+        memcpy((uint8_t *) buf + (size_t) off * 512, msc.data,
+               (size_t) n * 512);
+        off += n;
     }
-    memcpy(buf, msc.data, (size_t) count * 512);
     msc_unlock();
-    return true;
+    return ok;
 }
 
 bool usb_msc_write(uint32_t lba, uint32_t count, const void *buf)
 {
     if (!msc.ready)
         return ehci_msc_write(lba, count, buf);
-    if (count == 0 || count * 512 > msc.data_cap)
+
+    uint32_t max = msc.data_cap / 512;
+
+    if (count == 0 || max == 0)
         return false;
 
     msc_lock();
-    memcpy(msc.data, buf, (size_t) count * 512);
-    bool ok = msc_write10(lba, (uint16_t) count);
+    bool ok = true;
 
+    for (uint32_t off = 0; off < count;) {
+        uint32_t n = count - off;
+
+        if (n > max)
+            n = max;
+        memcpy(msc.data, (const uint8_t *) buf + (size_t) off * 512,
+               (size_t) n * 512);
+        if (!msc_write10(lba + off, (uint16_t) n)) {
+            ok = false;
+            break;
+        }
+        off += n;
+    }
     msc_unlock();
     return ok;
 }

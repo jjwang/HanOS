@@ -237,7 +237,7 @@ typedef struct {
                                            words[2]=blocks, words[3]=bfree,
                                            words[4]=files, words[5]=ffree */
 #define VFS_REDIRECT_EXT    101         /* path belongs to the ext2 mount */
-#define EXT2_IO_BUF_SIZE    (256 * 1024) /* request buffer for a bulk transfer */
+#define EXT2_IO_BUF_SIZE    (64 * 1024) /* request buffer for a bulk transfer */
 #define EXT2_IO_DATA_OFF    4096        /* payload offset inside it */
 #define EXT2_PATH_MAX       512
 
