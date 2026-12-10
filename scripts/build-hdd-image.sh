@@ -88,6 +88,12 @@ cp -f "$ROOT/scripts/guest-stress.sh" "$ROOTFS/bin/stress"
 chmod 0755 "$ROOTFS/bin/stress"
 printf 'HanOS ext2 data partition.\n' > "$ROOTFS/assets/readme.txt"
 printf 'root::0:0:99999:7:::\nkite::1000:1000:99999:7:::\n' > "$ROOTFS/etc/shadow"
+# Persistent home: give /data a root/ tree so login can land the session there
+# and edits survive a reboot. The initrd keeps its own /root as a fallback.
+if [ -d "$ROOT/sysroot/root" ]; then
+    mkdir -p "$ROOTFS/root"
+    cp -a "$ROOT/sysroot/root/." "$ROOTFS/root/"
+fi
 mke2fs -t ext2 -q -F -O ^dir_index,^resize_inode \
     -E offset=$((EXT2_START * 512)) -d "$ROOTFS" "$IMG" ${EXT2_MB}M
 rm -rf "$ROOTFS"

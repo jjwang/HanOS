@@ -106,6 +106,14 @@ int main(void)
         return 1;
     }
 
+    /* Land the session in the persistent home on /data so edits survive a
+     * reboot; fall back to the inherited /root when /data is not mounted. */
+    const char *home = "/root";
+
+    if (access("/data/root", F_OK) == 0 && chdir("/data/root") == 0)
+        home = "/data/root";
+    setenv("HOME", home, 1);
+
     const char *sh = pick_shell(shell);
     char *argv[2] = { (char *) sh, NULL };
 
