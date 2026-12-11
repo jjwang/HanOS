@@ -578,13 +578,17 @@ static bool gpu_desktop_commit(void)
 
     /* Seed the console area with the terminal background so the first scanned
      * frame is the rain plus the white terminal together, instead of the rain
-     * alone (sprite transparent) until the console draws its first frame. */
+     * alone (sprite transparent) until the console draws its first frame. On
+     * Gen9 the terminal is premultiplied translucent (BG_ALPHA 0xCC), so seed
+     * that rather than opaque white; the fourth byte is the alpha. */
+    uint8_t seed = gpu_pci.gen9 ? 0xcc : 0xff;
+
     if (console_bg.obj.cpu_addr != NULL)
-        memset((void *)console_bg.obj.cpu_addr, 0xff,
+        memset((void *)console_bg.obj.cpu_addr, seed,
                (size_t) console_bg.stride * console_bg.height);
     for (int i = 0; i < 3; i++)
         if (spr_buf[i].obj.cpu_addr != NULL)
-            memset((void *)spr_buf[i].obj.cpu_addr, 0xff,
+            memset((void *)spr_buf[i].obj.cpu_addr, seed,
                    (size_t) spr_buf[i].stride * spr_buf[i].height);
 
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
