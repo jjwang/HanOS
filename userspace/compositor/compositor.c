@@ -110,8 +110,9 @@ static uint32_t g_serial = 1;
 
 static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
-static uint32_t *g_desk;
-static int g_desk_fd = -1;
+static uint32_t *g_desk[2];
+static int g_desk_fd[2] = { -1, -1 };
+static int g_desk_show;         /* buffer drawn and presented this frame */
 
 /* When the GPU owns the window layer, it hands us two doubly buffered layer
  * buffers. We draw into one and hand it back by index; the GPU composes from
@@ -2150,7 +2151,7 @@ static void render(void)
         desk = g_win[g_win_back];
         rw = g_win_pitch / 4;
     } else {
-        desk = g_desk;
+        desk = g_desk[g_desk_show];
     }
     if (desk == NULL)
         return;
@@ -2172,8 +2173,9 @@ static void render(void)
     if (g_win_active) {
         present_win(g_win_back);
         g_win_back ^= 1;
-    } else if (g_desk_fd >= 0) {
-        sys_display_present(g_desk_fd, 0, 0, g_desk_w, g_desk_h);
+    } else if (g_desk_fd[g_desk_show] >= 0) {
+        sys_display_present(g_desk_fd[g_desk_show], 0, 0, g_desk_w, g_desk_h);
+        g_desk_show ^= 1;
     }
 }
 
@@ -2259,13 +2261,19 @@ int main(int argc, char **argv)
     g_ptr_x = g_desk_w / 2;
     g_ptr_y = g_desk_h / 2;
 
-    g_desk_fd = memfd_create("desk", 0);
-    if (g_desk_fd >= 0
-        && ftruncate(g_desk_fd, (size_t) g_desk_w * g_desk_h * 4) == 0)
-        g_desk = mmap(0, (size_t) g_desk_w * g_desk_h * 4,
-                      PROT_READ | PROT_WRITE, MAP_SHARED, g_desk_fd, 0);
-    if (g_desk == MAP_FAILED)
-        g_desk = NULL;
+    /* Two buffers: the compositor draws into one while the console's
+     * display_commit reads the last presented (fully drawn) one, so it never
+     * sees a half-drawn window. */
+    for (int i = 0; i < 2; i++) {
+        g_desk_fd[i] = memfd_create("desk", 0);
+        if (g_desk_fd[i] >= 0
+            && ftruncate(g_desk_fd[i], (size_t) g_desk_w * g_desk_h * 4) == 0)
+            g_desk[i] = mmap(0, (size_t) g_desk_w * g_desk_h * 4,
+                             PROT_READ | PROT_WRITE, MAP_SHARED, g_desk_fd[i],
+                             0);
+        if (g_desk[i] == MAP_FAILED)
+            g_desk[i] = NULL;
+    }
     g_dirty = false;
 
     unlink("/tmp/wl0");
