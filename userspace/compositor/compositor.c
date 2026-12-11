@@ -1829,7 +1829,7 @@ static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
 static void chrome_cover(uint32_t * desk, int rw, int x, int y, uint32_t c,
                          int inside)
 {
-    uint32_t a = ((c >> 24) & 0xffu) * (uint32_t) inside / 16u;
+    uint32_t a = ((c >> 24) & 0xffu) * (uint32_t) inside / 64u;
 
     chrome_blend(desk, rw, x, y, (a << 24) | (c & 0xffffffu));
 }
@@ -1851,11 +1851,11 @@ static void chrome_circle( uint32_t * desk, int rw, int cx, int cy, int r,
         for (int dx = -r; dx <= r; dx++) {
             int inside = 0;
 
-            /* 4x4 subpixel samples give a smooth edge without libm. */
-            for (int sy = 0; sy < 4; sy++)
-                for (int sx = 0; sx < 4; sx++) {
-                    float fx = (float) dx - 0.5f + ((float) sx + 0.5f) * 0.25f;
-                    float fy = (float) dy - 0.5f + ((float) sy + 0.5f) * 0.25f;
+            /* 8x8 subpixel samples give a smooth edge without libm. */
+            for (int sy = 0; sy < 8; sy++)
+                for (int sx = 0; sx < 8; sx++) {
+                    float fx = (float) dx - 0.5f + ((float) sx + 0.5f) * 0.125f;
+                    float fy = (float) dy - 0.5f + ((float) sy + 0.5f) * 0.125f;
 
                     if (fx * fx + fy * fy <= (float) rr)
                         inside++;
@@ -2120,12 +2120,12 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
                 int px = ox[ci] + xx, py = oy[ci] + yy;
                 int inside = 0;
 
-                for (int sy = 0; sy < 4; sy++)
-                    for (int sx = 0; sx < 4; sx++) {
+                for (int sy = 0; sy < 8; sy++)
+                    for (int sx = 0; sx < 8; sx++) {
                         float fx = (float) px - 0.5f
-                            + ((float) sx + 0.5f) * 0.25f - (float) cx;
+                            + ((float) sx + 0.5f) * 0.125f - (float) cx;
                         float fy = (float) py - 0.5f
-                            + ((float) sy + 0.5f) * 0.25f - (float) cy;
+                            + ((float) sy + 0.5f) * 0.125f - (float) cy;
 
                         if (fx * fx + fy * fy <= (float) rr)
                             inside++;
@@ -2136,8 +2136,8 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
 
                 if (inside == 0)
                     *pp = 0;
-                else if (inside < 16)
-                    *pp = ((uint32_t) (inside * 255 / 16) << 24)
+                else if (inside < 64)
+                    *pp = ((uint32_t) (inside * 255 / 64) << 24)
                         | (*pp & 0xffffffu);
             }
     }
