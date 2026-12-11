@@ -1988,9 +1988,9 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
     int x = s->x, y = s->y - TITLE_H, w = dest_w(s);
     uint32_t bar = active ? 0xFF3B3B3D : 0xFF2A2A2C;
 
-    /* Soft drop shadow: a darker rounded rect offset down-right. */
-    chrome_fill(desk, rw, x + 4, y + 6, w, TITLE_H, 0x40000000);
-    /* Full bar; the window corner mask rounds all four corners afterwards. */
+    /* Full bar; the window corner mask rounds all four corners afterwards.
+     * The drop shadow is deferred to the blur phase so no hard strip leaks
+     * past the window edge. */
     chrome_fill(desk, rw, x, y, w, TITLE_H, bar);
 
     int ly = y + TITLE_H / 2;
