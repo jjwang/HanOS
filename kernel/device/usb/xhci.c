@@ -720,7 +720,18 @@ static bool port_reset(uint8_t port, uint8_t * speed)
     if (!(portsc & PORTSC_CCS))
         return false;
 
-    /* A device already at U0 needs no reset and is addressed as-is. */
+    /* A USB2 device at U0 is addressed as-is. A SuperSpeed device that the
+     * firmware left trained at U0 is not at Default yet: Address Device on it
+     * answers with a USB transaction error (cc 4), which is what kept the
+     * boot stick invisible on Skylake's USB3-only port. Take it through a USB3
+     * warm reset first. This is the ordinary enumeration reset for a healthy
+     * U0 link; the warning above is about resetting a suspended one. */
+    if (psiv >= 4 && pls == 0) {
+        klogi("USB: port %u SuperSpeed warm reset before address\n",
+              (uint32_t) port);
+        return usb_reset_port(port, keep, change, speed);
+    }
+
     mmio_wr(op_base + OP_PORTSC(port), keep | change);
     *speed = (uint8_t) ((portsc >> 10) & 0xf);
     return true;
