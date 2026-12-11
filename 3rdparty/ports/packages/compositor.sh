@@ -14,6 +14,12 @@ SRC="$ROOT/userspace/compositor"
 "$STRIP" --strip-unneeded "$STAGE/bin/compositor"
 echo "compositor: $STAGE/bin/compositor"
 
+# Ship the Dock's PNG icon set (used at /usr/share/icons and /data).
+if [ -d "$SRC/icons" ]; then
+    mkdir -p "$STAGE/share/icons"
+    cp -f "$SRC/icons/"*.png "$STAGE/share/icons/"
+fi
+
 "$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
     "$SRC/wlclient.c" "$SRC/xdg-shell-protocol.c" -lwayland-client -lffi -o "$STAGE/bin/wlclient"
 "$STRIP" --strip-unneeded "$STAGE/bin/wlclient"

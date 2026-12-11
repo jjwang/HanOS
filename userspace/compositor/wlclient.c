@@ -283,6 +283,7 @@ int main(int argc, char **argv)
     xdg_surface_add_listener(xdg_surf, &xdgs_listener, NULL);
     xdg_top = xdg_surface_get_toplevel(xdg_surf);
     xdg_toplevel_set_title(xdg_top, role);
+    xdg_toplevel_set_app_id(xdg_top, "wltest");
     /* Initial commit without a buffer asks the compositor to configure. */
     wl_surface_commit(surf);
     wl_display_flush(dpy);

@@ -17,6 +17,8 @@
 #include "xdg-shell-server-protocol.h"
 #include "xdg-decoration-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#include <png.h>
+#include <setjmp.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -2309,6 +2311,162 @@ static int dock_hit(int32_t x, int32_t y)
     return -1;
 }
 
+struct dock_icon {
+    char id[64];
+    uint32_t *px;
+    int w, h;
+};
+
+static struct dock_icon g_icons[DOCK_MAX_APPS];
+static int g_nicons;
+
+/* Decode a PNG into a straight-alpha ARGB image. */
+static bool png_load(const char *path, uint32_t **out, int *ow, int *oh)
+{
+    FILE *f = fopen(path, "rb");
+    uint8_t *raw = NULL;
+    uint8_t **rows = NULL;
+    uint32_t *px = NULL;
+    bool ok = false;
+
+    if (f == NULL)
+        return false;
+
+    png_structp ps = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
+                                            NULL);
+
+    if (ps == NULL) {
+        fclose(f);
+        return false;
+    }
+    png_infop pi = png_create_info_struct(ps);
+
+    if (pi == NULL) {
+        png_destroy_read_struct(&ps, NULL, NULL);
+        fclose(f);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(ps))) {
+        goto done;
+    }
+    png_init_io(ps, f);
+    png_read_info(ps, pi);
+
+    int w = (int) png_get_image_width(ps, pi);
+    int h = (int) png_get_image_height(ps, pi);
+    png_byte ct = png_get_color_type(ps, pi);
+    png_byte bd = png_get_bit_depth(ps, pi);
+
+    if (bd == 16)
+        png_set_strip_16(ps);
+    if (ct == PNG_COLOR_TYPE_PALETTE)
+        png_set_palette_to_rgb(ps);
+    if (ct == PNG_COLOR_TYPE_GRAY && bd < 8)
+        png_set_expand_gray_1_2_4_to_8(ps);
+    if (png_get_valid(ps, pi, PNG_INFO_tRNS))
+        png_set_tRNS_to_alpha(ps);
+    if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(ps);
+    if (!(ct & PNG_COLOR_MASK_ALPHA))
+        png_set_filler(ps, 0xFF, PNG_FILLER_AFTER);
+    png_read_update_info(ps, pi);
+
+    size_t rb = png_get_rowbytes(ps, pi);
+
+    raw = malloc(rb * (size_t) h);
+    rows = malloc(sizeof(uint8_t *) * (size_t) h);
+    if (raw == NULL || rows == NULL)
+        goto done;
+    for (int y = 0; y < h; y++)
+        rows[y] = raw + (size_t) y * rb;
+    png_read_image(ps, rows);
+    png_read_end(ps, NULL);
+
+    px = malloc(sizeof(uint32_t) * (size_t) w * (size_t) h);
+    if (px == NULL)
+        goto done;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            uint8_t *q = rows[y] + x * 4;
+
+            px[y * w + x] = ((uint32_t) q[3] << 24) | ((uint32_t) q[0] << 16)
+                | ((uint32_t) q[1] << 8) | q[2];
+        }
+    *out = px;
+    *ow = w;
+    *oh = h;
+    px = NULL;
+    ok = true;
+
+  done:
+    if (raw != NULL)
+        free(raw);
+    if (rows != NULL)
+        free(rows);
+    if (px != NULL)
+        free(px);
+    png_destroy_read_struct(&ps, &pi, NULL);
+    fclose(f);
+    return ok;
+}
+
+/* Load an app's icon from /usr/share/icons (initrd) or /data, falling back to
+ * default.png. Result is cached by app_id. */
+static struct dock_icon *icon_get(const char *id)
+{
+    for (int i = 0; i < g_nicons; i++)
+        if (strcmp(g_icons[i].id, id) == 0)
+            return &g_icons[i];
+    if (g_nicons >= DOCK_MAX_APPS)
+        return NULL;
+
+    struct dock_icon *ic = &g_icons[g_nicons];
+
+    snprintf(ic->id, sizeof(ic->id), "%s", id);
+    ic->px = NULL;
+    ic->w = ic->h = 0;
+
+    char name[64];
+    int k = 0;
+
+    for (const char *p = id; *p && k < 63; p++) {
+        char c = *p;
+
+        name[k++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9')) ? c : '_';
+    }
+    name[k] = '\0';
+
+    const char *dirs[2] = { "/usr/share/icons/", "/data/usr/share/icons/" };
+    char path[128];
+
+    for (int d = 0; d < 2 && ic->px == NULL; d++) {
+        snprintf(path, sizeof(path), "%s%s.png", dirs[d], name);
+        png_load(path, &ic->px, &ic->w, &ic->h);
+    }
+    for (int d = 0; d < 2 && ic->px == NULL; d++) {
+        snprintf(path, sizeof(path), "%sdefault.png", dirs[d]);
+        png_load(path, &ic->px, &ic->w, &ic->h);
+    }
+    g_nicons++;
+    return ic;
+}
+
+static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
+                      struct dock_icon *ic)
+{
+    if (ic == NULL || ic->px == NULL || ic->w <= 0 || ic->h <= 0)
+        return;
+    for (int dy = 0; dy < sz; dy++)
+        for (int dx = 0; dx < sz; dx++) {
+            int sx = dx * ic->w / sz, sy = dy * ic->h / sz;
+            uint32_t v = ic->px[sy * ic->w + sx];
+
+            if ((v >> 24) != 0)
+                chrome_blend(desk, rw, x + dx, y + dy, v);
+        }
+}
+
 static void draw_dock(uint32_t * desk, int rw)
 {
     struct surface *rep[DOCK_MAX_APPS];
@@ -2335,16 +2493,22 @@ static void draw_dock(uint32_t * desk, int rw)
             ix -= (DOCK_MAG - DOCK_ICON) / 2;
             iy -= (DOCK_MAG - DOCK_ICON);
         }
-        chrome_round_rect(desk, rw, ix, iy, sz, sz, sz / 5,
-                          app_color(ids[i]));
+        struct dock_icon *ic = icon_get(ids[i]);
 
-        char L[2] = { ids[i][0] ? ids[i][0] : '?', '\0' };
-        int tp = sz * 3 / 5;
+        if (ic != NULL && ic->px != NULL) {
+            draw_icon(desk, rw, ix, iy, sz, ic);
+        } else {
+            chrome_round_rect(desk, rw, ix, iy, sz, sz, sz / 5,
+                              app_color(ids[i]));
 
-        if (L[0] >= 'a' && L[0] <= 'z')
-            L[0] = (char) (L[0] - 32);
-        chrome_text(desk, rw, ix + sz / 2 - tp / 4, iy + sz / 2 - tp / 2,
-                    tp, L, 0xFFFFFFFF, sz);
+            char L[2] = { ids[i][0] ? ids[i][0] : '?', '\0' };
+            int tp = sz * 3 / 5;
+
+            if (L[0] >= 'a' && L[0] <= 'z')
+                L[0] = (char) (L[0] - 32);
+            chrome_text(desk, rw, ix + sz / 2 - tp / 4, iy + sz / 2 - tp / 2,
+                        tp, L, 0xFFFFFFFF, sz);
+        }
 
         chrome_circle(desk, rw, x0 + i * (DOCK_ICON + DOCK_GAP) + DOCK_ICON / 2,
                       y0 + DOCK_ICON + DOCK_PAD - 2, 3,
