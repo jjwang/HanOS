@@ -575,6 +575,18 @@ static bool gpu_desktop_commit(void)
     (void)gfx_ind(&gpu_pci, sprite_surf);
 
     desktop_active = true;
+
+    /* Seed the console area with the terminal background so the first scanned
+     * frame is the rain plus the white terminal together, instead of the rain
+     * alone (sprite transparent) until the console draws its first frame. */
+    if (console_bg.obj.cpu_addr != NULL)
+        memset((void *)console_bg.obj.cpu_addr, 0xff,
+               (size_t) console_bg.stride * console_bg.height);
+    for (int i = 0; i < 3; i++)
+        if (spr_buf[i].obj.cpu_addr != NULL)
+            memset((void *)spr_buf[i].obj.cpu_addr, 0xff,
+                   (size_t) spr_buf[i].stride * spr_buf[i].height);
+
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
     cursor_desk_y = (int32_t) desktop_spr_h / 2;
     skl_cursor_set(desktop_pos_x + cursor_desk_x, desktop_pos_y + cursor_desk_y);
