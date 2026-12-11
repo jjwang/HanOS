@@ -4372,48 +4372,53 @@ int64_t k_display_commit(void)
     }
 
     uint64_t pitch = fb->pitch, fw = fb->width, fh = fb->height;
+    int64_t x0 = disp_x < 0 ? 0 : disp_x;
+    int64_t y0 = disp_y < 0 ? 0 : disp_y;
+    int64_t x1 = disp_x + disp_w;
+    int64_t y1 = disp_y + disp_h;
 
-    for (uint64_t r = 0; r < fh; r++)
-        memcpy(fb->addr + r * pitch, fb->bg + r * pitch, (size_t) fw * 4);
+    if (x1 > (int64_t) fw)
+        x1 = (int64_t) fw;
+    if (y1 > (int64_t) fh)
+        y1 = (int64_t) fh;
+    int64_t cw = x1 - x0, ch = y1 - y0;
+    bool have_win = (disp_win_mo != NULL && cw > 0 && ch > 0);
 
-    if (disp_win_mo != NULL) {
-        int64_t x0 = disp_x < 0 ? 0 : disp_x;
-        int64_t y0 = disp_y < 0 ? 0 : disp_y;
-        int64_t x1 = disp_x + disp_w;
-        int64_t y1 = disp_y + disp_h;
+    /* Compose each scan line (background plus the window) in a scratch row and
+     * write it once. Copying the whole background first and then overlaying the
+     * window leaves a bg-only frame on screen between the two passes, which the
+     * display scans as the windows blinking. */
+    uint8_t *line = have_win ? kmalloc((uint64_t) fw * 4) : NULL;
+    uint8_t *wrow = have_win ? kmalloc((uint64_t) cw * 4) : NULL;
 
-        if (x1 > (int64_t) fw)
-            x1 = (int64_t) fw;
-        if (y1 > (int64_t) fh)
-            y1 = (int64_t) fh;
-        int64_t cw = x1 - x0, ch = y1 - y0;
+    for (uint64_t r = 0; r < fh; r++) {
+        const uint8_t *bgr = fb->bg + r * pitch;
+        uint8_t *dst = fb->addr + r * pitch;
 
-        if (cw > 0 && ch > 0) {
-            uint8_t *row = kmalloc((uint64_t) disp_w * 4);
-
-            if (row != NULL) {
-                for (int64_t r = 0; r < ch; r++) {
-                    uint64_t soff = (uint64_t) ((y0 - disp_y) + r)
-                        * (uint64_t) disp_w * 4
-                        + (uint64_t) (x0 - disp_x) * 4;
-
-                    memobj_copy_out(disp_win_mo, row, (uint64_t) cw * 4, soff);
-                    uint32_t *dst = (uint32_t *) (fb->addr
-                                                   + (uint64_t) (y0 + r) * pitch
-                                                   + (uint64_t) x0 * 4);
-                    const uint32_t *src = (const uint32_t *) row;
-
-                    for (int64_t c = 0; c < cw; c++) {
-                        uint32_t v = src[c];
-
-                        if ((v >> 24) != 0)
-                            dst[c] = v;
-                    }
-                }
-                kmfree(row);
-            }
+        if (!have_win || line == NULL || wrow == NULL
+            || (int64_t) r < y0 || (int64_t) r >= y1) {
+            memcpy(dst, bgr, (size_t) fw * 4);
+            continue;
         }
+
+        memcpy(line, bgr, (size_t) fw * 4);
+        uint64_t soff = (uint64_t) ((int64_t) r - disp_y)
+            * (uint64_t) disp_w * 4 + (uint64_t) (x0 - disp_x) * 4;
+
+        memobj_copy_out(disp_win_mo, wrow, (uint64_t) cw * 4, soff);
+
+        uint32_t *l = (uint32_t *) line + x0;
+        const uint32_t *w = (const uint32_t *) wrow;
+
+        for (int64_t c = 0; c < cw; c++)
+            if ((w[c] >> 24) != 0)
+                l[c] = w[c];
+        memcpy(dst, line, (size_t) fw * 4);
     }
+    if (line != NULL)
+        kmfree(line);
+    if (wrow != NULL)
+        kmfree(wrow);
     cpu_set_errno(0);
     return 0;
 }
