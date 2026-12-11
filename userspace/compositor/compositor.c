@@ -102,6 +102,7 @@ static int g_nseat;
 static struct surface *g_focus;
 static struct surface *g_drag;
 static struct surface *g_resize;
+static struct surface *g_hover;         /* surface under the pointer */
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
@@ -179,6 +180,10 @@ static void surface_remove(struct surface *s)
         g_focus = NULL;
     if (g_drag == s)
         g_drag = NULL;
+    if (g_resize == s)
+        g_resize = NULL;
+    if (g_hover == s)
+        g_hover = NULL;
 }
 
 static void surface_free(struct wl_resource *r)
@@ -1474,16 +1479,14 @@ static void bind_output(struct wl_client *c, void *data, uint32_t ver,
 
 static void pointer_focus_event(struct surface *s)
 {
-    static struct surface *cur;
-
-    if (s == cur)
+    if (s == g_hover)
         return;
-    if (cur != NULL) {
-        struct seat_client *sc = seat_for(wl_resource_get_client(cur->res),
+    if (g_hover != NULL) {
+        struct seat_client *sc = seat_for(wl_resource_get_client(g_hover->res),
                                           false);
 
         if (sc != NULL && sc->pointer != NULL)
-            wl_pointer_send_leave(sc->pointer, ++g_serial, cur->res);
+            wl_pointer_send_leave(sc->pointer, ++g_serial, g_hover->res);
     }
     if (s != NULL) {
         struct seat_client *sc = seat_for(wl_resource_get_client(s->res),
@@ -1494,7 +1497,7 @@ static void pointer_focus_event(struct surface *s)
                                   wl_fixed_from_int(g_ptr_x - s->x),
                                   wl_fixed_from_int(g_ptr_y - s->y));
     }
-    cur = s;
+    g_hover = s;
 }
 
 /* Configure a toplevel to a fixed size with the matching state. */
