@@ -28,6 +28,13 @@
 #define TITLE_H 28
 #define TITLE_RADIUS 8
 
+/* Bottom Dock: running apps by app_id. */
+#define DOCK_ICON 40
+#define DOCK_GAP 10
+#define DOCK_PAD 6
+#define DOCK_MAG 54
+#define DOCK_MAX_APPS 10
+
 static int g_desk_w = DESK_W;
 static int g_desk_h = DESK_H;
 #define MAX_SURF 16
@@ -62,6 +69,7 @@ struct surface {
     int popup_rel_x, popup_rel_y;   /* popup origin in parent-local coords */
     int win_w, win_h;
     char title[64];
+    char app_id[64];
     /* Subsurface: rendered above its parent at (sx,sy) in parent-local space
      * instead of as an independent window. */
     struct surface *parent;
@@ -103,6 +111,7 @@ static struct surface *g_focus;
 static struct surface *g_drag;
 static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
+static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
@@ -128,6 +137,9 @@ static bool g_dirty;
 
 static uint32_t now_ms(void);
 static void render(void);
+static int dock_hit(int32_t x, int32_t y);
+static int dock_collect(struct surface **rep, char ids[][64]);
+static void draw_dock(uint32_t * desk, int rw);
 static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 
 /* Emit a short marker to the serial console; stdout is redirected to a file
@@ -550,6 +562,16 @@ static void xdg_set_title(struct wl_client *c, struct wl_resource *r,
         snprintf(s->title, sizeof(s->title), "%s", title);
 }
 
+static void xdg_set_app_id(struct wl_client *c, struct wl_resource *r,
+                           const char *app_id)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL && app_id != NULL)
+        snprintf(s->app_id, sizeof(s->app_id), "%s", app_id);
+}
+
 /* xdg_positioner: remember the requested geometry; get_popup turns it into a
  * parent-local origin. */
 static void pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w,
@@ -847,7 +869,7 @@ static const struct xdg_toplevel_interface xdg_toplevel_impl = {
     .destroy = xdg_destroy,
     .set_parent = xdg_n_obj,
     .set_title = xdg_set_title,
-    .set_app_id = xdg_n_str,
+    .set_app_id = xdg_set_app_id,
     .show_window_menu = xdg_n_show,
     .move = xdg_n_move,
     .resize = xdg_n_resize,
@@ -1554,6 +1576,13 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
     g_ptr_y = clamp_i(g_ptr_y + dy, 0, g_desk_h - 1);
 
+    int dh = dock_hit(g_ptr_x, g_ptr_y);
+
+    if (dh != g_dock_hover) {
+        g_dock_hover = dh;
+        g_dirty = true;
+    }
+
     if (g_drag != NULL && (buttons & 0x1)) {
         g_drag->x = clamp_i(g_ptr_x - g_drag_ox, 0, g_desk_w - g_drag->w);
         g_drag->y = clamp_i(g_ptr_y - g_drag_oy, 0, g_desk_h - g_drag->h);
@@ -1593,6 +1622,33 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     uint32_t released = g_ptr_buttons & ~buttons;
 
     if (pressed & 0x1) {
+        int di = dock_hit(g_ptr_x, g_ptr_y);
+
+        if (di >= 0) {
+            struct surface *rep[DOCK_MAX_APPS];
+            char ids[DOCK_MAX_APPS][64];
+            int dn = dock_collect(rep, ids);
+
+            if (di < dn) {
+                struct surface *d = rep[di];
+
+                if (d->minimized) {
+                    d->minimized = false;
+                    surface_raise(d);
+                    focus_surface(d);
+                } else if (g_focus == d) {
+                    d->minimized = true;
+                    g_focus = NULL;
+                } else {
+                    surface_raise(d);
+                    focus_surface(d);
+                }
+                g_dirty = true;
+                comp_log("compositor: dock %d %s\n", di,
+                         d->minimized ? "minimize" : "focus");
+                fflush(stdout);
+            }
+        } else {
         struct surface *s = surface_at(g_ptr_x, g_ptr_y);
 
         if (s != NULL) {
@@ -1648,6 +1704,7 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
             }
             if (handled)
                 fflush(stdout);
+        }
         }
     }
     if (released & 0x1) {
@@ -2142,6 +2199,159 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
     }
 }
 
+/* --- Bottom Dock ------------------------------------------------------- */
+
+static uint32_t app_color(const char *id)
+{
+    uint32_t h = 2166136261u;
+
+    if (id != NULL)
+        for (; *id; id++)
+            h = (h ^ (uint8_t) * id) * 16777619u;
+
+    static const uint32_t pal[] = {
+        0xFF5F8BFF, 0xFF34C759, 0xFFFF9F0A, 0xFFFF5F57, 0xFFAF52DE,
+        0xFF30D158, 0xFFFFD60A, 0xFF64D2FF, 0xFFFF7AB6, 0xFF9FA8B0
+    };
+
+    return pal[h % (sizeof(pal) / sizeof(pal[0]))];
+}
+
+/* Filled rounded rectangle with antialiased corners (all four). */
+static void chrome_round_rect(uint32_t * desk, int rw, int x, int y, int w,
+                              int h, int rad, uint32_t argb)
+{
+    if (w <= 0 || h <= 0)
+        return;
+    float hw = w * 0.5f, hh = h * 0.5f, rr = (float) rad;
+    uint32_t base_a = (argb >> 24) & 0xff;
+
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++) {
+            int X = x + xx, Y = y + yy;
+
+            if (X < 0 || X >= rw || Y < 0 || Y >= g_desk_h)
+                continue;
+            float px = (float) xx + 0.5f, py = (float) yy + 0.5f;
+            float qx = (px > hw ? px - hw : hw - px) - (hw - rr);
+            float qy = (py > hh ? py - hh : hh - py) - (hh - rr);
+            float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
+            float m = qx > qy ? qx : qy;
+            float d = aa_sqrt(ax * ax + ay * ay) + (m < 0 ? m : 0) - rr;
+            float cov = 0.5f - d;
+
+            if (cov <= 0.0f)
+                continue;
+            if (cov > 1.0f)
+                cov = 1.0f;
+            uint32_t a = (uint32_t) ((float) base_a * cov + 0.5f);
+
+            if (a)
+                chrome_blend(desk, rw, X, Y, (a << 24) | (argb & 0xffffffu));
+        }
+}
+
+/* Collect one representative (topmost) surface per running app_id. */
+static int dock_collect(struct surface **rep, char ids[][64])
+{
+    int n = 0;
+
+    for (int i = g_nsurf - 1; i >= 0 && n < DOCK_MAX_APPS; i--) {
+        struct surface *s = g_surf[i];
+
+        if (s->xdg_toplevel == NULL || s->is_subsurf || s->is_popup)
+            continue;
+        const char *id = s->app_id[0] ? s->app_id
+            : (s->title[0] ? s->title : "app");
+        int dup = 0;
+
+        for (int j = 0; j < n; j++)
+            if (strcmp(ids[j], id) == 0) {
+                dup = 1;
+                break;
+            }
+        if (dup)
+            continue;
+        snprintf(ids[n], 64, "%s", id);
+        rep[n] = s;
+        n++;
+    }
+    return n;
+}
+
+static void dock_layout(int n, int *x0, int *y0)
+{
+    int total = n * DOCK_ICON + (n - 1) * DOCK_GAP;
+
+    *x0 = (g_desk_w - total) / 2;
+    *y0 = g_desk_h - DOCK_PAD - DOCK_ICON;
+}
+
+static int dock_hit(int32_t x, int32_t y)
+{
+    struct surface *rep[DOCK_MAX_APPS];
+    char ids[DOCK_MAX_APPS][64];
+    int n = dock_collect(rep, ids);
+
+    if (n == 0)
+        return -1;
+    int x0, y0;
+
+    dock_layout(n, &x0, &y0);
+    if (y < y0 - DOCK_PAD || y >= y0 + DOCK_ICON + DOCK_PAD)
+        return -1;
+    for (int i = 0; i < n; i++) {
+        int ix = x0 + i * (DOCK_ICON + DOCK_GAP);
+
+        if (x >= ix && x < ix + DOCK_ICON)
+            return i;
+    }
+    return -1;
+}
+
+static void draw_dock(uint32_t * desk, int rw)
+{
+    struct surface *rep[DOCK_MAX_APPS];
+    char ids[DOCK_MAX_APPS][64];
+    int n = dock_collect(rep, ids);
+
+    if (n == 0)
+        return;
+
+    int x0, y0;
+
+    dock_layout(n, &x0, &y0);
+    int total = n * DOCK_ICON + (n - 1) * DOCK_GAP;
+
+    chrome_round_rect(desk, rw, x0 - DOCK_PAD, y0 - DOCK_PAD,
+                      total + 2 * DOCK_PAD, DOCK_ICON + 2 * DOCK_PAD, 14,
+                      0xE02A2A2C);
+
+    for (int i = 0; i < n; i++) {
+        int ix = x0 + i * (DOCK_ICON + DOCK_GAP), iy = y0, sz = DOCK_ICON;
+
+        if (i == g_dock_hover) {
+            sz = DOCK_MAG;
+            ix -= (DOCK_MAG - DOCK_ICON) / 2;
+            iy -= (DOCK_MAG - DOCK_ICON);
+        }
+        chrome_round_rect(desk, rw, ix, iy, sz, sz, sz / 5,
+                          app_color(ids[i]));
+
+        char L[2] = { ids[i][0] ? ids[i][0] : '?', '\0' };
+        int tp = sz * 3 / 5;
+
+        if (L[0] >= 'a' && L[0] <= 'z')
+            L[0] = (char) (L[0] - 32);
+        chrome_text(desk, rw, ix + sz / 2 - tp / 4, iy + sz / 2 - tp / 2,
+                    tp, L, 0xFFFFFFFF, sz);
+
+        chrome_circle(desk, rw, x0 + i * (DOCK_ICON + DOCK_GAP) + DOCK_ICON / 2,
+                      y0 + DOCK_ICON + DOCK_PAD - 2, 3,
+                      (g_focus == rep[i]) ? 0xFFFFFFFF : 0xFFB0B0B4);
+    }
+}
+
 static void render(void)
 {
     int rw = g_desk_w;
@@ -2164,12 +2374,14 @@ static void render(void)
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
+        /* A minimized window is hidden; the Dock represents it. */
+        if (s->minimized)
+            continue;
         draw_chrome(desk, rw, s);
-        if (!s->minimized) {
-            draw_surface(desk, rw, s, s->x, s->y);
-            window_round_mask(desk, rw, s);
-        }
+        draw_surface(desk, rw, s, s->x, s->y);
+        window_round_mask(desk, rw, s);
     }
+    draw_dock(desk, rw);
     if (g_win_active) {
         present_win(g_win_back);
         g_win_back ^= 1;
