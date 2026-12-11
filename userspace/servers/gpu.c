@@ -41,7 +41,8 @@
 #define LAYER_UI_H          180
 #define LAYER_UI_X          80
 #define LAYER_UI_Y          80
-#define LAYER_SCROLL_SPEED  5
+#define LAYER_SCROLL_SPEED      5   /* Gen7.5 / Gen8 */
+#define LAYER_SCROLL_SPEED_GEN9 8   /* Gen9 scrolls slower at the same step */
 #define LAYER_PERIOD_SCREENS 4
 
 #include "gpu_rain_font.h"
@@ -591,8 +592,11 @@ static void gpu_desktop_tick(void)
 
     /* Scroll the rain on the primary plane; the window surface is armed by the
      * compose, which latches at vertical blank like this offset. */
-    if (desktop_scroll >= LAYER_SCROLL_SPEED)
-        desktop_scroll -= LAYER_SCROLL_SPEED;
+    uint32_t speed = gpu_pci.gen9 ? LAYER_SCROLL_SPEED_GEN9
+        : LAYER_SCROLL_SPEED;
+
+    if (desktop_scroll >= speed)
+        desktop_scroll -= speed;
     else
         desktop_scroll = desktop_period;
     gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
