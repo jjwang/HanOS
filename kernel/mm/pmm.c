@@ -32,8 +32,12 @@
 #include <lib/kmalloc.h>
 #include <lib/klib.h>
 #include <lib/vector.h>
+#include <lib/spinlock.h>
 
 mem_info_t kmem_info = { 0 };
+
+/* Serialises the bitmap, free_size and hint across CPUs. */
+static spinlock_t pmm_lock;
 
 static bool debug_info = false;
 
@@ -63,6 +67,7 @@ static bool bitmap_isfree(uint64_t addr, uint64_t numpages)
 void pmm_free(uint64_t addr, uint64_t numpages,
               const char *func, int64_t line)
 {
+    spinlock_acquire(&pmm_lock);
     for (uint64_t i = addr; i < addr + (numpages * PAGE_SIZE);
          i += PAGE_SIZE) {
         if (!bitmap_isfree(i, 1))
@@ -78,9 +83,11 @@ void pmm_free(uint64_t addr, uint64_t numpages,
              "%ld bytes\n", func, line, addr, numpages,
              kmem_info.free_size);
     }
+    spinlock_release(&pmm_lock);
 }
 
-bool pmm_alloc(uint64_t addr, uint64_t numpages)
+/* Caller must hold pmm_lock. */
+static bool pmm_alloc_nolock(uint64_t addr, uint64_t numpages)
 {
     if (!bitmap_isfree(addr, numpages))
         return false;
@@ -90,6 +97,15 @@ bool pmm_alloc(uint64_t addr, uint64_t numpages)
     return true;
 }
 
+bool pmm_alloc(uint64_t addr, uint64_t numpages)
+{
+    spinlock_acquire(&pmm_lock);
+    bool ok = pmm_alloc_nolock(addr, numpages);
+
+    spinlock_release(&pmm_lock);
+    return ok;
+}
+
 /* Start of the next allocation search. Scanning from 0 every time makes each
  * allocation walk past all the low memory already in use. */
 static uint64_t pmm_hint = 0;
@@ -97,35 +113,38 @@ static uint64_t pmm_hint = 0;
 uint64_t pmm_get(uint64_t numpages, uint64_t baseaddr,
                  const char *func, int64_t line)
 {
+    spinlock_acquire(&pmm_lock);
+
     uint64_t limit = kmem_info.phys_limit;
     uint64_t span = numpages * PAGE_SIZE;
     uint64_t hint = pmm_hint;
+    uint64_t got = 0;
 
     if (hint < baseaddr || hint + span > limit)
         hint = baseaddr;
 
     /* Search from the last allocation, then wrap around once so pages freed
      * below the hint are still found. */
-    for (int32_t pass = 0; pass < 2; pass++) {
+    for (int32_t pass = 0; pass < 2 && got == 0; pass++) {
         uint64_t from = (pass == 0) ? hint : baseaddr;
         uint64_t to = (pass == 0) ? limit : hint;
 
         for (uint64_t i = from; i + span <= to; i += PAGE_SIZE) {
-            if (pmm_alloc(i, numpages)) {
+            if (pmm_alloc_nolock(i, numpages)) {
+                got = i;
                 pmm_hint = i + span;
-                if (numpages > 8 && debug_info) {
-                    klogi
-                        ("pmm_get: %s(%ld) gets 0x%lx with %ld pages from "
-                         "memory %ld bytes\n", func, line, i, numpages,
-                         kmem_info.free_size);
-                }
-                return i;
+                break;
             }
         }
     }
+    spinlock_release(&pmm_lock);
 
-    kpanic("Out of Physical Memory");
-    return 0;
+    if (got == 0)
+        kpanic("Out of Physical Memory");
+    if (numpages > 8 && debug_info)
+        klogi("pmm_get: %s(%ld) gets 0x%lx with %ld pages\n", func, line,
+              got, numpages);
+    return got;
 }
 
 void pmm_init(struct limine_memmap_response *map, uint64_t higher_half)
@@ -135,6 +154,7 @@ void pmm_init(struct limine_memmap_response *map, uint64_t higher_half)
                higher_half);
     }
 
+    spinlock_init(&pmm_lock);
     kmem_info.phys_limit = 0;
     kmem_info.total_size = 0;
     kmem_info.free_size = 0;
