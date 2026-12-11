@@ -45,6 +45,8 @@ static void clog(const char *fmt, ...);
 #ifdef CONSOLE_FT
 static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
+static const uint8_t *g_mono;    /* kernel-mapped JetBrains Mono bytes */
+static uint64_t g_mono_sz;
 static uint8_t *cjk_buf;
 static uint64_t cjk_buf_sz;
 static bool cft_ok;
@@ -101,17 +103,24 @@ static void ft_ensure(void)
         }
     }
     if (f_mono == NULL) {
-        /* Load through the VFS from the initrd copy rather than the kernel's
-         * fixed mono mapping, which can be lost with the address space. */
-        uint64_t n = 0;
-        uint8_t *b = load_file("/usr/share/fonts/JetBrainsMono.ttf", &n);
+        /* Use the kernel-mapped font for an instant first frame; fall back to
+         * the VFS copy when the kernel did not provide one. */
+        if (g_mono != NULL && g_mono_sz > 0) {
+            if (FT_New_Memory_Face(cft, g_mono, (FT_Long) g_mono_sz, 0,
+                                   &f_mono) != 0)
+                f_mono = NULL;
+        }
+        if (f_mono == NULL) {
+            uint64_t n = 0;
+            uint8_t *b = load_file("/usr/share/fonts/JetBrainsMono.ttf", &n);
 
-        if (b == NULL)
-            b = load_file("/data/usr/share/fonts/JetBrainsMono.ttf", &n);
-        if (b != NULL
-            && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_mono) != 0) {
-            b = NULL;
-            f_mono = NULL;
+            if (b == NULL)
+                b = load_file("/data/usr/share/fonts/JetBrainsMono.ttf", &n);
+            if (b != NULL
+                && FT_New_Memory_Face(cft, b, (FT_Long) n, 0, &f_mono) != 0) {
+                b = NULL;
+                f_mono = NULL;
+            }
         }
         if (f_mono != NULL)
             clog("console: mono loaded\n");
@@ -1038,6 +1047,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     while (sys_bootinfo(&bi) < 0 || bi.magic != BOOTINFO_MAGIC) {
         /* The kernel sets bootinfo before the process is runnable. */
     }
+    g_mono = (const uint8_t *) (uintptr_t) bi.mono_vaddr;
+    g_mono_sz = bi.mono_size;
 
 #ifdef CONSOLE_FT
     /* Fonts load lazily once the VFS is up; see ft_ensure(). */

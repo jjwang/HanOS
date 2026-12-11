@@ -85,8 +85,30 @@ static void console_spawn_attach(process_t * tc)
     vmm_map(tc->addrspace, CONSOLE_FB_VADDR, fb->bg_phys,
             NUM_PAGES(console_fb_size), VMM_FLAGS_FB_WC | VMM_FLAG_USER);
 
-    /* The console reads the terminal font through the VFS, so the kernel no
-     * longer maps a fixed mono buffer into its address space. */
+    /* Map just the terminal font so the console paints instantly, without
+     * waiting for the VFS to come up. The PMM now locks its bitmap, so this
+     * fixed mapping is no longer cleared by a concurrent table allocation. */
+    uint8_t *mono_buf = NULL;
+    uint64_t mono_len = 0;
+
+    if (initrd_load_data("/usr/share/fonts/JetBrainsMono.ttf", &mono_buf,
+                       &mono_len) == 0 && mono_buf != NULL) {
+        vmm_map(tc->addrspace, CONSOLE_MONO_VADDR,
+                VIRT_TO_PHYS((uint64_t) mono_buf), NUM_PAGES(mono_len),
+                VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
+        uint64_t holes = 0, first = 0;
+        for (uint64_t va = CONSOLE_MONO_VADDR;
+             va < CONSOLE_MONO_VADDR + mono_len; va += PAGE_SIZE) {
+            if (vmm_query(tc->addrspace, va) == 0) {
+                if (holes == 0)
+                    first = va;
+                holes++;
+            }
+        }
+        klogi("console: mono map %lu bytes pages %u holes %lu first %lx\n",
+              mono_len, (unsigned) NUM_PAGES(mono_len), holes, first);
+    }
+
     handle_t h = handle_alloc(&tc->handles, endpoint_object(console_in_ep),
                               HANDLE_RIGHT_RECV);
     if (h == HANDLE_INVALID) {
@@ -117,8 +139,8 @@ static void console_spawn_attach(process_t * tc)
     bi->fb_pitch = fb->pitch;
     bi->fb_size = console_fb_size;
     bi->desktop = 0;
-    bi->mono_vaddr = 0;
-    bi->mono_size = 0;
+    bi->mono_vaddr = (mono_buf != NULL) ? CONSOLE_MONO_VADDR : 0;
+    bi->mono_size = mono_len;
     bi->gpu_gen9 = gpu_srv_gen9() ? 1 : 0;
     bi->fgcolor = DEFAULT_FGCOLOR;
     bi->bgcolor = DEFAULT_BGCOLOR;
