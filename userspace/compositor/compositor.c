@@ -1826,12 +1826,16 @@ static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
 }
 
 /* Blend color c at an 0..16 coverage so curved edges are antialiased. */
-static void chrome_cover(uint32_t * desk, int rw, int x, int y, uint32_t c,
-                         int inside)
+/* sqrt for analytic coverage; Newton iteration, no libm. */
+static float aa_sqrt(float v)
 {
-    uint32_t a = ((c >> 24) & 0xffu) * (uint32_t) inside / 64u;
+    if (v <= 0.0f)
+        return 0.0f;
+    float g = v * 0.5f + 0.5f;
 
-    chrome_blend(desk, rw, x, y, (a << 24) | (c & 0xffffffu));
+    for (int i = 0; i < 10; i++)
+        g = 0.5f * (g + v / g);
+    return g;
 }
 
 static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
@@ -1845,23 +1849,22 @@ static void chrome_fill( uint32_t * desk, int rw, int x, int y, int w, int h,
 static void chrome_circle( uint32_t * desk, int rw, int cx, int cy, int r,
                            uint32_t c)
 {
-    int rr = r * r;
-
     for (int dy = -r; dy <= r; dy++)
         for (int dx = -r; dx <= r; dx++) {
-            int inside = 0;
+            /* Analytic coverage: distance to the edge, clamped to one pixel. */
+            float d = aa_sqrt((float) (dx * dx + dy * dy));
+            float cov = (float) r + 0.5f - d;
+            uint32_t a;
 
-            /* 8x8 subpixel samples give a smooth edge without libm. */
-            for (int sy = 0; sy < 8; sy++)
-                for (int sx = 0; sx < 8; sx++) {
-                    float fx = (float) dx - 0.5f + ((float) sx + 0.5f) * 0.125f;
-                    float fy = (float) dy - 0.5f + ((float) sy + 0.5f) * 0.125f;
-
-                    if (fx * fx + fy * fy <= (float) rr)
-                        inside++;
-                }
-            if (inside)
-                chrome_cover(desk, rw, cx + dx, cy + dy, c, inside);
+            if (cov <= 0.0f)
+                continue;
+            if (cov > 1.0f)
+                cov = 1.0f;
+            a = (uint32_t) (cov * 255.0f + 0.5f);
+            if (a == 0)
+                continue;
+            chrome_blend(desk, rw, cx + dx, cy + dy,
+                         (a << 24) | (c & 0xffffffu));
         }
 }
 
@@ -2107,7 +2110,7 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
 
     int x = s->x, y0 = s->y - TITLE_H;
     int w = dest_w(s), h = TITLE_H + dest_h(s);
-    int r = TITLE_RADIUS, rr = r * r;
+    int r = TITLE_RADIUS;
     int ox[4] = { x, x + w - r, x, x + w - r };
     int oy[4] = { y0, y0, y0 + h - r, y0 + h - r };
 
@@ -2118,27 +2121,22 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
         for (int yy = 0; yy < r; yy++)
             for (int xx = 0; xx < r; xx++) {
                 int px = ox[ci] + xx, py = oy[ci] + yy;
-                int inside = 0;
 
-                for (int sy = 0; sy < 8; sy++)
-                    for (int sx = 0; sx < 8; sx++) {
-                        float fx = (float) px - 0.5f
-                            + ((float) sx + 0.5f) * 0.125f - (float) cx;
-                        float fy = (float) py - 0.5f
-                            + ((float) sy + 0.5f) * 0.125f - (float) cy;
-
-                        if (fx * fx + fy * fy <= (float) rr)
-                            inside++;
-                    }
                 if (px < 0 || px >= rw || py < 0 || py >= g_desk_h)
                     continue;
+                float d = aa_sqrt((float) ((px - cx) * (px - cx)
+                                           + (py - cy) * (py - cy)));
+                float cov = (float) r + 0.5f - d;
                 uint32_t *pp = &desk[(size_t) py * rw + px];
 
-                if (inside == 0)
+                if (cov <= 0.0f) {
                     *pp = 0;
-                else if (inside < 64)
-                    *pp = ((uint32_t) (inside * 255 / 64) << 24)
-                        | (*pp & 0xffffffu);
+                    continue;
+                }
+                if (cov >= 1.0f)
+                    continue;   /* fully inside: keep the drawn pixel */
+                *pp = ((uint32_t) (cov * 255.0f + 0.5f) << 24)
+                    | (*pp & 0xffffffu);
             }
     }
 }
