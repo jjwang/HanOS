@@ -1658,82 +1658,91 @@ void usb_hid_init(void)
     usb_delay_ms(200);
 
     for (uint8_t port = 1; port <= max_ports; port++) {
-        uint8_t port_speed;
-
-        if (!port_reset(port, &port_speed))
-            continue;
-
-        /* Give the device time to settle after the port reset before it is
-         * addressed. */
-        usb_delay_ms(100);
-
-        /* The commands share one EP0 ring; reinit it per device. */
-        memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
-        ep0_enq = 0;
-        ep0_cycle = 1;
-
+        uint8_t port_speed = 0;
         uint8_t slot = 0;
-        uint32_t slot_cc = send_command(0, TRB_ENABLE_SLOT, 0, &slot);
-
-        if (slot_cc != CC_SUCCESS || slot == 0) {
-            kloge("USB: enable slot on port %u failed cc %u\n", port, slot_cc);
-            continue;
-        }
-
-        /* Try the speed the port reports, then slower speeds. Address Device
-         * only succeeds with the matching speed. Once addressed, a second
-         * Address Device returns Context State Error, so read the descriptor
-         * here. */
+        uint8_t speed = 0;
         uint8_t *desc = ctrl_buf;
-        uint8_t first = (port_speed >= 1 && port_speed <= 4) ? port_speed : 4;
-        uint8_t speed = first;
-        bool addressed = false;
         xhci_dev_ctx_t *dev_ctx = NULL;
+        bool addressed = false;
 
-        for (uint32_t ci = 0; ci < 4 && !addressed; ci++) {
-            dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
+        /* A flaky USB2/USB3 device can miss the first Address Device or the
+         * first descriptor read. Reset the port and run the whole handshake
+         * again once before giving up, so an intermittent miss does not drop
+         * the device (or the boot disk) for the session. */
+        for (int attempt = 0; attempt < 2 && !addressed; attempt++) {
+            if (attempt > 0 && slot != 0)
+                (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
 
-            if (dev_ctx == NULL)
-                break;
+            if (!port_reset(port, &port_speed))
+                break;          /* no device, or the reset failed */
 
+            /* Give the device time to settle after the port reset. */
+            usb_delay_ms(attempt > 0 ? 60 : 100);
+
+            /* The commands share one EP0 ring; reinit it per device. */
             memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
             ep0_enq = 0;
             ep0_cycle = 1;
-            speed = (uint8_t) (first - ci);
-            if (speed < 1)
-                break;
 
-            /* A SuperSpeed device waking from U2 can answer the first Address
-             * Device with a transaction error; retry the same speed briefly
-             * before falling back to a slower one. */
-            uint32_t addr_cc = 0;
+            slot = 0;
+            uint32_t slot_cc = send_command(0, TRB_ENABLE_SLOT, 0, &slot);
 
-            for (int32_t r = 0; r < 3; r++) {
-                addr_cc = address_device(slot, port, speed, dev_ctx);
-                if (addr_cc == CC_SUCCESS)
+            if (slot_cc != CC_SUCCESS || slot == 0) {
+                kloge("USB: enable slot on port %u failed cc %u\n", port,
+                      slot_cc);
+                continue;       /* retry */
+            }
+
+            uint8_t first = (port_speed >= 1 && port_speed <= 4)
+                ? port_speed : 4;
+
+            speed = first;
+
+            for (uint32_t ci = 0; ci < 4 && !addressed; ci++) {
+                dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
+
+                if (dev_ctx == NULL)
                     break;
-                usb_delay_ms(10);
-            }
 
-            if (addr_cc != CC_SUCCESS) {
-                klogi("USB: port %u speed %u address cc %u\n", port, speed,
-                      addr_cc);
-                continue;
-            }
+                memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+                ep0_enq = 0;
+                ep0_cycle = 1;
+                speed = (uint8_t) (first - ci);
+                if (speed < 1)
+                    break;
 
-            /* A low-speed device can answer only after its port reset
-             * settles. */
-            usb_delay_ms(50);
-            uint32_t dcc = control_xfer_retry(slot, 0x80, 6, 1 << 8, 0, 18,
-                                              ctrl_buf_phys);
+                /* A SuperSpeed device waking from U2 can answer the first
+                 * Address Device with a transaction error; retry the same
+                 * speed briefly before falling back to a slower one. */
+                uint32_t addr_cc = 0;
 
-            if (dcc == CC_SUCCESS && desc[0] == 18) {
-                addressed = true;
-            } else {
-                klogw("USB: port %u speed %u descriptor cc %u len %u\n",
-                      port, speed, dcc, (uint32_t)desc[0]);
+                for (int32_t r = 0; r < 3; r++) {
+                    addr_cc = address_device(slot, port, speed, dev_ctx);
+                    if (addr_cc == CC_SUCCESS)
+                        break;
+                    usb_delay_ms(10);
+                }
+
+                if (addr_cc != CC_SUCCESS) {
+                    klogi("USB: port %u speed %u address cc %u\n", port,
+                          speed, addr_cc);
+                    continue;
+                }
+
+                /* A low-speed device can answer only after its port reset
+                 * settles. */
+                usb_delay_ms(50);
+                uint32_t dcc = control_xfer_retry(slot, 0x80, 6, 1 << 8, 0, 18,
+                                                  ctrl_buf_phys);
+
+                if (dcc == CC_SUCCESS && desc[0] == 18) {
+                    addressed = true;
+                } else {
+                    klogw("USB: port %u speed %u descriptor cc %u len %u\n",
+                          port, speed, dcc, (uint32_t)desc[0]);
+                }
+                break;
             }
-            break;
         }
 
         if (!addressed) {
