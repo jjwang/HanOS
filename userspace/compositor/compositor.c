@@ -2891,6 +2891,20 @@ static void draw_menubar(uint32_t * desk, int rw)
     uint32_t ink = 0xFF1C1C20;
     struct surface *f = g_focus;
 
+    /* Only read the menu from a surface that is still live. A focused surface
+     * that has already left the list must not keep its app menu on the bar. */
+    if (f != NULL) {
+        bool live = false;
+
+        for (int i = 0; i < g_nsurf; i++)
+            if (g_surf[i] == f) {
+                live = true;
+                break;
+            }
+        if (!live)
+            f = NULL;
+    }
+
     draw_logo(desk, rw, ink);
 
     const char *name =
