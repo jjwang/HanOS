@@ -134,6 +134,7 @@ static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
 static bool g_menu_open;        /* Apple menu dropdown open */
+static bool g_desktop_up;       /* a client has driven the desktop once */
 static int g_open_menu = -1;  /* focused appmenu dropdown index, -1 none */
 #define MB_MAXMENU 8
 static int g_mb_menux[MB_MAXMENU];  /* recorded label x from last draw */
@@ -1267,6 +1268,7 @@ static void comp_create_surface(struct wl_client *c, struct wl_resource *r,
     wl_resource_set_implementation(s->res, &surface_impl, s, surface_free);
     s->slot = g_next_place++;
     g_surf[g_nsurf++] = s;
+    g_desktop_up = true;
 }
 
 static void region_destroy(struct wl_client *c, struct wl_resource *r)
@@ -2913,8 +2915,9 @@ static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
               1.1f, col);
     brush_seg(desk, rw, ox + 9.4f, oy + 8.2f, ox + 7.3f, oy + 13.6f, 1.1f, 0.8f,
               col);
-    /* The na: a heavier down-right sweep. */
-    brush_seg(desk, rw, ox + 8.8f, oy + 7.8f, ox + 14.6f, oy + 13.8f, 1.0f,
+    /* The na: starting further left so its left head shows, then a heavier
+     * down-right sweep. */
+    brush_seg(desk, rw, ox + 7.0f, oy + 8.6f, ox + 14.6f, oy + 13.8f, 1.0f,
               1.6f, col);
 }
 
@@ -2936,6 +2939,12 @@ static void draw_logo(uint32_t * desk, int rw, uint32_t col)
 
 static void draw_menubar(uint32_t * desk, int rw)
 {
+    /* No window, no menu bar: the bar belongs to the desktop session and must
+     * not paint over the bare console before an app runs, nor linger after the
+     * last one exits. */
+    if (g_nsurf <= 0)
+        return;
+
     for (int y = 0; y < MENUBAR_H; y++)
         for (int x = 0; x < g_desk_w; x++)
             put_premul(desk, rw, x, y, 232, 233, 238, 200);
@@ -3205,7 +3214,7 @@ int main(int argc, char **argv)
             static uint32_t idle_paint;
             uint32_t t = now_ms();
 
-            if (!g_dirty && t - idle_paint >= 1000) {
+            if (!g_dirty && g_desktop_up && t - idle_paint >= 1000) {
                 idle_paint = t;
                 g_dirty = true;
             }
