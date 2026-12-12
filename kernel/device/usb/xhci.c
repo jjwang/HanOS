@@ -38,14 +38,11 @@
  * counter advances from MMIO regardless. */
 static void usb_delay_ms(uint32_t ms)
 {
-    /* Park between checks instead of busy-spinning. The USB bring-up runs many
-     * millisecond delays (port resets, link recovery); a pure spin there burns
-     * a core and starves the compositor, which is seen as a very low frame
-     * rate on machines without a supported GPU. */
-    uint64_t tgt = hpet_get_nanos() + (uint64_t) ms * 1000000ULL;
-
-    while (hpet_get_nanos() < tgt)
-        sched_sleep(1);
+    /* Busy-wait on the HPET. A timed sched_sleep is unreliable for the USB
+     * threads here (the wake is only promoted by the owning core's tick and was
+     * seen to stall for tens of seconds), which would hang the port scan; the
+     * loop counts below are kept small so this never spins for long. */
+    hpet_nanosleep((uint64_t) ms * 1000000ULL);
 }
 
 /* Intel Lynx Point xHCI PCI config registers. */
