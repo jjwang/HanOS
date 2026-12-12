@@ -644,6 +644,18 @@ static bool port_reset(uint8_t port, uint8_t * speed)
     uint8_t pls = (uint8_t) ((portsc >> 5) & 0xf);
     uint8_t psiv = (uint8_t) ((portsc >> 10) & 0xf);
 
+    /* The firmware can hand a port over mid-transition, where the speed field
+     * reads a value out of range of the defined PSIVs. A USB2 high-speed stick
+     * once reported PSIV 13 here and was then mistaken for SuperSpeed. Re-read
+     * until the field settles to a defined speed. */
+    for (int32_t s = 0; s < 50 && (portsc & PORTSC_CCS)
+         && (psiv == 0 || psiv > 4); s++) {
+        usb_delay_ms(1);
+        portsc = mmio_rd(op_base + OP_PORTSC(port));
+        pls = (uint8_t) ((portsc >> 5) & 0xf);
+        psiv = (uint8_t) ((portsc >> 10) & 0xf);
+    }
+
     if (portsc & PORTSC_CCS)
         klogi("USB: port %u connect pls %u speed %u\n", (uint32_t) port,
               (uint32_t) pls, (uint32_t) psiv);
@@ -655,7 +667,7 @@ static bool port_reset(uint8_t port, uint8_t * speed)
      * normal reset below bring it to Default. */
     bool replug = false;
 
-    if ((portsc & PORTSC_CCS) && psiv >= 4 && pls >= 1 && pls <= 3) {
+    if ((portsc & PORTSC_CCS) && psiv == 4 && pls >= 1 && pls <= 3) {
         klogi("USB: port %u SuperSpeed U%u at handoff, power-cycling\n",
               (uint32_t) port, (uint32_t) pls);
 
@@ -694,12 +706,15 @@ static bool port_reset(uint8_t port, uint8_t * speed)
 
     /* A USB2 device, or a re-plugged device that has not trained to U0, reaches
      * Default through a USB reset. */
+    /* Only PSIV 4 is a SuperSpeed link on these controllers. Any other speed,
+     * including the out-of-range values a handoff can expose, is treated as a
+     * USB2 link and brought to Default through an ordinary port reset. */
     if ((portsc & PORTSC_CCS)
-        && ((replug && pls != 0) || (psiv >= 1 && psiv <= 3)))
+        && ((replug && pls != 0) || psiv != 4))
         return usb_reset_port(port, keep, change, speed);
 
     /* A SuperSpeed link still suspended in U1/U2/U3 was not recovered. */
-    if ((portsc & PORTSC_CCS) && psiv >= 4 && pls >= 1 && pls <= 3) {
+    if ((portsc & PORTSC_CCS) && psiv == 4 && pls >= 1 && pls <= 3) {
         klogi("USB: port %u still suspended after power-cycle (pls %u)\n",
               (uint32_t) port, (uint32_t) pls);
         return false;
@@ -726,7 +741,7 @@ static bool port_reset(uint8_t port, uint8_t * speed)
      * boot stick invisible on Skylake's USB3-only port. Take it through a USB3
      * warm reset first. This is the ordinary enumeration reset for a healthy
      * U0 link; the warning above is about resetting a suspended one. */
-    if (psiv >= 4 && pls == 0) {
+    if (psiv == 4 && pls == 0) {
         klogi("USB: port %u SuperSpeed warm reset before address\n",
               (uint32_t) port);
         return usb_reset_port(port, keep, change, speed);
