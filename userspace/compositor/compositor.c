@@ -2899,19 +2899,19 @@ static void brush_seg(uint32_t * desk, int rw, float x0, float y0, float x1,
 static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
 {
     /* Water radical: two drops and an upward flick. */
-    brush_seg(desk, rw, ox + 4.0f, oy + 3.0f, ox + 5.0f, oy + 4.8f, 1.2f, 0.6f,
+    brush_seg(desk, rw, ox + 4.0f, oy + 3.1f, ox + 5.1f, oy + 4.6f, 1.4f, 1.0f,
               col);
-    brush_seg(desk, rw, ox + 4.2f, oy + 6.6f, ox + 5.1f, oy + 7.9f, 1.0f, 0.5f,
+    brush_seg(desk, rw, ox + 4.2f, oy + 6.6f, ox + 5.1f, oy + 8.0f, 1.2f, 0.9f,
               col);
-    brush_seg(desk, rw, ox + 2.7f, oy + 12.4f, ox + 6.9f, oy + 9.8f, 1.2f, 0.5f,
+    brush_seg(desk, rw, ox + 2.7f, oy + 12.4f, ox + 6.9f, oy + 9.8f, 1.3f, 0.7f,
               col);
-    /* The crossed strokes: a long left sweep, then a heavier right sweep. */
-    brush_seg(desk, rw, ox + 11.0f, oy + 2.9f, ox + 9.2f, oy + 8.6f, 1.2f, 0.9f,
-              col);
-    brush_seg(desk, rw, ox + 9.2f, oy + 8.6f, ox + 7.1f, oy + 13.8f, 0.9f, 0.4f,
-              col);
-    brush_seg(desk, rw, ox + 7.4f, oy + 7.8f, ox + 14.6f, oy + 13.6f, 0.8f,
-              1.3f, col);
+    /* The crossed strokes: a bold left sweep, then a heavier right sweep. */
+    brush_seg(desk, rw, ox + 11.2f, oy + 2.9f, ox + 9.2f, oy + 8.6f, 1.5f,
+              1.15f, col);
+    brush_seg(desk, rw, ox + 9.2f, oy + 8.6f, ox + 7.1f, oy + 13.8f, 1.05f,
+              0.7f, col);
+    brush_seg(desk, rw, ox + 7.3f, oy + 7.7f, ox + 14.7f, oy + 13.7f, 1.0f,
+              1.5f, col);
 }
 
 /* Draw the brand mark: a vermilion seal with the Han character reversed out. */
