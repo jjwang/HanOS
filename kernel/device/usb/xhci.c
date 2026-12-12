@@ -627,7 +627,7 @@ static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
         /* A device can drop off the bus for a moment across the reset and then
          * report connection again. Wait for CCS before failing the port, so an
          * intermittent miss does not hide the boot disk. */
-        for (int32_t i = 0; i < 400; i++) {
+        for (int32_t i = 0; i < 1200; i++) {
             usb_delay_ms(1);
             portsc = mmio_rd(op_base + OP_PORTSC(port));
             if (portsc & PORTSC_CCS)
@@ -749,10 +749,8 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         }
     }
 
-    if (!(portsc & PORTSC_CCS)) {
-        kloge("USB: port %u no ccs before address\n", (uint32_t) port);
+    if (!(portsc & PORTSC_CCS))
         return false;
-    }
 
     /* A USB2 device at U0 is addressed as-is. A SuperSpeed device that the
      * firmware left trained at U0 is not at Default yet: Address Device on it
@@ -1708,7 +1706,7 @@ void usb_hid_init(void)
                 (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
 
             if (!port_reset(port, &port_speed))
-                break;          /* no device, or the reset failed */
+                continue;       /* reset failed or link dropped; retry it */
 
             /* Give the device time to settle after the port reset. */
             usb_delay_ms(attempt > 0 ? 60 : 100);
