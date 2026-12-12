@@ -267,7 +267,7 @@ static volatile int msc_busy;
 static void msc_lock(void)
 {
     while (__atomic_test_and_set(&msc_busy, __ATOMIC_ACQUIRE))
-        sched_sleep(1);
+        usb_delay_ms(1);
 }
 
 static void msc_unlock(void)
@@ -385,7 +385,7 @@ static uint32_t wait_command(uint8_t * slot_out)
                 *slot_out = cmd_slot;
             return cmd_cc;
         }
-        sched_sleep(1);
+        usb_delay_ms(1);
     }
     return 0;
 }
@@ -407,7 +407,7 @@ static uint32_t wait_transfer_from(uint8_t slot, uint8_t dci, uint32_t mark)
             if (xfer_tick[slot][dci] != mark)
                 return xfer_cc[slot][dci];
         }
-        sched_sleep(1);
+        usb_delay_ms(1);
     }
     return 0;
 }
@@ -956,7 +956,7 @@ static void msc_wait_events(uint32_t want, uint32_t max_ms)
             xhci_drain();
 
         if (msc_evt_seen < want)
-            sched_sleep(1);
+            usb_delay_ms(1);
     }
 }
 
