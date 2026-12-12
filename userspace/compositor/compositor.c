@@ -1616,6 +1616,8 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
     g_ptr_y = clamp_i(g_ptr_y + dy, 0, g_desk_h - 1);
+    /* The software cursor (framebuffer path) must follow every move. */
+    g_dirty = true;
 
     int dh = dock_hit(g_ptr_x, g_ptr_y);
 
@@ -3026,6 +3028,20 @@ static void draw_menubar(uint32_t * desk, int rw)
     }
 }
 
+/* Software arrow for the framebuffer path, where there is no GPU cursor
+ * plane. White edge under a black body so it shows on any background. */
+static void draw_cursor(uint32_t * desk, int rw)
+{
+    int bx = g_ptr_x, by = g_ptr_y;
+
+    for (int r = 0; r < 12; r++)
+        for (int c = 0; c <= r + 1 && c < 12; c++)
+            put_premul(desk, rw, bx + c, by + r, 255, 255, 255, 255);
+    for (int r = 0; r < 11; r++)
+        for (int c = 0; c <= r; c++)
+            put_premul(desk, rw, bx + c, by + r, 0, 0, 0, 255);
+}
+
 static void render(void)
 {
     int rw = g_desk_w;
@@ -3057,6 +3073,8 @@ static void render(void)
     }
     draw_dock(desk, rw);
     draw_menubar(desk, rw);
+    if (!g_win_active)
+        draw_cursor(desk, rw);
     if (g_win_active) {
         present_win(g_win_back);
         g_win_back ^= 1;
