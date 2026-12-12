@@ -8,6 +8,7 @@ SRC="$ROOT/userspace/compositor"
     -I"$STAGE/include" -I"$STAGE/include/freetype2" -L"$STAGE/lib" \
     "$SRC/compositor.c" "$SRC/xdg-shell-protocol.c" \
     "$SRC/xdg-decoration-protocol.c" "$SRC/viewporter-protocol.c" \
+    "$SRC/hanos-appmenu-protocol.c" \
     "$ROOT/userspace/runtime/sysfunc.c" \
     "$STAGE/lib/libfreetype.a" -lpng16 -lz \
     -lwayland-server -lffi -o "$STAGE/bin/compositor"
@@ -21,7 +22,7 @@ if [ -d "$SRC/icons" ]; then
 fi
 
 "$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \
-    "$SRC/wlclient.c" "$SRC/xdg-shell-protocol.c" -lwayland-client -lffi -o "$STAGE/bin/wlclient"
+    "$SRC/wlclient.c" "$SRC/xdg-shell-protocol.c" "$SRC/hanos-appmenu-protocol.c" -lwayland-client -lffi -o "$STAGE/bin/wlclient"
 "$STRIP" --strip-unneeded "$STAGE/bin/wlclient"
 echo "wlclient: $STAGE/bin/wlclient"
 

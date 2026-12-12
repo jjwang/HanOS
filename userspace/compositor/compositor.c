@@ -17,6 +17,7 @@
 #include "xdg-shell-server-protocol.h"
 #include "xdg-decoration-server-protocol.h"
 #include "viewporter-server-protocol.h"
+#include "hanos-appmenu-server-protocol.h"
 #include <png.h>
 #include <setjmp.h>
 
@@ -84,6 +85,21 @@ struct surface {
     bool is_subsurf;
     bool minimized;             /* collapsed to the title bar */
     bool maximized;             /* filling the desktop */
+    /* Menu published through hanos_appmenu, shown while this surface holds
+     * focus. Built in place as the client streams set_title/add_menu/add_item
+     * and committed as a unit. */
+    struct wl_resource *menu_res;
+    char menu_title[64];
+    int menu_count;
+    int menu_build_cur;
+    struct {
+        char label[32];
+        int item_count;
+        struct {
+            uint32_t id;
+            char label[48];
+        } items[16];
+    } menu_defs[8];
     int save_x, save_y;         /* geometry to restore after maximize */
     int save_vp_dw, save_vp_dh;
 };
@@ -118,6 +134,11 @@ static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
 static bool g_menu_open;        /* Apple menu dropdown open */
+static int g_open_menu = -1;  /* focused appmenu dropdown index, -1 none */
+#define MB_MAXMENU 8
+static int g_mb_menux[MB_MAXMENU];  /* recorded label x from last draw */
+static int g_mb_menuw[MB_MAXMENU];
+static int g_mb_menucount;
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
@@ -320,6 +341,8 @@ static void focus_surface(struct surface *s)
     }
     wl_array_release(&keys);
     g_focus = s;
+    g_open_menu = -1;
+    g_menu_open = false;
 }
 
 static void place_surface(struct surface *s)
@@ -2613,6 +2636,133 @@ static void draw_dock(uint32_t * desk, int rw)
     }
 }
 
+/* ------------------------------------------------------------------ *
+ * hanos_appmenu: a client publishes the menu shown in the top bar while
+ * one of its surfaces holds focus, and receives the item the user picks.
+ * ------------------------------------------------------------------ */
+
+static void appmenu_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    wl_resource_destroy(r);
+}
+
+static void menu_destroy(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s != NULL && s->menu_res == r) {
+        s->menu_res = NULL;
+        s->menu_title[0] = '\0';
+        s->menu_count = 0;
+        s->menu_build_cur = -1;
+        g_open_menu = -1;
+        g_dirty = true;
+    }
+    wl_resource_destroy(r);
+}
+
+static void menu_set_title(struct wl_client *c, struct wl_resource *r,
+                           const char *title)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s == NULL)
+        return;
+    snprintf(s->menu_title, sizeof(s->menu_title), "%s", title ? title : "");
+    /* A title starts a fresh publish. */
+    s->menu_count = 0;
+    s->menu_build_cur = -1;
+}
+
+static void menu_add_menu(struct wl_client *c, struct wl_resource *r,
+                          const char *label)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s == NULL || s->menu_count >= 8)
+        return;
+    int i = s->menu_count;
+
+    snprintf(s->menu_defs[i].label, sizeof(s->menu_defs[i].label), "%s",
+             label ? label : "");
+    s->menu_defs[i].item_count = 0;
+    s->menu_build_cur = i;
+    s->menu_count++;
+}
+
+static void menu_add_item(struct wl_client *c, struct wl_resource *r,
+                          uint32_t id, const char *label)
+{
+    (void) c;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    if (s == NULL || s->menu_build_cur < 0)
+        return;
+    int i = s->menu_build_cur;
+
+    if (s->menu_defs[i].item_count >= 16)
+        return;
+    int k = s->menu_defs[i].item_count;
+
+    s->menu_defs[i].items[k].id = id;
+    snprintf(s->menu_defs[i].items[k].label,
+             sizeof(s->menu_defs[i].items[k].label), "%s", label ? label : "");
+    s->menu_defs[i].item_count++;
+}
+
+static void menu_commit(struct wl_client *c, struct wl_resource *r)
+{
+    (void) c;
+    (void) r;
+    g_open_menu = -1;
+    g_dirty = true;
+}
+
+static const struct hanos_menu_v1_interface menu_impl = {
+    .destroy = menu_destroy,
+    .set_title = menu_set_title,
+    .add_menu = menu_add_menu,
+    .add_item = menu_add_item,
+    .commit = menu_commit,
+};
+
+static void appmenu_get_menu(struct wl_client *c, struct wl_resource *r,
+                             uint32_t id, struct wl_resource *surface)
+{
+    struct surface *s = wl_resource_get_user_data(surface);
+    struct wl_resource *res = wl_resource_create(c, &hanos_menu_v1_interface,
+                                                 wl_resource_get_version(r),
+                                                 id);
+
+    if (res == NULL) {
+        wl_client_post_no_memory(c);
+        return;
+    }
+    wl_resource_set_implementation(res, &menu_impl, s, NULL);
+    if (s != NULL)
+        s->menu_res = res;
+}
+
+static const struct hanos_appmenu_v1_interface appmenu_impl = {
+    .destroy = appmenu_destroy,
+    .get_menu = appmenu_get_menu,
+};
+
+static void bind_appmenu(struct wl_client *c, void *data, uint32_t v,
+                         uint32_t id)
+{
+    (void) data;
+    struct wl_resource *r = wl_resource_create(c, &hanos_appmenu_v1_interface, v,
+                                               id);
+
+    if (r != NULL)
+        wl_resource_set_implementation(r, &appmenu_impl, NULL, NULL);
+}
+
 static const char *g_menu_items[] = { "About HanOS", "Close Window", "Quit" };
 #define MENU_N 3
 
@@ -2630,18 +2780,30 @@ static void menu_action(int idx)
 
 static bool menubar_press(int32_t x, int32_t y)
 {
+    struct surface *f = g_focus;
     int mx = 8, my = MENUBAR_H, mw = 210, ih = 26;
 
     if (y < MENUBAR_H) {
         if (x < 30) {
             g_menu_open = !g_menu_open;
+            g_open_menu = -1;
             g_dirty = true;
             return true;
         }
-        if (g_menu_open) {
-            g_menu_open = false;
-            g_dirty = true;
+        if (f != NULL && g_mb_menucount > 0) {
+            for (int i = 0; i < g_mb_menucount; i++) {
+                if (x >= g_mb_menux[i] - 4
+                    && x < g_mb_menux[i] + g_mb_menuw[i] + 8) {
+                    g_open_menu = (g_open_menu == i) ? -1 : i;
+                    g_menu_open = false;
+                    g_dirty = true;
+                    return true;
+                }
+            }
         }
+        g_menu_open = false;
+        g_open_menu = -1;
+        g_dirty = true;
         return true;
     }
     if (g_menu_open) {
@@ -2653,6 +2815,23 @@ static bool menubar_press(int32_t x, int32_t y)
                 menu_action(idx);
         }
         g_menu_open = false;
+        g_dirty = true;
+        return true;
+    }
+    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count) {
+        int mi = g_open_menu;
+        int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
+        int rows = f->menu_defs[mi].item_count;
+
+        if (x >= dx && x < dx + 220 && y >= my + 4
+            && y < my + 4 + rows * ih) {
+            int idx = (y - (my + 4)) / ih;
+
+            if (idx >= 0 && idx < rows && f->menu_res != NULL)
+                hanos_menu_v1_send_activated(f->menu_res,
+                                             f->menu_defs[mi].items[idx].id);
+        }
+        g_open_menu = -1;
         g_dirty = true;
         return true;
     }
@@ -2676,14 +2855,32 @@ static void draw_menubar(uint32_t * desk, int rw)
         put_premul(desk, rw, x, MENUBAR_H - 1, 20, 20, 24, 110);
 
     uint32_t ink = 0xFF1C1C20;
+    struct surface *f = g_focus;
 
     draw_apple(desk, rw, 16, MENUBAR_H / 2, ink);
 
-    const char *name = g_focus ? (g_focus->app_id[0] ? g_focus->app_id
-                                : (g_focus->title[0] ? g_focus->title : "App"))
+    const char *name =
+        f ? (f->menu_title[0] ? f->menu_title
+             : (f->app_id[0] ? f->app_id : (f->title[0] ? f->title : "App")))
         : "HanOS";
+    int ytext = (MENUBAR_H - 14) / 2;
+    int pen = 32 + chrome_text(desk, rw, 32, ytext, 14, name, ink, 300);
 
-    chrome_text(desk, rw, 32, (MENUBAR_H - 14) / 2, 14, name, ink, 260);
+    /* Top level menu labels published by the focused client. Record their
+     * extents so a press maps back to the same slots drawn here. */
+    g_mb_menucount = 0;
+    if (f != NULL && f->menu_count > 0) {
+        pen += 14;
+        for (int i = 0; i < f->menu_count && i < MB_MAXMENU; i++) {
+            int w = chrome_text(desk, rw, pen, ytext, 14,
+                                f->menu_defs[i].label, ink, 200);
+
+            g_mb_menux[i] = pen;
+            g_mb_menuw[i] = w;
+            pen += w + 18;
+            g_mb_menucount++;
+        }
+    }
 
     static time_t clock_last;
     static char cb[8] = "--:--";
@@ -2704,6 +2901,17 @@ static void draw_menubar(uint32_t * desk, int rw)
         for (int i = 0; i < MENU_N; i++)
             chrome_text(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
                         g_menu_items[i], ink, 190);
+    }
+    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count) {
+        int mi = g_open_menu;
+        int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
+        int rows = f->menu_defs[mi].item_count;
+
+        chrome_round_rect(desk, rw, dx, MENUBAR_H, 220, rows * 26 + 8, 10,
+                          0xFFF2F2F5);
+        for (int i = 0; i < rows; i++)
+            chrome_text(desk, rw, dx + 14, MENUBAR_H + 4 + i * 26 + 5, 14,
+                        f->menu_defs[mi].items[i].label, ink, 200);
     }
 }
 
@@ -2818,7 +3026,9 @@ int main(int argc, char **argv)
         || !wl_global_create(wd, &wp_viewporter_interface, 1, NULL,
                              bind_viewporter)
         || !wl_global_create(wd, &wl_subcompositor_interface, 1, NULL,
-                             bind_subcompositor)) {
+                             bind_subcompositor)
+        || !wl_global_create(wd, &hanos_appmenu_v1_interface, 1, NULL,
+                             bind_appmenu)) {
         comp_log("compositor: global FAIL\n");
         return 1;
     }
