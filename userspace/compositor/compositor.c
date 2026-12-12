@@ -2895,23 +2895,27 @@ static void brush_seg(uint32_t * desk, int rw, float x0, float y0, float x1,
 }
 
 /* The Han character drawn as calligraphy: a flowing water radical on the left,
- * then the crossed strokes on the right. Tapered ends read like a brush. */
+ * then on the right the top horizontal that turns into a falling sweep, closed
+ * by the crossing na stroke. Tapered ends read like a brush. */
 static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
 {
     /* Water radical: two drops and an upward flick. */
-    brush_seg(desk, rw, ox + 4.0f, oy + 3.1f, ox + 5.1f, oy + 4.6f, 1.4f, 1.0f,
+    brush_seg(desk, rw, ox + 4.0f, oy + 3.3f, ox + 5.0f, oy + 4.7f, 1.3f, 1.0f,
               col);
     brush_seg(desk, rw, ox + 4.2f, oy + 6.6f, ox + 5.1f, oy + 8.0f, 1.2f, 0.9f,
               col);
     brush_seg(desk, rw, ox + 2.7f, oy + 12.4f, ox + 6.9f, oy + 9.8f, 1.3f, 0.7f,
               col);
-    /* The crossed strokes: a bold left sweep, then a heavier right sweep. */
-    brush_seg(desk, rw, ox + 11.2f, oy + 2.9f, ox + 9.2f, oy + 8.6f, 1.5f,
-              1.15f, col);
-    brush_seg(desk, rw, ox + 9.2f, oy + 8.6f, ox + 7.1f, oy + 13.8f, 1.05f,
-              0.7f, col);
-    brush_seg(desk, rw, ox + 7.3f, oy + 7.7f, ox + 14.7f, oy + 13.7f, 1.0f,
-              1.5f, col);
+    /* Top horizontal, left to right, turning down-left. */
+    brush_seg(desk, rw, ox + 8.6f, oy + 3.4f, ox + 12.8f, oy + 3.2f, 1.5f, 1.3f,
+              col);
+    brush_seg(desk, rw, ox + 12.8f, oy + 3.2f, ox + 9.4f, oy + 8.2f, 1.3f,
+              1.1f, col);
+    brush_seg(desk, rw, ox + 9.4f, oy + 8.2f, ox + 7.3f, oy + 13.6f, 1.1f, 0.8f,
+              col);
+    /* The na: a heavier down-right sweep. */
+    brush_seg(desk, rw, ox + 8.8f, oy + 7.8f, ox + 14.6f, oy + 13.8f, 1.0f,
+              1.6f, col);
 }
 
 /* Draw the brand mark: a vermilion seal with the Han character reversed out. */
@@ -3192,6 +3196,18 @@ int main(int argc, char **argv)
                     pointer_move((int32_t) (int64_t) km.words[0],
                                  (int32_t) (int64_t) km.words[1],
                                  (uint32_t) km.words[2]);
+            }
+        }
+        /* Repaint at least once a second when idle. A late or dropped present
+         * otherwise leaves the last frame on screen, for example an app menu
+         * after its client has already gone. */
+        {
+            static uint32_t idle_paint;
+            uint32_t t = now_ms();
+
+            if (!g_dirty && t - idle_paint >= 1000) {
+                idle_paint = t;
+                g_dirty = true;
             }
         }
         if (g_dirty) {
