@@ -4424,9 +4424,28 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
         uint32_t *l = (uint32_t *) line + x0;
         const uint32_t *w = (const uint32_t *) wrow;
 
-        for (int64_t c = 0; c < cw; c++)
-            if ((w[c] >> 24) != 0)
-                l[c] = w[c];
+        /* Blend the window layer over the background pixel by pixel, the same
+         * way the GPU compose does. A binary "any alpha paints it" left
+         * anti-aliased edges (cursor, shadows, dock, menu bar) hard and grey
+         * on the framebuffer path. */
+        for (int64_t c = 0; c < cw; c++) {
+            uint32_t v = w[c];
+            uint32_t a = v >> 24;
+
+            if (a == 255) {
+                l[c] = v;
+            } else if (a != 0) {
+                uint32_t dv = l[c];
+                uint32_t r = (((v >> 16) & 0xff) * a
+                              + ((dv >> 16) & 0xff) * (255 - a)) / 255;
+                uint32_t g = (((v >> 8) & 0xff) * a
+                              + ((dv >> 8) & 0xff) * (255 - a)) / 255;
+                uint32_t b = ((v & 0xff) * a
+                              + (dv & 0xff) * (255 - a)) / 255;
+
+                l[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
         memcpy(dst, line, (size_t) fw * 4);
     }
     if (line != NULL)
