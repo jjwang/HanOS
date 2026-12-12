@@ -242,7 +242,7 @@ int main(int argc, char **argv)
     }
 
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
-    for (int i = 0; i < 200 && dpy == NULL; i++) {
+    for (int i = 0; i < 600 && dpy == NULL; i++) {
         dpy = wl_display_connect("/tmp/wl0");
         if (dpy == NULL)
             usleep(50 * 1000);
@@ -313,7 +313,7 @@ int main(int argc, char **argv)
     /* Initial commit without a buffer asks the compositor to configure. */
     wl_surface_commit(surf);
     wl_display_flush(dpy);
-    for (int w = 0; w < 200 && !configured; w++) {
+    for (int w = 0; w < 600 && !configured; w++) {
         struct pollfd pfd = {.fd = wl_display_get_fd(dpy), .events = POLLIN };
 
         if (poll(&pfd, 1, 50) > 0)

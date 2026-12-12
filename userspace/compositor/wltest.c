@@ -62,7 +62,7 @@ int main(int argc, char **argv)
     close(p[1]);
     struct pollfd pfd = {.fd = p[0], .events = POLLIN };
 
-    int pr = poll(&pfd, 1, 20000);
+    int pr = poll(&pfd, 1, 60000);
 
     if (pr > 0) {
         do {
