@@ -619,10 +619,25 @@ static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
             break;
         usb_delay_ms(1);
     }
-    if (portsc & PORTSC_PR)
+    if (portsc & PORTSC_PR) {
+        kloge("USB: port %u reset timeout\n", (uint32_t) port);
         return false;
-    if (!(portsc & PORTSC_CCS))
-        return false;
+    }
+    if (!(portsc & PORTSC_CCS)) {
+        /* A device can drop off the bus for a moment across the reset and then
+         * report connection again. Wait for CCS before failing the port, so an
+         * intermittent miss does not hide the boot disk. */
+        for (int32_t i = 0; i < 400; i++) {
+            usb_delay_ms(1);
+            portsc = mmio_rd(op_base + OP_PORTSC(port));
+            if (portsc & PORTSC_CCS)
+                break;
+        }
+        if (!(portsc & PORTSC_CCS)) {
+            kloge("USB: port %u ccs lost after reset\n", (uint32_t) port);
+            return false;
+        }
+    }
 
     mmio_wr(op_base + OP_PORTSC(port), keep | change);
     *speed = (uint8_t) ((portsc >> 10) & 0xf);
@@ -700,8 +715,10 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         klogi("USB: port %u power-cycle -> ccs %u pls %u speed %u\n",
               (uint32_t) port, (uint32_t) ((portsc & PORTSC_CCS) ? 1 : 0),
               (uint32_t) pls, (uint32_t) psiv);
-        if (!(portsc & PORTSC_CCS))
+        if (!(portsc & PORTSC_CCS)) {
+            kloge("USB: port %u no ccs after power-cycle\n", (uint32_t) port);
             return false;
+        }
     }
 
     /* A USB2 device, or a re-plugged device that has not trained to U0, reaches
@@ -732,8 +749,10 @@ static bool port_reset(uint8_t port, uint8_t * speed)
         }
     }
 
-    if (!(portsc & PORTSC_CCS))
+    if (!(portsc & PORTSC_CCS)) {
+        kloge("USB: port %u no ccs before address\n", (uint32_t) port);
         return false;
+    }
 
     /* A USB2 device at U0 is addressed as-is. A SuperSpeed device that the
      * firmware left trained at U0 is not at Default yet: Address Device on it
@@ -1684,7 +1703,7 @@ void usb_hid_init(void)
          * first descriptor read. Reset the port and run the whole handshake
          * again once before giving up, so an intermittent miss does not drop
          * the device (or the boot disk) for the session. */
-        for (int attempt = 0; attempt < 2 && !addressed; attempt++) {
+        for (int attempt = 0; attempt < 3 && !addressed; attempt++) {
             if (attempt > 0 && slot != 0)
                 (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
 
