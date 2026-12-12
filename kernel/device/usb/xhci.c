@@ -634,7 +634,8 @@ static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
                 break;
         }
         if (!(portsc & PORTSC_CCS)) {
-            kloge("USB: port %u ccs lost after reset\n", (uint32_t) port);
+            kloge("USB: port %u ccs lost after reset portsc %08x\n",
+                  (uint32_t) port, portsc);
             return false;
         }
     }
@@ -1696,12 +1697,51 @@ void usb_hid_init(void)
         uint8_t *desc = ctrl_buf;
         xhci_dev_ctx_t *dev_ctx = NULL;
         bool addressed = false;
+        uint32_t scan_sc = mmio_rd(op_base + OP_PORTSC(port));
+        bool present = (scan_sc & PORTSC_CCS) != 0;
+
+        if (present)
+            klogi("USB: port %u scan portsc %08x\n", (uint32_t) port, scan_sc);
 
         /* A flaky USB2/USB3 device can miss the first Address Device or the
          * first descriptor read. Reset the port and run the whole handshake
          * again once before giving up, so an intermittent miss does not drop
          * the device (or the boot disk) for the session. */
         for (int attempt = 0; attempt < 3 && !addressed; attempt++) {
+            if (attempt == 2 && present) {
+                /* Last resort: a soft port reset can leave a flaky stick
+                 * disconnected. Power-cycle the port like a physical re-plug
+                 * and wait for the device to report connection again, then fall
+                 * through to the normal reset and address on this attempt. */
+                if (slot != 0) {
+                    (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
+                    slot = 0;
+                }
+                uint32_t rsc = mmio_rd(op_base + OP_PORTSC(port));
+                uint32_t rkp = rsc & (PORTSC_PP | (1u << 25) | (1u << 26)
+                                      | (1u << 27) | (1u << 30));
+
+                klogi("USB: port %u recovery power-cycle portsc %08x\n",
+                      (uint32_t) port, rsc);
+                mmio_wr(op_base + OP_PORTSC(port), rkp & ~PORTSC_PP);
+                usb_delay_ms(300);
+                mmio_wr(op_base + OP_PORTSC(port), rkp | PORTSC_PP);
+
+                bool back = false;
+
+                for (int32_t i = 0; i < 2500; i++) {
+                    usb_delay_ms(1);
+                    if (mmio_rd(op_base + OP_PORTSC(port)) & PORTSC_CCS) {
+                        back = true;
+                        break;
+                    }
+                }
+                klogi("USB: port %u recovery %s portsc %08x\n",
+                      (uint32_t) port, back ? "reconnected" : "absent",
+                      mmio_rd(op_base + OP_PORTSC(port)));
+                if (!back)
+                    break;
+            }
             if (attempt > 0 && slot != 0)
                 (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
 
