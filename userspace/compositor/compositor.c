@@ -35,6 +35,9 @@
 #define DOCK_GAP 10
 #define DOCK_PAD 6
 #define DOCK_MAG 64
+
+/* Global menu bar height. */
+#define MENUBAR_H 24
 #define DOCK_MAX_APPS 10
 
 static int g_desk_w = DESK_W;
@@ -114,6 +117,7 @@ static struct surface *g_drag;
 static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
+static bool g_menu_open;        /* Apple menu dropdown open */
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
@@ -142,6 +146,8 @@ static void render(void);
 static int dock_hit(int32_t x, int32_t y);
 static int dock_collect(struct surface **rep, char ids[][64]);
 static void draw_dock(uint32_t * desk, int rw);
+static void draw_menubar(uint32_t * desk, int rw);
+static bool menubar_press(int32_t x, int32_t y);
 static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 
 /* Emit a short marker to the serial console; stdout is redirected to a file
@@ -1558,10 +1564,11 @@ static void win_maximize(struct surface *s)
         s->maximized = true;
         s->minimized = false;
         s->x = 0;
-        s->y = TITLE_H;
+        s->y = MENUBAR_H + TITLE_H;
         s->vp_dw = g_desk_w;
-        s->vp_dh = g_desk_h - TITLE_H;
-        xdg_configure_size(s, g_desk_w, g_desk_h - TITLE_H, true);
+        s->vp_dh = g_desk_h - MENUBAR_H - TITLE_H;
+        xdg_configure_size(s, g_desk_w,
+                             g_desk_h - MENUBAR_H - TITLE_H, true);
     } else {
         s->maximized = false;
         s->x = s->save_x;
@@ -1624,6 +1631,9 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     uint32_t released = g_ptr_buttons & ~buttons;
 
     if (pressed & 0x1) {
+        bool mhandled = menubar_press(g_ptr_x, g_ptr_y);
+
+        if (!mhandled) {
         int di = dock_hit(g_ptr_x, g_ptr_y);
 
         if (di >= 0) {
@@ -1706,6 +1716,7 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
             }
             if (handled)
                 fflush(stdout);
+        }
         }
         }
     }
@@ -2219,6 +2230,35 @@ static uint32_t app_color(const char *id)
     return pal[h % (sizeof(pal) / sizeof(pal[0]))];
 }
 
+/* Composite a straight-alpha colour over the premultiplied window layer. The
+ * layer is scanned by the GPU with SW premultiply, so curved edges written this
+ * way fade into the rain instead of turning into an opaque dark fringe. */
+static void put_premul(uint32_t * desk, int rw, int X, int Y, int r, int g,
+                       int b, int a)
+{
+    if (X < 0 || X >= rw || Y < 0 || Y >= g_desk_h || a <= 0)
+        return;
+    uint32_t *p = &desk[(size_t) Y * rw + X];
+
+    if (a >= 255) {
+        *p = 0xFF000000u | ((uint32_t) r << 16) | ((uint32_t) g << 8)
+            | (uint32_t) b;
+        return;
+    }
+    uint32_t d = *p;
+    int da = (int) (d >> 24);
+    int ia = 255 - a;
+    int pr = r * a / 255, pg = g * a / 255, pb = b * a / 255;
+    int dr = (int) ((d >> 16) & 0xff), dg = (int) ((d >> 8) & 0xff);
+    int db = (int) (d & 0xff);
+    int orr = pr + dr * ia / 255, og = pg + dg * ia / 255;
+    int ob = pb + db * ia / 255;
+    int oa = a + da * ia / 255;
+
+    *p = ((uint32_t) oa << 24) | ((uint32_t) orr << 16)
+        | ((uint32_t) og << 8) | (uint32_t) ob;
+}
+
 /* Filled rounded rectangle with antialiased corners (all four). */
 static void chrome_round_rect(uint32_t * desk, int rw, int x, int y, int w,
                               int h, int rad, uint32_t argb)
@@ -2249,7 +2289,8 @@ static void chrome_round_rect(uint32_t * desk, int rw, int x, int y, int w,
             uint32_t a = (uint32_t) ((float) base_a * cov + 0.5f);
 
             if (a)
-                chrome_blend(desk, rw, X, Y, (a << 24) | (argb & 0xffffffu));
+                put_premul(desk, rw, X, Y, (argb >> 16) & 0xff,
+                           (argb >> 8) & 0xff, argb & 0xff, (int) a);
         }
 }
 
@@ -2518,8 +2559,8 @@ static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
                 G = 255;
             if (B > 255)
                 B = 255;
-            chrome_blend(desk, rw, x + dx, y + dy,
-                         (A << 24) | (R << 16) | (G << 8) | B);
+            put_premul(desk, rw, x + dx, y + dy, (int) R, (int) G, (int) B,
+                       (int) A);
         }
 }
 
@@ -2539,7 +2580,7 @@ static void draw_dock(uint32_t * desk, int rw)
 
     chrome_round_rect(desk, rw, x0 - DOCK_PAD, y0 - DOCK_PAD,
                       total + 2 * DOCK_PAD, DOCK_ICON + 2 * DOCK_PAD, 14,
-                      0xE02A2A2C);
+                      0xD82A2A2C);
 
     for (int i = 0; i < n; i++) {
         int ix = x0 + i * (DOCK_ICON + DOCK_GAP), iy = y0, sz = DOCK_ICON;
@@ -2569,6 +2610,100 @@ static void draw_dock(uint32_t * desk, int rw)
         chrome_circle(desk, rw, x0 + i * (DOCK_ICON + DOCK_GAP) + DOCK_ICON / 2,
                       y0 + DOCK_ICON + DOCK_PAD - 2, 3,
                       (g_focus == rep[i]) ? 0xFFFFFFFF : 0xFFB0B0B4);
+    }
+}
+
+static const char *g_menu_items[] = { "About HanOS", "Close Window", "Quit" };
+#define MENU_N 3
+
+static void menu_action(int idx)
+{
+    struct surface *s = g_focus;
+
+    if (idx == 1 || idx == 2) {
+        if (s != NULL && s->xdg_toplevel != NULL)
+            xdg_toplevel_send_close(s->xdg_toplevel);
+    }
+    comp_log("compositor: menu %d\n", idx);
+    fflush(stdout);
+}
+
+static bool menubar_press(int32_t x, int32_t y)
+{
+    int mx = 8, my = MENUBAR_H, mw = 210, ih = 26;
+
+    if (y < MENUBAR_H) {
+        if (x < 30) {
+            g_menu_open = !g_menu_open;
+            g_dirty = true;
+            return true;
+        }
+        if (g_menu_open) {
+            g_menu_open = false;
+            g_dirty = true;
+        }
+        return true;
+    }
+    if (g_menu_open) {
+        if (x >= mx && x < mx + mw && y >= my + 4
+            && y < my + 4 + MENU_N * ih) {
+            int idx = (y - (my + 4)) / ih;
+
+            if (idx >= 0 && idx < MENU_N)
+                menu_action(idx);
+        }
+        g_menu_open = false;
+        g_dirty = true;
+        return true;
+    }
+    return false;
+}
+
+static void draw_apple(uint32_t * desk, int rw, int cx, int cy, uint32_t col)
+{
+    chrome_circle(desk, rw, cx - 3, cy + 1, 4, col);
+    chrome_circle(desk, rw, cx + 3, cy + 1, 4, col);
+    chrome_circle(desk, rw, cx, cy + 3, 5, col);
+    chrome_circle(desk, rw, cx + 3, cy - 6, 2, col);
+}
+
+static void draw_menubar(uint32_t * desk, int rw)
+{
+    for (int y = 0; y < MENUBAR_H; y++)
+        for (int x = 0; x < g_desk_w; x++)
+            put_premul(desk, rw, x, y, 232, 233, 238, 200);
+    for (int x = 0; x < g_desk_w; x++)
+        put_premul(desk, rw, x, MENUBAR_H - 1, 20, 20, 24, 110);
+
+    uint32_t ink = 0xFF1C1C20;
+
+    draw_apple(desk, rw, 16, MENUBAR_H / 2, ink);
+
+    const char *name = g_focus ? (g_focus->app_id[0] ? g_focus->app_id
+                                : (g_focus->title[0] ? g_focus->title : "App"))
+        : "HanOS";
+
+    chrome_text(desk, rw, 32, (MENUBAR_H - 14) / 2, 14, name, ink, 260);
+
+    static time_t clock_last;
+    static char cb[8] = "--:--";
+    time_t now = time(NULL);
+
+    if (now != clock_last) {
+        clock_last = now;
+        struct tm *tm = gmtime(&now);
+
+        if (tm != NULL)
+            snprintf(cb, sizeof(cb), "%02d:%02d", tm->tm_hour, tm->tm_min);
+    }
+    chrome_text(desk, rw, g_desk_w - 52, (MENUBAR_H - 14) / 2, 14, cb, ink, 48);
+
+    if (g_menu_open) {
+        chrome_round_rect(desk, rw, 8, MENUBAR_H, 210, MENU_N * 26 + 8, 10,
+                          0xFFF2F2F5);
+        for (int i = 0; i < MENU_N; i++)
+            chrome_text(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
+                        g_menu_items[i], ink, 190);
     }
 }
 
@@ -2602,6 +2737,7 @@ static void render(void)
         window_round_mask(desk, rw, s);
     }
     draw_dock(desk, rw);
+    draw_menubar(desk, rw);
     if (g_win_active) {
         present_win(g_win_back);
         g_win_back ^= 1;
