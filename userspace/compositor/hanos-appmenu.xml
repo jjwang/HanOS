@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="hanos_appmenu">
+  <copyright>
+    Copyright © 2024 HanOS contributors.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="hanos_appmenu_v1" version="1">
+    <description summary="publish an application menu bar">
+      A client publishes the menu it wants shown in the top bar while one of
+      its surfaces holds focus. The compositor renders the menu and reports the
+      item the user picks.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="unbind from the menu manager"/>
+    </request>
+
+    <request name="get_menu">
+      <description summary="create a menu for a surface"/>
+      <arg name="id" type="new_id" interface="hanos_menu_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="hanos_menu_v1" version="1">
+    <description summary="a menu attached to a surface">
+      The client publishes its menu through an ordered sequence: set_title,
+      then add_menu and add_item pairs, then commit. The compositor keeps the
+      committed model and replaces it on the next commit.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="remove the menu"/>
+    </request>
+
+    <request name="set_title">
+      <description summary="set the application display name"/>
+      <arg name="title" type="string"/>
+    </request>
+
+    <request name="add_menu">
+      <description summary="start a top level menu with a label"/>
+      <arg name="label" type="string"/>
+    </request>
+
+    <request name="add_item">
+      <description summary="add an item to the current menu"/>
+      <arg name="id" type="uint"/>
+      <arg name="label" type="string"/>
+    </request>
+
+    <request name="commit">
+      <description summary="publish the assembled menu"/>
+    </request>
+
+    <event name="activated">
+      <description summary="an item was selected"/>
+      <arg name="id" type="uint"/>
+    </event>
+  </interface>
+</protocol>

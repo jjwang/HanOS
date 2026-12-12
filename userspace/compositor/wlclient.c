@@ -9,6 +9,7 @@
 #include <time.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "hanos-appmenu-client-protocol.h"
 
 static struct wl_display *dpy;
 static struct wl_compositor *comp;
@@ -16,6 +17,7 @@ static struct wl_shm *shm;
 static struct wl_seat *seat;
 static struct wl_output *output;
 static struct xdg_wm_base *wm_base;
+static struct hanos_appmenu_v1 *appmenu;
 static struct wl_surface *surf;
 static struct xdg_surface *xdg_surf;
 static struct xdg_toplevel *xdg_top;
@@ -157,6 +159,15 @@ static void seat_name(void *d, struct wl_seat *s, const char *n)
 
 static const struct wl_seat_listener sl = { seat_caps, seat_name };
 
+static void menu_activated(void *d, struct hanos_menu_v1 *m, uint32_t id)
+{
+    (void) d; (void) m;
+    printf("wlc: %s menu activated %u\n", role, id);
+    fflush(stdout);
+}
+
+static const struct hanos_menu_v1_listener menu_listener = { menu_activated };
+
 static void g(void *d, struct wl_registry *r, uint32_t name, const char *iface,
               uint32_t v)
 {
@@ -171,6 +182,8 @@ static void g(void *d, struct wl_registry *r, uint32_t name, const char *iface,
         output = wl_registry_bind(r, name, &wl_output_interface, 4);
     else if (!strcmp(iface, xdg_wm_base_interface.name))
         wm_base = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
+    else if (!strcmp(iface, hanos_appmenu_v1_interface.name))
+        appmenu = wl_registry_bind(r, name, &hanos_appmenu_v1_interface, 1);
 }
 
 static void rm(void *d, struct wl_registry *r, uint32_t n)
@@ -284,6 +297,19 @@ int main(int argc, char **argv)
     xdg_top = xdg_surface_get_toplevel(xdg_surf);
     xdg_toplevel_set_title(xdg_top, role);
     xdg_toplevel_set_app_id(xdg_top, "wltest");
+    if (appmenu != NULL) {
+        struct hanos_menu_v1 *menu = hanos_appmenu_v1_get_menu(appmenu, surf);
+
+        hanos_menu_v1_add_listener(menu, &menu_listener, NULL);
+        hanos_menu_v1_set_title(menu, role[0] == 'A' ? "Files" : "Editor");
+        hanos_menu_v1_add_menu(menu, "File");
+        hanos_menu_v1_add_item(menu, 10, "New Window");
+        hanos_menu_v1_add_item(menu, 11, "Close");
+        hanos_menu_v1_add_menu(menu, "Edit");
+        hanos_menu_v1_add_item(menu, 20, "Copy");
+        hanos_menu_v1_add_item(menu, 21, "Paste");
+        hanos_menu_v1_commit(menu);
+    }
     /* Initial commit without a buffer asks the compositor to configure. */
     wl_surface_commit(surf);
     wl_display_flush(dpy);
