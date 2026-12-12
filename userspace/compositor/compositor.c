@@ -2010,6 +2010,33 @@ static FT_Face face_for(uint32_t cp)
 }
 
 /* Draw a UTF-8 string with the FreeType faces. y is the top of the line. */
+/* Cache of rasterised glyph bitmaps keyed by (face, codepoint, pixel size).
+ * Re-rasterising menu-bar and title text every frame is a large part of the
+ * software render cost, so rasterise once and blit from the copy. */
+#define GLYPH_CACHE_N 512
+struct glyph_ent {
+    bool used;
+    FT_Face face;
+    uint32_t cp;
+    int px;
+    int mode;                   /* 0 gray, 1 bgra, -1 none */
+    int w, rows, pitch, left, top, adv;
+    uint8_t *bm;
+};
+static struct glyph_ent g_gc[GLYPH_CACHE_N];
+static int g_gc_next;
+
+static struct glyph_ent *glyph_find(FT_Face f, uint32_t cp, int px)
+{
+    for (int i = 0; i < GLYPH_CACHE_N; i++) {
+        struct glyph_ent *e = &g_gc[i];
+
+        if (e->used && e->face == f && e->cp == cp && e->px == px)
+            return e;
+    }
+    return NULL;
+}
+
 static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
                         const char *s, uint32_t fg, int maxw)
 {
@@ -2032,34 +2059,67 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
             if (alt != NULL && FT_Get_Char_Index(alt, cp) != 0)
                 f = alt;
         }
-        bool emoji = (f == g_emoji);
+        struct glyph_ent *e = glyph_find(f, cp, px);
 
-        FT_Set_Pixel_Sizes(f, 0, (FT_UInt) px);
-        FT_Int32 flags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL;
+        if (e == NULL) {
+            bool emoji = (f == g_emoji);
 
-        if (emoji)
-            flags |= FT_LOAD_COLOR;
-        if (FT_Load_Char(f, cp, flags) != 0) {
-            pen += px / 2;
-            continue;
+            FT_Set_Pixel_Sizes(f, 0, (FT_UInt) px);
+            FT_Int32 flags = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL;
+
+            if (emoji)
+                flags |= FT_LOAD_COLOR;
+            if (FT_Load_Char(f, cp, flags) != 0) {
+                pen += px / 2;
+                continue;
+            }
+            FT_GlyphSlot g = f->glyph;
+            FT_Bitmap *bm = &g->bitmap;
+
+            e = &g_gc[g_gc_next];
+            g_gc_next = (g_gc_next + 1) % GLYPH_CACHE_N;
+            if (e->used && e->bm != NULL)
+                free(e->bm);
+            e->used = true;
+            e->face = f;
+            e->cp = cp;
+            e->px = px;
+            e->w = (int) bm->width;
+            e->rows = (int) bm->rows;
+            e->pitch = (int) bm->pitch;
+            e->left = g->bitmap_left;
+            e->top = g->bitmap_top;
+            e->adv = g->advance.x >> 6;
+            e->mode = (bm->pixel_mode == FT_PIXEL_MODE_BGRA) ? 1
+                : (bm->pixel_mode == FT_PIXEL_MODE_GRAY) ? 0 : -1;
+            e->bm = NULL;
+            if (e->mode >= 0 && e->w > 0 && e->rows > 0 && bm->buffer != NULL
+                && bm->pitch > 0) {
+                size_t sz = (size_t) bm->pitch * e->rows;
+
+                e->bm = malloc(sz);
+                if (e->bm != NULL)
+                    memcpy(e->bm, bm->buffer, sz);
+                else
+                    e->mode = -1;
+            }
         }
-        FT_GlyphSlot g = f->glyph;
-        FT_Bitmap *bm = &g->bitmap;
-        int adv = g->advance.x >> 6;
+
+        int adv = e->adv;
 
         if (adv == 0)
             adv = px / 2;
-        if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bm->rows > 0) {
-            int th = px, tw = (int) (bm->width * (unsigned) th / bm->rows);
+        if (e->mode == 1 && e->bm != NULL && e->rows > 0) {
+            int th = px, tw = (int) (e->w * (unsigned) th / e->rows);
 
             if (tw <= 0)
                 tw = th;
             for (int ty = 0; ty < th; ty++) {
-                int sy = (bm->rows > 1) ? ty * bm->rows / th : 0;
+                int sy = (e->rows > 1) ? ty * e->rows / th : 0;
 
                 for (int tx = 0; tx < tw; tx++) {
-                    int sx = (bm->width > 1) ? tx * bm->width / tw : 0;
-                    uint8_t *q = &bm->buffer[sy * bm->pitch + sx * 4];
+                    int sx = (e->w > 1) ? tx * e->w / tw : 0;
+                    uint8_t *q = &e->bm[sy * e->pitch + sx * 4];
                     uint32_t a = q[3];
 
                     if (a)
@@ -2068,12 +2128,12 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
                                      | q[0]);
                 }
             }
-        } else if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
-            int gx = pen + g->bitmap_left, gy = y + px - g->bitmap_top;
+        } else if (e->mode == 0 && e->bm != NULL) {
+            int gx = pen + e->left, gy = y + px - e->top;
 
-            for (int ty = 0; ty < bm->rows; ty++)
-                for (int tx = 0; tx < bm->width; tx++) {
-                    uint32_t cov = bm->buffer[ty * bm->pitch + tx];
+            for (int ty = 0; ty < e->rows; ty++)
+                for (int tx = 0; tx < e->w; tx++) {
+                    uint32_t cov = e->bm[ty * e->pitch + tx];
 
                     if (cov)
                         chrome_blend(desk, rw, gx + tx, gy + ty,
