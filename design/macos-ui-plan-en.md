@@ -27,7 +27,8 @@ Build a macOS-style desktop on the in-house Wayland compositor: a top global men
 
 - Phase 0, Phase 1 done.
 - Phase 2 done: the Dock lists running apps, draws real PNG icons and running dots, magnifies on hover, focuses/minimizes/restores on click, and minimizes a window into the Dock. Icons render at 128 px with antialiasing and scale bilinearly. Launching a new app from the Dock needs an app list (pending).
-- Phase 3, Phase 4, Phase 5 pending.
+- Phase 3 in progress: the top menu bar (apple, focused app name, clock) and an Apple menu acting on the focused window are done; the `hanos_appmenu` protocol for per-app items is pending.
+- Phase 4, Phase 5 pending.
 
 ## Phase 0 — Protocol completeness (done)
 
@@ -47,7 +48,7 @@ Build a macOS-style desktop on the in-house Wayland compositor: a top global men
 
 - Bottom Dock: running apps by `set_app_id`, PNG icons, running dots; click to focus, minimize or restore; hover magnify; minimize into the Dock.
 
-## Phase 3 — Menu bar and appmenu (pending)
+## Phase 3 — Menu bar and appmenu (in progress)
 
 - Draw a top bar: Apple menu at the left, the focused app's name and its menu, and a clock at the right, with FreeType and the shared rounded/AA chrome.
 - Add `hanos_appmenu`: a native client publishes items (label, id, enabled, separator) and receives the chosen id. The compositor draws the dropdown and routes the click back.
