@@ -616,6 +616,7 @@ static void take_ownership(void)
 static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
                            uint8_t * speed)
 {
+    klogi("USB: port %u reset enter keep=%08x\n", (uint32_t) port, keep);
     mmio_wr(op_base + OP_PORTSC(port), keep | PORTSC_PR);
 
     uint32_t portsc = 0;
@@ -626,6 +627,7 @@ static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
             break;
         usb_delay_ms(1);
     }
+    klogi("USB: port %u PR done portsc=%08x\n", (uint32_t) port, portsc);
     if (portsc & PORTSC_PR) {
         kloge("USB: port %u reset timeout\n", (uint32_t) port);
         return false;
@@ -1752,8 +1754,12 @@ void usb_hid_init(void)
             if (attempt > 0 && slot != 0)
                 (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
 
-            if (!port_reset(port, &port_speed))
+            if (!port_reset(port, &port_speed)) {
+                klogi("USB: port %u port_reset failed\n", (uint32_t) port);
                 continue;       /* reset failed or link dropped; retry it */
+            }
+            klogi("USB: port %u port_reset ok speed=%u, enable_slot\n",
+                  (uint32_t) port, (uint32_t) port_speed);
 
             /* Give the device time to settle after the port reset. */
             usb_delay_ms(attempt > 0 ? 60 : 100);
