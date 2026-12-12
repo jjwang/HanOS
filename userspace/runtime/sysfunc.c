@@ -464,7 +464,16 @@ int32_t sys_display_present(int32_t fd, int32_t x, int32_t y, int32_t w, int32_t
 int32_t sys_display_commit(void)
 {
     int64_t ret, errno;
-    SYSCALL0(SYSCALL_DISPLAY_COMMIT);
+
+    SYSCALL4(SYSCALL_DISPLAY_COMMIT, 0, 0, 0, 0);
+    return (int32_t) ret;
+}
+
+int32_t sys_display_commit_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
+{
+    int64_t ret, errno;
+
+    SYSCALL4(SYSCALL_DISPLAY_COMMIT, x0, y0, x1, y1);
     return (int32_t) ret;
 }
 
