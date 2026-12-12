@@ -492,6 +492,20 @@ int32_t main(void)
     }
 
     mouse_init();
+    {
+        /* Probe the PS/2 aux port: a touchpad or mouse answers 0xF2 with an
+         * ACK (0xFA) then a device id. No answer means the i8042 aux port has
+         * no device, so the built-in touchpad is not PS/2. */
+        char b[64];
+        mouse_write(0xF2);
+        uint8_t ack = mouse_read();
+        uint8_t id = mouse_read();
+        int n = snprintf(b, sizeof(b), "input: ps2 aux ack=%02x id=%02x\n",
+                         ack, id);
+
+        if (n > 0 && n < (int) sizeof(b))
+            sys_serial_write(b, (size_t) n);
+    }
     keyboard_enable();
 
     if (bi.io_port_count > 1)
