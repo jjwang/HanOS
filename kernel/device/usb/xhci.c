@@ -1709,6 +1709,17 @@ void usb_hid_init(void)
         if (present)
             klogi("USB: port %u scan portsc %08x\n", (uint32_t) port, scan_sc);
 
+        /* A full-speed device the firmware already enabled and left suspended
+         * (U3) is the USB-serial console (CH340/FTDI). Resetting it stalls the
+         * bring-up and disturbs the console, and it is not a device enumerated
+         * here, so leave it untouched and move on. */
+        if (present && ((scan_sc >> 10) & 0xf) == 1
+            && ((scan_sc >> 1) & 1) && (((scan_sc >> 5) & 0xf) == 3)) {
+            klogi("USB: port %u full-speed console device left as-is\n",
+                  (uint32_t) port);
+            continue;
+        }
+
         /* A flaky USB2/USB3 device can miss the first Address Device or the
          * first descriptor read. Reset the port and run the whole handshake
          * again once before giving up, so an intermittent miss does not drop
