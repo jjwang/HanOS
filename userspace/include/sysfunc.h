@@ -103,6 +103,7 @@ int64_t sys_kobj_ref(int32_t svc, int64_t id);
 int64_t sys_kobj_unref(int32_t svc, int64_t id);
 int32_t sys_display_present(int32_t fd, int32_t x, int32_t y, int32_t w, int32_t h);
 int32_t sys_display_commit(void);
+int32_t sys_display_commit_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 int64_t sys_service_endpoint(int32_t svc);
 int32_t sys_bootinfo(bootinfo_t *bi);
 

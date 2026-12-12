@@ -245,6 +245,21 @@ static void cache_flush(const void *addr, uint64_t len)
 
 static void flush(void)
 {
+    /* Rows touched this flush, so the framebuffer path recomposes only this
+     * band instead of the whole screen. */
+    int32_t dmin = 1 << 30, dmax = -1;
+
+    if (term_dirty_min >= 0) {
+        dmin = term_dirty_min;
+        dmax = term_dirty_max;
+    }
+    if (rain_dirty_min >= 0) {
+        if (rain_dirty_min < dmin)
+            dmin = rain_dirty_min;
+        if (rain_dirty_max > dmax)
+            dmax = rain_dirty_max;
+    }
+
     if (term_dirty_min >= 0) {
         uint32_t x0 = console_desktop ? 0 : term_x;
         uint32_t x1 = console_desktop ? fb_w : term_x + cols * FONT_W;
@@ -302,8 +317,8 @@ static void flush(void)
         memset(&fm, 0, sizeof(fm));
         fm.tag = GPU_CONSOLE_FLUSH;
         sys_ipc_send(gpu_msg_ep, &fm);
-    } else {
-        sys_display_commit();
+    } else if (dmax >= dmin) {
+        sys_display_commit_rect(0, dmin, (int32_t) fb_w, dmax + 1);
     }
 }
 

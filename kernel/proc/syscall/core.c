@@ -4359,7 +4359,11 @@ static int64_t disp_x, disp_y, disp_w, disp_h;
 /* Compose the console background and the last presented window into the real
  * framebuffer. The console draws into fb->bg, so a console repaint never
  * covers the window: every commit rebuilds background + window on top. */
-int64_t k_display_commit(void)
+/* Compose scan lines [row0, row1) of the real framebuffer from the console
+ * background plus the last presented window. Compositing only the rows that
+ * changed lets a background repaint (the animated console) avoid rewriting the
+ * whole screen every tick. */
+static int64_t display_commit_rows(int64_t row0, int64_t row1)
 {
     if (gpu_server_active())
         return 0;               /* GPU path composites in the GPU server */
@@ -4372,6 +4376,16 @@ int64_t k_display_commit(void)
     }
 
     uint64_t pitch = fb->pitch, fw = fb->width, fh = fb->height;
+
+    if (row0 < 0)
+        row0 = 0;
+    if (row1 > (int64_t) fh)
+        row1 = (int64_t) fh;
+    if (row1 <= row0) {
+        cpu_set_errno(0);
+        return 0;
+    }
+
     int64_t x0 = disp_x < 0 ? 0 : disp_x;
     int64_t y0 = disp_y < 0 ? 0 : disp_y;
     int64_t x1 = disp_x + disp_w;
@@ -4391,7 +4405,7 @@ int64_t k_display_commit(void)
     uint8_t *line = have_win ? kmalloc((uint64_t) fw * 4) : NULL;
     uint8_t *wrow = have_win ? kmalloc((uint64_t) cw * 4) : NULL;
 
-    for (uint64_t r = 0; r < fh; r++) {
+    for (uint64_t r = (uint64_t) row0; r < (uint64_t) row1; r++) {
         const uint8_t *bgr = fb->bg + r * pitch;
         uint8_t *dst = fb->addr + r * pitch;
 
@@ -4421,6 +4435,24 @@ int64_t k_display_commit(void)
         kmfree(wrow);
     cpu_set_errno(0);
     return 0;
+}
+
+/* Syscall entry: (x0, y0, x1, y1) is the scan-line band to recompose. An empty
+ * or inverted band means the whole screen. */
+int64_t k_display_commit(int64_t x0, int64_t y0, int64_t x1, int64_t y1)
+{
+    (void) x0;
+    (void) x1;
+
+    fb_info_t *fb = fb_get();
+    int64_t fh = (fb != NULL) ? (int64_t) fb->height : 0;
+    int64_t r0 = y0, r1 = y1;
+
+    if (r1 <= r0) {
+        r0 = 0;
+        r1 = fh;
+    }
+    return display_commit_rows(r0, r1);
 }
 
 int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
@@ -4464,7 +4496,7 @@ int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
     disp_y = y;
     disp_w = w;
     disp_h = h;
-    return k_display_commit();
+    return k_display_commit(0, 0, 0, 0);
 }
 
 int64_t k_epoll_pwait(int32_t epfd, void *uevents, int32_t maxevents,
