@@ -2915,9 +2915,9 @@ static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
               1.1f, col);
     brush_seg(desk, rw, ox + 9.4f, oy + 8.2f, ox + 7.3f, oy + 13.6f, 1.1f, 0.8f,
               col);
-    /* The na: starting further left so its left head shows, then a heavier
-     * down-right sweep. */
-    brush_seg(desk, rw, ox + 7.0f, oy + 8.6f, ox + 14.6f, oy + 13.8f, 1.0f,
+    /* The na: its left head sits up near the left end of the top stroke, then
+     * sweeps down-right and thickens. */
+    brush_seg(desk, rw, ox + 8.2f, oy + 5.6f, ox + 14.6f, oy + 13.8f, 1.0f,
               1.6f, col);
 }
 
