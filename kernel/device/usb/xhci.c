@@ -38,7 +38,14 @@
  * counter advances from MMIO regardless. */
 static void usb_delay_ms(uint32_t ms)
 {
-    hpet_nanosleep((uint64_t) ms * 1000000ULL);
+    /* Park between checks instead of busy-spinning. The USB bring-up runs many
+     * millisecond delays (port resets, link recovery); a pure spin there burns
+     * a core and starves the compositor, which is seen as a very low frame
+     * rate on machines without a supported GPU. */
+    uint64_t tgt = hpet_get_nanos() + (uint64_t) ms * 1000000ULL;
+
+    while (hpet_get_nanos() < tgt)
+        sched_sleep(1);
 }
 
 /* Intel Lynx Point xHCI PCI config registers. */
@@ -627,8 +634,8 @@ static bool usb_reset_port(uint8_t port, uint32_t keep, uint32_t change,
         /* A device can drop off the bus for a moment across the reset and then
          * report connection again. Wait for CCS before failing the port, so an
          * intermittent miss does not hide the boot disk. */
-        for (int32_t i = 0; i < 1200; i++) {
-            usb_delay_ms(1);
+        for (int32_t i = 0; i < 40; i++) {
+            usb_delay_ms(30);
             portsc = mmio_rd(op_base + OP_PORTSC(port));
             if (portsc & PORTSC_CCS)
                 break;
@@ -697,8 +704,8 @@ static bool port_reset(uint8_t port, uint8_t * speed)
          * waiting once the port has stayed in Polling for a while. */
         uint32_t poll = 0;
 
-        for (uint32_t i = 0; i < 3000; i++) {
-            usb_delay_ms(1);
+        for (uint32_t i = 0; i < 60; i++) {
+            usb_delay_ms(50);
             portsc = mmio_rd(op_base + OP_PORTSC(port));
             uint8_t p = (uint8_t) ((portsc >> 5) & 0xf);
 
@@ -708,7 +715,7 @@ static bool port_reset(uint8_t port, uint8_t * speed)
                 poll++;
             else
                 poll = 0;
-            if (poll >= 300)
+            if (poll >= 6)
                 break;
         }
         pls = (uint8_t) ((portsc >> 5) & 0xf);
@@ -1729,8 +1736,8 @@ void usb_hid_init(void)
 
                 bool back = false;
 
-                for (int32_t i = 0; i < 2500; i++) {
-                    usb_delay_ms(1);
+                for (int32_t i = 0; i < 50; i++) {
+                    usb_delay_ms(50);
                     if (mmio_rd(op_base + OP_PORTSC(port)) & PORTSC_CCS) {
                         back = true;
                         break;
