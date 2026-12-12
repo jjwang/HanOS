@@ -50,14 +50,15 @@ export CXXFLAGS="-O2 -g0 -mcmodel=large -mno-red-zone -fcommon"
 make -j"$(nproc)" all-gcc all-target-libgcc all-target-libstdc++-v3 MAKEINFO=true
 make DESTDIR="$PREFIX" install-gcc install-target-libgcc install-target-libstdc++-v3 MAKEINFO=true
 
-# Install a specs file that makes the assembler mark objects non-executable, so
-# the linker stops warning that a user object is missing .note.GNU-stack. The
-# compiler reads this from its own lib dir on every run.
-if [ -f "$BUILD/gcc/specs" ]; then
-    mkdir -p "$PREFIX/usr/lib/gcc/x86_64-hanos/10.2.0"
-    awk 'BEGIN{a=0} /^\*asm:/{print; a=1; next} a==1{print $0 " --noexecstack"; a=2; next} {print}' \
-        "$BUILD/gcc/specs" > "$PREFIX/usr/lib/gcc/x86_64-hanos/10.2.0/specs"
-fi
+# Override only the assembler spec so the assembler marks objects
+# non-executable (.note.GNU-stack) and the linker stops warning. A specs file
+# overrides the named specs and keeps the built-in ones, so listing just *asm
+# leaves the built-in link command (and its LTO handling) untouched.
+mkdir -p "$PREFIX/usr/lib/gcc/x86_64-hanos/10.2.0"
+cat > "$PREFIX/usr/lib/gcc/x86_64-hanos/10.2.0/specs" <<'SPECS'
+*asm:
+%{m16|m32:--32} %{m64:--64} %{mx32:--x32} --noexecstack
+SPECS
 
 # Strip host binaries. The target archives stay untouched.
 find "$PREFIX/usr" -type f ! -name '*.a' | while IFS= read -r f; do
