@@ -426,24 +426,21 @@ static void ps2_drain(uint64_t key_ep)
         int64_t code = sys_ioport_access(0, PORT_DATA, 1, 0);
         if (code < 0)
             break;
-        {
+        if ((uint8_t) status & 0x20) {
             static int dbg;
-            if (dbg < 16) {
+            if (dbg < 24) {
                 char b[64];
-                int dn = snprintf(b, sizeof(b),
-                                  "input: ps2byte st=%02x d=%02x\n",
-                                  (unsigned) (status & 0xff),
+                int dn = snprintf(b, sizeof(b), "input: auxbyte d=%02x\n",
                                   (unsigned) (code & 0xff));
 
                 if (dn > 0 && dn < (int) sizeof(b))
                     sys_serial_write(b, (size_t) dn);
                 dbg++;
             }
-        }
-        if ((uint8_t) status & 0x20)
             mouse_byte(key_ep, (uint8_t) code);
-        else
+        } else {
             ps2_byte(key_ep, (uint8_t) code);
+        }
     }
 }
 
