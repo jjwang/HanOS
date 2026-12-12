@@ -34,40 +34,36 @@
 #include <fs/vfs.h>
 #include <proc/syscall/syscall_internal.h>
 
-/* Copy a filled memory object back into a kernel buffer. */
+/* Compute a clock reading from the HPET-backed scheduler clock. This mirrors
+ * the former MISC server handler, but runs in the kernel so a clock read costs
+ * no IPC round-trip. */
 static int32_t clock_now(int64_t which, vfs_timespec_t * out)
 {
-    vfs_timespec_t ts = { 0 };
-
-    uint64_t now_sec = hpet_get_nanos() / 1000000000;
-    uint64_t now_ns = hpet_get_nanos();
-
-    time_t boot_time = cmos_boot_time();
+    uint64_t ns = hpet_get_nanos();
+    uint64_t sec = ns / 1000000000ULL;
+    uint64_t nsec = ns % 1000000000ULL;
 
     switch (which) {
     case CLOCK_REALTIME:
     case CLOCK_REALTIME_COARSE:
-        ts = (vfs_timespec_t) {
-        .tv_sec = now_sec + boot_time,.tv_nsec =
-                now_ns + boot_time * 1000000000};
+        sec += cmos_boot_time();
         break;
     case CLOCK_BOOTTIME:
     case CLOCK_MONOTONIC:
     case CLOCK_MONOTONIC_RAW:
     case CLOCK_MONOTONIC_COARSE:
-        ts = (vfs_timespec_t) {
-        .tv_sec = now_sec,.tv_nsec = now_ns};
         break;
     case CLOCK_PROCESS_CPUTIME_ID:
     case CLOCK_THREAD_CPUTIME_ID:
-        ts = (vfs_timespec_t) {
-        .tv_sec = 0,.tv_nsec = 0};
+        sec = 0;
+        nsec = 0;
         break;
     default:
         return -1;
     }
 
-    *out = ts;
+    out->tv_sec = (int64_t) sec;
+    out->tv_nsec = (int64_t) nsec;
     return 0;
 }
 
@@ -82,34 +78,12 @@ int32_t k_getclock(void *_, int64_t which, vfs_timespec_t * out)
         return -1;
     }
 
-    if (router_lookup(SVC_MISC) == NULL) {
-        cpu_set_errno(ENOSYS);
+    vfs_timespec_t ts;
+
+    if (clock_now(which, &ts) != 0) {
+        cpu_set_errno(EINVAL);
         return -1;
     }
-
-    ipc_msg_t req;
-    ipc_msg_t rep;
-
-    memset(&req, 0, sizeof(req));
-    req.tag = MISC_CLOCK_GETTIME;
-    req.words[0] = (uint64_t) which;
-
-    if (!router_forward(SVC_MISC, &req, &rep)) {
-        cpu_set_errno(ENOSYS);
-        return -1;
-    }
-
-    int64_t r = (int64_t) rep.words[0];
-
-    if (r < 0) {
-        cpu_set_errno((int32_t) (-r));
-        return -1;
-    }
-
-    vfs_timespec_t ts = {
-        .tv_sec = (int64_t) rep.words[1],
-        .tv_nsec = (int64_t) rep.words[2],
-    };
 
     if (copy_to_user(out, &ts, sizeof(ts)) != 0) {
         cpu_set_errno(EFAULT);
