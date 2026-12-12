@@ -2852,16 +2852,32 @@ static void draw_apple(uint32_t * desk, int rw, int cx, int cy, uint32_t col)
     chrome_circle(desk, rw, cx + 3, cy - 6, 2, col);
 }
 
-/* Draw the brand mark at the left of the bar: the Han character when the CJK
- * face is loaded, otherwise the apple mark. */
+/* Draw the brand mark at the left of the bar: a vermilion seal with the Han
+ * character reversed out in white. Falls back to the apple mark when the CJK
+ * face is not loaded. */
 static void draw_logo(uint32_t * desk, int rw, uint32_t col)
 {
-    if (g_cjk != NULL) {
-        chrome_text(desk, rw, 8, (MENUBAR_H - 16) / 2, 16, "\xe6\xb1\x89", col,
-                    0);
+    if (g_cjk == NULL) {
+        draw_apple(desk, rw, 16, MENUBAR_H / 2, col);
         return;
     }
-    draw_apple(desk, rw, 16, MENUBAR_H / 2, col);
+
+    int sz = 20;
+    int x0 = 16 - sz / 2;
+    int y0 = MENUBAR_H / 2 - sz / 2;
+
+    /* Darker edge frame, then the vermilion field. */
+    chrome_round_rect(desk, rw, x0, y0, sz, sz, 3, 0xFF8E241A);
+    chrome_round_rect(desk, rw, x0 + 1, y0 + 1, sz - 2, sz - 2, 2, 0xFFC0392B);
+
+    int px = 13;
+    int tx = x0 + (sz - px) / 2;
+    int ty = y0 + (sz - px) / 2 + 1;
+
+    /* Draw twice with a one pixel offset so the stroke reads bold like a
+     * carved seal rather than thin UI text. */
+    chrome_text(desk, rw, tx, ty, px, "\xe6\xb1\x89", 0xFFFFFFFF, 0);
+    chrome_text(desk, rw, tx + 1, ty, px, "\xe6\xb1\x89", 0xFFFFFFFF, 0);
 }
 
 static void draw_menubar(uint32_t * desk, int rw)
