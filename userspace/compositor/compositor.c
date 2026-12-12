@@ -31,10 +31,10 @@
 #define TITLE_RADIUS 8
 
 /* Bottom Dock: running apps by app_id. */
-#define DOCK_ICON 40
+#define DOCK_ICON 48
 #define DOCK_GAP 10
 #define DOCK_PAD 6
-#define DOCK_MAG 54
+#define DOCK_MAG 64
 #define DOCK_MAX_APPS 10
 
 static int g_desk_w = DESK_W;
@@ -2457,13 +2457,69 @@ static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
 {
     if (ic == NULL || ic->px == NULL || ic->w <= 0 || ic->h <= 0)
         return;
+    int iw = ic->w, ih = ic->h;
+
     for (int dy = 0; dy < sz; dy++)
         for (int dx = 0; dx < sz; dx++) {
-            int sx = dx * ic->w / sz, sy = dy * ic->h / sz;
-            uint32_t v = ic->px[sy * ic->w + sx];
+            /* Bilinear sample so a downscale keeps the icon shape smooth. */
+            float fx = ((float) dx + 0.5f) * (float) iw / (float) sz - 0.5f;
+            float fy = ((float) dy + 0.5f) * (float) ih / (float) sz - 0.5f;
+            int x0 = (int) fx, y0 = (int) fy;
+            float tx = fx - (float) x0, ty = fy - (float) y0;
 
-            if ((v >> 24) != 0)
-                chrome_blend(desk, rw, x + dx, y + dy, v);
+            if (x0 < 0) {
+                x0 = 0;
+                tx = 0;
+            }
+            if (y0 < 0) {
+                y0 = 0;
+                ty = 0;
+            }
+            if (x0 >= iw)
+                x0 = iw - 1;
+            if (y0 >= ih)
+                y0 = ih - 1;
+            int x1 = (x0 + 1 < iw) ? x0 + 1 : iw - 1;
+            int y1 = (y0 + 1 < ih) ? y0 + 1 : ih - 1;
+
+            uint32_t p00 = ic->px[y0 * iw + x0], p10 = ic->px[y0 * iw + x1];
+            uint32_t p01 = ic->px[y1 * iw + x0], p11 = ic->px[y1 * iw + x1];
+            float w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty);
+            float w01 = (1 - tx) * ty, w11 = tx * ty;
+            float ar = (float) (p00 >> 24) * w00 + (float) (p10 >> 24) * w10
+                + (float) (p01 >> 24) * w01 + (float) (p11 >> 24) * w11;
+            float rr = (float) ((p00 >> 16) & 0xff) * ((p00 >> 24) / 255.0f) * w00
+                + (float) ((p10 >> 16) & 0xff) * ((p10 >> 24) / 255.0f) * w10
+                + (float) ((p01 >> 16) & 0xff) * ((p01 >> 24) / 255.0f) * w01
+                + (float) ((p11 >> 16) & 0xff) * ((p11 >> 24) / 255.0f) * w11;
+            float gg = (float) ((p00 >> 8) & 0xff) * ((p00 >> 24) / 255.0f) * w00
+                + (float) ((p10 >> 8) & 0xff) * ((p10 >> 24) / 255.0f) * w10
+                + (float) ((p01 >> 8) & 0xff) * ((p01 >> 24) / 255.0f) * w01
+                + (float) ((p11 >> 8) & 0xff) * ((p11 >> 24) / 255.0f) * w11;
+            float bb = (float) (p00 & 0xff) * ((p00 >> 24) / 255.0f) * w00
+                + (float) (p10 & 0xff) * ((p10 >> 24) / 255.0f) * w10
+                + (float) (p01 & 0xff) * ((p01 >> 24) / 255.0f) * w01
+                + (float) (p11 & 0xff) * ((p11 >> 24) / 255.0f) * w11;
+
+            uint32_t A = (uint32_t) (ar + 0.5f), R, G, B;
+
+            if (A == 0)
+                continue;
+            if (A > 255)
+                A = 255;
+            float inv = 255.0f / ar;
+
+            R = (uint32_t) (rr * inv + 0.5f);
+            G = (uint32_t) (gg * inv + 0.5f);
+            B = (uint32_t) (bb * inv + 0.5f);
+            if (R > 255)
+                R = 255;
+            if (G > 255)
+                G = 255;
+            if (B > 255)
+                B = 255;
+            chrome_blend(desk, rw, x + dx, y + dy,
+                         (A << 24) | (R << 16) | (G << 8) | B);
         }
 }
 
