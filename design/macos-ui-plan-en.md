@@ -4,7 +4,7 @@
 
 ## Goal
 
-Build a macOS-style desktop on the in-house Wayland compositor: a top global menu bar, a bottom Dock, server-side window chrome (traffic lights), rounded corners, shadows, blur, and animation. Standard xdg clients (GTK, weston samples) open and are managed by this shell.
+Build a macOS-style desktop on the in-house Wayland compositor: a top global menu bar, a bottom Dock, server-side window chrome (traffic lights), rounded corners, shadows, blur, and animation. The look and layout follow macOS (Big Sur and later). Standard xdg clients (GTK, weston samples) open and are managed by this shell.
 
 ## Decisions
 
@@ -12,11 +12,21 @@ Build a macOS-style desktop on the in-house Wayland compositor: a top global men
 - Menus and the Dock use a blurred backdrop (software blur).
 - Decode PNG with libpng; zlib and libpng are in the ports set. Ship an icon set.
 - Targets both the project clients and standard xdg clients.
+- Match macOS proportions, spacing, corner radii, colours and translucency.
+
+## Style — close macOS fidelity
+
+- Top menu bar 24-28 px, translucent; the focused app's name and menu on the left, a clock on the right.
+- Dock rounded and translucent at the bottom centre; icons 48-64 px with a small running dot under each; hover magnification and a launch bounce.
+- Title bars stay tight with traffic lights on the left; the close/minimize/zoom glyphs appear on hover.
+- Window corner radius 8-10 px; shadows soft and low.
+- Translucent, blurred backdrops for the menu bar, the Dock and menus (software blur in Phase 4).
+- Latin UI uses Inter; the terminal grid uses JetBrains Mono.
 
 ## Status
 
 - Phase 0, Phase 1 done.
-- Phase 2 done: the Dock lists running apps, draws real PNG icons and running dots, magnifies on hover, focuses/minimizes/restores on click, and minimizes a window into the Dock. Launching a new app from the Dock needs an app list (pending).
+- Phase 2 done: the Dock lists running apps, draws real PNG icons and running dots, magnifies on hover, focuses/minimizes/restores on click, and minimizes a window into the Dock. Icons render at 128 px with antialiasing and scale bilinearly. Launching a new app from the Dock needs an app list (pending).
 - Phase 3, Phase 4, Phase 5 pending.
 
 ## Phase 0 — Protocol completeness (done)
@@ -57,6 +67,15 @@ Build a macOS-style desktop on the in-house Wayland compositor: a top global men
 - Tween window open/close, minimize (scale into the Dock), Dock magnify and menu fade by reusing the frame loop with easing curves.
 - Bounce a Dock tile on launch; smooth window move and resize.
 - Keyboard with Super as Cmd: Super+Tab app switcher; Super+Q quit, Super+W close; optional Exposé and hot corners.
+
+## Testing
+
+- Automated end-to-end runs `scripts/wl-test.sh` in QEMU: it boots the image, logs in as root, runs `wltest` (two xdg windows via `wlclient`), `wlsub` and `wlpop`, drives the pointer and keys through the QEMU monitor, and screenshots the framebuffer.
+- Assert on the client and compositor serial markers (`wlc: A/B frame`, `wlpop: done`, `compositor: ...`, `dock ...`), the window pixel counts parsed from the screenshot, and the absence of kernel `Page Fault`/`panic`.
+- Pointer and key input use the QEMU monitor (`mouse_move`, `mouse_button`, `sendkey`); screenshots use `screendump` and are parsed as PPM.
+- Per phase: Phase 1 clicks the traffic lights and drags/resizes; Phase 2 hovers and clicks Dock tiles and checks the icon; Phase 3 runs a client that speaks `hanos_appmenu` and checks the returned ids; Phase 4 compares the pixel variance of a panel region before and after blur; Phase 5 sends Super+Tab/Q/W and checks focus and close.
+- Real hardware runs the GPU window layer (gen7.5/8/9) and cannot inject input automatically; test by hand, read the serial log, and flash `release/hdd.img`.
+- The framebuffer path (no Intel GPU, and QEMU) runs the same compositor; a series of `screendump` frames over time detects flicker.
 
 ## Risks and dependencies
 

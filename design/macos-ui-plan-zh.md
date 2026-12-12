@@ -4,7 +4,7 @@
 
 ## 目标
 
-在自研 Wayland 合成器上做 macOS 风格桌面：顶部全局菜单栏、底部 Dock、服务端窗口装饰（红绿灯）、圆角、投影、毛玻璃、动画。标准 xdg 客户端（GTK、weston 示例）能开窗并被这套外壳管理。
+在自研 Wayland 合成器上做 macOS 风格桌面：顶部全局菜单栏、底部 Dock、服务端窗口装饰（红绿灯）、圆角、投影、毛玻璃、动画。外观与布局对齐 macOS（Big Sur 及以后）。标准 xdg 客户端（GTK、weston 示例）能开窗并被这套外壳管理。
 
 ## 决定
 
@@ -12,16 +12,26 @@
 - 菜单与 Dock 用毛玻璃背景（软件模糊）。
 - 用 libpng 解码 PNG；ports 已含 zlib 与 libpng。附带图标集。
 - 同时面向本项目客户端与标准 xdg 客户端。
+- 对齐 macOS 的比例、间距、圆角、配色与半透明。
+
+## 风格 —— 高保真 macOS
+
+- 顶栏 24–28px，半透明；左侧聚焦应用名与其菜单，右侧时钟。
+- Dock 圆角、半透明，位于底部中央；图标 48–64px，每个下方小运行点；悬停放大、启动弹跳。
+- 标题栏紧凑，红绿灯在左；悬停显示关闭/最小化/缩放图形。
+- 窗口圆角 8–10px；投影轻且低。
+- 菜单栏、Dock、菜单用半透明毛玻璃背景（阶段 4 软件模糊）。
+- 拉丁界面用 Inter，终端网格用 JetBrains Mono。
 
 ## 状态
 
 - 阶段 0、阶段 1 已完成。
-- 阶段 2 已完成：Dock 列运行中应用，绘真 PNG 图标与运行点，悬停放大，点击聚焦/最小化/还原，最小化收进 Dock。从 Dock 启动新应用需要应用清单（待做）。
+- 阶段 2 已完成：Dock 列运行中应用，绘真 PNG 图标与运行点，悬停放大，点击聚焦/最小化/还原，最小化收进 Dock。图标 128px 抗锯齿、双线性缩放。从 Dock 启动新应用需要应用清单（待做）。
 - 阶段 3、阶段 4、阶段 5 待做。
 
 ## 阶段 0 —— 协议补齐（已完成）
 
-- 完整实现 `xdg_popup`（弹出、菜单、右键菜单）与真正的 `xdg_positioner` 定位。
+- 补齐 `xdg_popup`（弹出、菜单、右键菜单）与真正的 `xdg_positioner` 定位。
 - 新增 `wl_subcompositor` / `wl_subsurface`（工具包依赖子表面）。
 - 新增 `zxdg_decoration_manager_v1`（服务端装饰）。
 - 可选 `wp_viewporter`。
@@ -57,6 +67,15 @@
 - 复用帧循环加缓动，补间开/关窗、最小化（缩进 Dock）、Dock 放大、菜单淡入。
 - Dock 图标启动时弹跳；移动与缩放顺滑。
 - 用 Super 充当 Cmd：Super+Tab 切换应用；Super+Q 退出、Super+W 关窗；可选 Exposé 与热角。
+
+## 测试
+
+- 自动端到端在 QEMU 跑 `scripts/wl-test.sh`：启动镜像、root 登录、跑 `wltest`（`wlclient` 两窗）、`wlsub`、`wlpop`，经 QEMU monitor 注入指针与按键，并截帧。
+- 断言客户端与合成器串口标记（`wlc: A/B frame`、`wlpop: done`、`compositor: ...`、`dock ...`）、截图里的窗口像素计数、内核无 `Page Fault`/`panic`。
+- 指针与按键走 QEMU monitor（`mouse_move`、`mouse_button`、`sendkey`）；截图走 `screendump`，按 PPM 解析。
+- 分阶段：阶段 1 点红绿灯、拖拽与缩放；阶段 2 悬停并点 Dock 图标、查图标；阶段 3 跑说 `hanos_appmenu` 的客户端、查回发 id；阶段 4 比面板区域像素方差；阶段 5 发 Super+Tab/Q/W，查焦点与关窗。
+- 真机走 GPU 窗口层（gen7.5/8/9），输入靠手测；读串口日志、刷 `release/hdd.img`。
+- framebuffer 路径（无 Intel GPU 与 QEMU）跑同一合成器；多次 `screendump` 逐帧比对查闪烁。
 
 ## 风险与依赖
 
