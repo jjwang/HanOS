@@ -281,6 +281,7 @@ static void surface_free(struct wl_resource *r)
         close(s->fd);
     free(s);
     g_dirty = true;
+    comp_log("comp: free nsurf=%d focus=%d\n", g_nsurf, g_focus ? 1 : 0);
 }
 
 static void surface_raise(struct surface *s)
@@ -2723,7 +2724,10 @@ static void menu_add_item(struct wl_client *c, struct wl_resource *r,
 static void menu_commit(struct wl_client *c, struct wl_resource *r)
 {
     (void) c;
-    (void) r;
+    struct surface *s = wl_resource_get_user_data(r);
+
+    comp_log("comp: appmenu menus=%d nsurf=%d\n", s ? s->menu_count : -1,
+             g_nsurf);
     g_open_menu = -1;
     g_dirty = true;
 }
@@ -2852,15 +2856,68 @@ static void draw_apple(uint32_t * desk, int rw, int cx, int cy, uint32_t col)
     chrome_circle(desk, rw, cx + 3, cy - 6, 2, col);
 }
 
-/* Draw the brand mark at the left of the bar: a vermilion seal with the Han
- * character reversed out in white. Falls back to the apple mark when the CJK
- * face is not loaded. */
+/* A tapered, antialiased brush stroke: a capsule of radius r0..r1 along the
+ * segment. Coverage is analytic so a seal carved at 16 px stays smooth. */
+static void brush_seg(uint32_t * desk, int rw, float x0, float y0, float x1,
+                      float y1, float r0, float r1, uint32_t col)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float l2 = dx * dx + dy * dy;
+    float rm = r0 > r1 ? r0 : r1;
+    float lx = x0 < x1 ? x0 : x1, hx = x0 > x1 ? x0 : x1;
+    float ly = y0 < y1 ? y0 : y1, hy = y0 > y1 ? y0 : y1;
+    int minx = (int) (lx - rm - 1), maxx = (int) (hx + rm + 1);
+    int miny = (int) (ly - rm - 1), maxy = (int) (hy + rm + 1);
+
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float t = 0.0f;
+
+            if (l2 > 0.0f) {
+                t = ((px - x0) * dx + (py - y0) * dy) / l2;
+                t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            }
+            float ex = px - (x0 + t * dx), ey = py - (y0 + t * dy);
+            float q = ex * ex + ey * ey;
+            float d = q <= 0.0f ? 0.0f : aa_sqrt(q);
+            float r = r0 + (r1 - r0) * t;
+            float cov = r + 0.5f - d;
+
+            if (cov <= 0.0f)
+                continue;
+            if (cov > 1.0f)
+                cov = 1.0f;
+            chrome_blend(desk, rw, x, y,
+                         (((uint32_t) (cov * 255)) << 24) | (col & 0xFFFFFF));
+        }
+    }
+}
+
+/* The Han character drawn as calligraphy: a flowing water radical on the left,
+ * then the crossed strokes on the right. Tapered ends read like a brush. */
+static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
+{
+    /* Water radical: two drops and an upward flick. */
+    brush_seg(desk, rw, ox + 4.0f, oy + 3.0f, ox + 5.0f, oy + 4.8f, 1.2f, 0.6f,
+              col);
+    brush_seg(desk, rw, ox + 4.2f, oy + 6.6f, ox + 5.1f, oy + 7.9f, 1.0f, 0.5f,
+              col);
+    brush_seg(desk, rw, ox + 2.7f, oy + 12.4f, ox + 6.9f, oy + 9.8f, 1.2f, 0.5f,
+              col);
+    /* The crossed strokes: a long left sweep, then a heavier right sweep. */
+    brush_seg(desk, rw, ox + 11.0f, oy + 2.9f, ox + 9.2f, oy + 8.6f, 1.2f, 0.9f,
+              col);
+    brush_seg(desk, rw, ox + 9.2f, oy + 8.6f, ox + 7.1f, oy + 13.8f, 0.9f, 0.4f,
+              col);
+    brush_seg(desk, rw, ox + 7.4f, oy + 7.8f, ox + 14.6f, oy + 13.6f, 0.8f,
+              1.3f, col);
+}
+
+/* Draw the brand mark: a vermilion seal with the Han character reversed out. */
 static void draw_logo(uint32_t * desk, int rw, uint32_t col)
 {
-    if (g_cjk == NULL) {
-        draw_apple(desk, rw, 16, MENUBAR_H / 2, col);
-        return;
-    }
+    (void) col;
 
     int sz = 20;
     int x0 = 16 - sz / 2;
@@ -2870,14 +2927,7 @@ static void draw_logo(uint32_t * desk, int rw, uint32_t col)
     chrome_round_rect(desk, rw, x0, y0, sz, sz, 3, 0xFF8E241A);
     chrome_round_rect(desk, rw, x0 + 1, y0 + 1, sz - 2, sz - 2, 2, 0xFFC0392B);
 
-    int px = 13;
-    int tx = x0 + (sz - px) / 2;
-    int ty = y0 + (sz - px) / 2 + 1;
-
-    /* Draw twice with a one pixel offset so the stroke reads bold like a
-     * carved seal rather than thin UI text. */
-    chrome_text(desk, rw, tx, ty, px, "\xe6\xb1\x89", 0xFFFFFFFF, 0);
-    chrome_text(desk, rw, tx + 1, ty, px, "\xe6\xb1\x89", 0xFFFFFFFF, 0);
+    draw_han(desk, rw, x0 + 2, y0 + 1, 0xFFFFFFFF);
 }
 
 static void draw_menubar(uint32_t * desk, int rw)
