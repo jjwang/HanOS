@@ -226,6 +226,12 @@ static void surface_remove(struct surface *s)
         g_resize = NULL;
     if (g_hover == s)
         g_hover = NULL;
+    /* A closing client must not leave its app menu or an open dropdown on the
+     * bar. Reset the menu state and redraw so the bar drops to the no-app
+     * text. */
+    g_open_menu = -1;
+    g_menu_open = false;
+    g_dirty = true;
 }
 
 static void surface_free(struct wl_resource *r)
@@ -2784,7 +2790,7 @@ static bool menubar_press(int32_t x, int32_t y)
     int mx = 8, my = MENUBAR_H, mw = 210, ih = 26;
 
     if (y < MENUBAR_H) {
-        if (x < 30) {
+        if (x < 30 || (f == NULL && x < 130)) {
             g_menu_open = !g_menu_open;
             g_open_menu = -1;
             g_dirty = true;
@@ -2846,6 +2852,18 @@ static void draw_apple(uint32_t * desk, int rw, int cx, int cy, uint32_t col)
     chrome_circle(desk, rw, cx + 3, cy - 6, 2, col);
 }
 
+/* Draw the brand mark at the left of the bar: the Han character when the CJK
+ * face is loaded, otherwise the apple mark. */
+static void draw_logo(uint32_t * desk, int rw, uint32_t col)
+{
+    if (g_cjk != NULL) {
+        chrome_text(desk, rw, 8, (MENUBAR_H - 16) / 2, 16, "\xe6\xb1\x89", col,
+                    0);
+        return;
+    }
+    draw_apple(desk, rw, 16, MENUBAR_H / 2, col);
+}
+
 static void draw_menubar(uint32_t * desk, int rw)
 {
     for (int y = 0; y < MENUBAR_H; y++)
@@ -2857,12 +2875,12 @@ static void draw_menubar(uint32_t * desk, int rw)
     uint32_t ink = 0xFF1C1C20;
     struct surface *f = g_focus;
 
-    draw_apple(desk, rw, 16, MENUBAR_H / 2, ink);
+    draw_logo(desk, rw, ink);
 
     const char *name =
         f ? (f->menu_title[0] ? f->menu_title
              : (f->app_id[0] ? f->app_id : (f->title[0] ? f->title : "App")))
-        : "HanOS";
+        : "Start Menu";
     int ytext = (MENUBAR_H - 14) / 2;
     int pen = 32 + chrome_text(desk, rw, 32, ytext, 14, name, ink, 300);
 
