@@ -18,6 +18,7 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #include <bootinfo.h>
 #include <protocol.h>
@@ -35,6 +36,8 @@
 #ifdef CONSOLE_FT
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MODULE_H
+#include FT_SYSTEM_H
 #endif
 
 
@@ -50,6 +53,120 @@ static uint64_t g_mono_sz;
 static uint8_t *cjk_buf;
 static uint64_t cjk_buf_sz;
 static bool cft_ok;
+
+#define FTM_TAIL  8
+#define FTM_MAGIC 0xF7A11BE5u
+static uint64_t ftm_corrupt;
+
+/* Every FT allocation carries a head magic and a tail magic and is linked into
+ * a live list. A periodic scan checks every live block, so a long-lived block
+ * (the glyph loader) clobbered by a neighbour overflow is reported with its
+ * size, not just blocks freed later. */
+struct ftblk {
+    uint32_t magic;
+    uint32_t t;
+    struct ftblk *next;
+    struct ftblk *prev;
+};
+
+static struct ftblk *ft_live;
+static uint64_t ft_allocs;
+
+static uint64_t ft_tail(uint8_t *data, uint32_t t)
+{
+    uint64_t v;
+
+    memcpy(&v, data + t, 8);
+    return v;
+}
+
+static void ft_scan(void)
+{
+    for (struct ftblk *b = ft_live; b != NULL; b = b->next) {
+        uint8_t *data = (uint8_t *) (b + 1);
+        uint64_t tail = ft_tail(data, b->t);
+
+        if (b->magic != FTM_MAGIC || tail != 0x5a5a5a5a5a5a5a5au) {
+            if (ftm_corrupt < 40) {
+                ftm_corrupt++;
+                clog("console: FT LIVE CORRUPT t=%u head=%d tail=%d\n",
+                     b->t, b->magic != FTM_MAGIC,
+                     tail != 0x5a5a5a5a5a5a5a5au);
+            }
+        }
+    }
+}
+
+static void *ftm_alloc(FT_Memory mem, long size)
+{
+    (void) mem;
+    if (size <= 0)
+        size = 1;
+    long t = (size + 7) & ~7L;
+    struct ftblk *b = malloc(sizeof(*b) + (size_t) t + FTM_TAIL);
+
+    if (b == NULL)
+        return NULL;
+    b->magic = FTM_MAGIC;
+    b->t = (uint32_t) t;
+    uint8_t *data = (uint8_t *) (b + 1);
+    uint64_t tm = 0x5a5a5a5a5a5a5a5au;
+
+    memcpy(data + t, &tm, 8);
+    b->prev = NULL;
+    b->next = ft_live;
+    if (ft_live != NULL)
+        ft_live->prev = b;
+    ft_live = b;
+    if ((++ft_allocs % 1024) == 0)
+        ft_scan();
+    return data;
+}
+
+static void ftm_free(FT_Memory mem, void *block)
+{
+    (void) mem;
+    if (block == NULL)
+        return;
+    struct ftblk *b = (struct ftblk *) block - 1;
+
+    if (b->magic != FTM_MAGIC) {
+        if (ftm_corrupt < 40) {
+            ftm_corrupt++;
+            clog("console: FT free bad header\n");
+        }
+        return;
+    }
+    uint8_t *data = (uint8_t *) block;
+
+    if (ft_tail(data, b->t) != 0x5a5a5a5a5a5a5a5au && ftm_corrupt < 40) {
+        ftm_corrupt++;
+        clog("console: FT free tail corrupt t=%u\n", b->t);
+    }
+    if (b->prev != NULL)
+        b->prev->next = b->next;
+    else
+        ft_live = b->next;
+    if (b->next != NULL)
+        b->next->prev = b->prev;
+    b->magic = 0;
+    free(b);
+}
+
+static void *ftm_realloc(FT_Memory mem, long cur, long nw, void *block)
+{
+    void *p = ftm_alloc(mem, nw);
+
+    if (p == NULL)
+        return NULL;
+    if (block != NULL) {
+        long n = cur < nw ? cur : nw;
+
+        memcpy(p, block, (size_t) n);
+        ftm_free(mem, block);
+    }
+    return p;
+}
 
 static uint8_t *load_file(const char *path, uint64_t * out)
 {
@@ -97,10 +214,19 @@ static void ft_ensure(void)
 {
     if (!ft_inited) {
         ft_inited = true;
-        if (FT_Init_FreeType(&cft) != 0) {
-            clog("console: FT_Init failed\n");
-            return;
+        static struct FT_MemoryRec_ ftmem = { NULL, ftm_alloc, ftm_free,
+            ftm_realloc };
+
+        if (FT_New_Library(&ftmem, &cft) != 0 || cft == NULL) {
+            cft = NULL;
+            clog("console: FT_New_Library failed\n");
+        } else {
+            FT_Add_Default_Modules(cft);
         }
+    }
+    if (cft == NULL) {
+        cft_ok = false;
+        return;
     }
     if (f_mono == NULL) {
         /* Use the kernel-mapped font for an instant first frame; fall back to
@@ -383,9 +509,8 @@ static void draw_glyph_ft(uint32_t x, uint32_t y, uint32_t pixw, uint32_t cp,
         return;
     FT_GlyphSlot g = f->glyph;
 
-    /* A corrupt glyph (for example a font read while /data dropped) can have an
-     * outline with points == NULL but n_points > 0; rasterising it faults in
-     * FreeType. Skip such a glyph instead of crashing the console. */
+    /* A corrupt glyph can carry an outline with points == NULL but n_points
+     * > 0; rasterising it faults. Skip it. */
     if (g->format == FT_GLYPH_FORMAT_OUTLINE) {
         if (g->outline.n_points > 0 && g->outline.points == NULL)
             return;
