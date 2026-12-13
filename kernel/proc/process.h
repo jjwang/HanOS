@@ -302,9 +302,6 @@ typedef struct process {
 /* Look a process up in the global process table by pid, or NULL if not found. */
 process_t *process_lookup(pid_t pid);
 
-/* Report whether a pid is still alive (present and not dead). */
-bool process_pid_alive(pid_t pid);
-
 /* Create a thread sharing tp's address space. frame is tp's syscall frame. */
 process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
                          uint64_t tls, int32_t * ctid, void *frame);
