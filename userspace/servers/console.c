@@ -920,6 +920,9 @@ static void feed_msg(sys_ipc_msg_t * m)
 /* Desktop status bar: version, wall clock and the rain source. */
 static void draw_status(void)
 {
+    if (console_desktop && !gen9)
+        return;
+
     struct utsname u;
     struct timespec ts;
     char buf[96];
@@ -1083,7 +1086,7 @@ static bool gpu_console_surface(const bootinfo_t *bi)
 
     /* The terminal grid fills the middle four fifths; the margins show the
      * background. */
-    if (console_desktop) {
+    if (console_desktop && gen9) {
         cols = fb_w / FONT_W;
         rows = (fb_h - STATUS_H) / FONT_H;
         if (rows > ROW_MAX)

@@ -1101,9 +1101,26 @@ static bool msc_bot_once(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
 }
 
 /* Retry a command after the BOT error recovery. */
+/* The mass-storage port still reports a connection. A pulled stick drops
+ * CCS, which lets a read fail at once instead of cycling reset/power-cycle
+ * recovery (that made a removed disk look like a hang). */
+static bool msc_port_connected(void)
+{
+    if (msc.port == 0)
+        return false;
+    return (mmio_rd(op_base + OP_PORTSC(msc.port)) & PORTSC_CCS) != 0;
+}
+
 static bool msc_bot(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
                     bool in)
 {
+    if (!msc_port_connected()) {
+        if (msc.ready)
+            klogw("USB: mass storage gone (port %u)\n", (uint32_t) msc.port);
+        msc.ready = false;
+        return false;
+    }
+
     for (int32_t attempt = 0; attempt < 4; attempt++) {
         if (msc_bot_once(cb, cb_len, data_len, in))
             return true;
@@ -1111,6 +1128,11 @@ static bool msc_bot(const uint8_t * cb, uint8_t cb_len, uint32_t data_len,
         klogw("USB: msc op %02x len %u attempt %ld failed csw %02x%02x st %u\n",
               cb[0], data_len, (int64_t) attempt, msc.csw[0], msc.csw[1],
               msc.csw[12]);
+        if (!msc_port_connected()) {
+            klogw("USB: mass storage gone (port %u)\n", (uint32_t) msc.port);
+            msc.ready = false;
+            return false;
+        }
         if (attempt < 2)
             msc_recover_lite();
         else

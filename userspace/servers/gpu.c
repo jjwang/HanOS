@@ -441,10 +441,15 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     }
     layer_tex_build(&desktop_tex, desktop_period_rows, screen_rows);
 
-    cols = (width / 8) * 4 / 5;
-    rows = (height / 15) * 4 / 5;
-    desktop_spr_w = cols * 8;
-    desktop_spr_h = rows * 15 + 20;
+    if (gpu_pci.gen9) {
+        cols = (width / 8) * 4 / 5;
+        rows = (height / 15) * 4 / 5;
+        desktop_spr_w = cols * 8;
+        desktop_spr_h = rows * 15 + 20;
+    } else {
+        desktop_spr_w = width;
+        desktop_spr_h = height;
+    }
     if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite)) {
         kloge("gpu: console sprite allocation failed\n");
         return false;
@@ -509,7 +514,7 @@ static bool gpu_desktop_commit(void)
         gfx_outd(&gpu_pci, PLANE_BUF_CFG_2A,
                  PLANE_BUF_END(511) | PLANE_BUF_START(478));
     } else {
-        uint32_t wm = HSW_WM0_PRIMARY(0x1ff) | HSW_WM0_SPRITE(0x3f)
+        uint32_t wm = HSW_WM0_PRIMARY(0) | HSW_WM0_SPRITE(0x3f)
             | HSW_WM0_CURSOR(0x3f);
 
         gfx_outd(&gpu_pci, HSW_WM0_PIPE_A, wm);
@@ -544,9 +549,15 @@ static bool gpu_desktop_commit(void)
     gfx_outd(&gpu_pci, primary_stride,
              gpu_pci.gen9 ? desktop_tex.stride / 64 : desktop_tex.stride);
     gfx_outd(&gpu_pci, primary_offset, desktop_scroll << 16);
-    gfx_outd(&gpu_pci, primary_ctl,
-             PLANE_CTL_ENABLE | plane_format | PLANE_CTL_TILED_LINEAR);
-    gfx_outd(&gpu_pci, primary_surf, (uint32_t)desktop_tex.obj.gfx_addr);
+    if (gpu_pci.gen9) {
+        gfx_outd(&gpu_pci, primary_ctl,
+                 PLANE_CTL_ENABLE | plane_format | PLANE_CTL_TILED_LINEAR);
+        gfx_outd(&gpu_pci, primary_surf, (uint32_t)desktop_tex.obj.gfx_addr);
+    } else {
+        gfx_outd(&gpu_pci, primary_ctl, 0);
+        (void) primary_surf;
+        (void) plane_format;
+    }
 
     gfx_outd(&gpu_pci, sprite_ctl, 0);
     if (gpu_pci.gen9)
