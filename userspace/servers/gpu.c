@@ -218,9 +218,10 @@ bool gfx_alloc(gfx_mem_manager_t *mgr, gfx_gtt_t *gtt, gfx_object_t *obj,
     return true;
 }
 
-static bool gpu_fb_alloc(uint32_t width, uint32_t height, gfx_fb_t *out)
+static bool gpu_fb_alloc_align(uint32_t width, uint32_t height,
+                               uint64_t align, gfx_fb_t *out)
 {
-    uint64_t stride = (width * 4 + 63) & ~63ULL;
+    uint64_t stride = (width * 4 + align - 1) & ~(align - 1);
 
     memset(out, 0, sizeof(*out));
     if (!gfx_alloc(&gpu_mgr, &gpu_gtt, &out->obj, stride * height, 64))
@@ -233,6 +234,11 @@ static bool gpu_fb_alloc(uint32_t width, uint32_t height, gfx_fb_t *out)
     memset((void *)out->obj.cpu_addr, 0, (uint64_t)out->stride * out->height);
     gpu_flush((const void *)out->obj.cpu_addr, (uint64_t)out->stride * out->height);
     return true;
+}
+
+static bool gpu_fb_alloc(uint32_t width, uint32_t height, gfx_fb_t *out)
+{
+    return gpu_fb_alloc_align(width, height, 64, out);
 }
 
 bool gfx_fb_alloc(uint32_t width, uint32_t height, gfx_fb_t *out_fb)
@@ -416,6 +422,90 @@ static uint32_t desktop_pos_x;
 static uint32_t desktop_pos_y;
 static bool desktop_prepared;
 
+/* Per-scanout damage. Every rect handed to the compose is added to all three
+ * buffers; each buffer applies and clears its own list when it is composed, so
+ * a change reaches a buffer whatever turn it holds in the triple-buffer
+ * rotation. Over-damage only costs time; it never leaves a stale pixel. */
+#define DMG_MAX 12
+struct dmg_rect {
+    int16_t x0, y0, x1, y1;
+};
+static struct dmg_rect dmg[3][DMG_MAX];
+static int dmg_n[3];
+
+static void dmg_add(int x0, int y0, int x1, int y1)
+{
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > (int) desktop_spr_w)
+        x1 = (int) desktop_spr_w;
+    if (y1 > (int) desktop_spr_h)
+        y1 = (int) desktop_spr_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    for (int b = 0; b < 3; b++) {
+        int n = dmg_n[b];
+        bool covered = false;
+
+        for (int i = 0; i < n && !covered; i++) {
+            struct dmg_rect *r = &dmg[b][i];
+
+            if (r->x0 <= x0 && r->y0 <= y0 && r->x1 >= x1 && r->y1 >= y1)
+                covered = true;
+            else if (x0 <= r->x0 && y0 <= r->y0 && x1 >= r->x1
+                     && y1 >= r->y1) {
+                r->x0 = x0;
+                r->y0 = y0;
+                r->x1 = x1;
+                r->y1 = y1;
+                covered = true;
+            }
+        }
+        if (covered)
+            continue;
+        if (n < DMG_MAX) {
+            dmg[b][n].x0 = (int16_t) x0;
+            dmg[b][n].y0 = (int16_t) y0;
+            dmg[b][n].x1 = (int16_t) x1;
+            dmg[b][n].y1 = (int16_t) y1;
+            dmg_n[b] = n + 1;
+        } else {
+            /* Coalesce to one bounding box rather than overflow. */
+            int ax0 = x0, ay0 = y0, ax1 = x1, ay1 = y1;
+
+            for (int i = 0; i < n; i++) {
+                if (dmg[b][i].x0 < ax0)
+                    ax0 = dmg[b][i].x0;
+                if (dmg[b][i].y0 < ay0)
+                    ay0 = dmg[b][i].y0;
+                if (dmg[b][i].x1 > ax1)
+                    ax1 = dmg[b][i].x1;
+                if (dmg[b][i].y1 > ay1)
+                    ay1 = dmg[b][i].y1;
+            }
+            dmg[b][0].x0 = (int16_t) ax0;
+            dmg[b][0].y0 = (int16_t) ay0;
+            dmg[b][0].x1 = (int16_t) ax1;
+            dmg[b][0].y1 = (int16_t) ay1;
+            dmg_n[b] = 1;
+        }
+    }
+}
+
+/* Mark the whole sprite for all buffers, replacing any finer damage. */
+static void dmg_full(void)
+{
+    for (int b = 0; b < 3; b++) {
+        dmg[b][0].x0 = 0;
+        dmg[b][0].y0 = 0;
+        dmg[b][0].x1 = (int16_t) desktop_spr_w;
+        dmg[b][0].y1 = (int16_t) desktop_spr_h;
+        dmg_n[b] = 1;
+    }
+}
+
 /* Allocate and bake every surface before the mode set touches the pipe. The
  * firmware frame stays visible while the 21 MB texture is built instead of
  * leaving a blank native frame on screen. */
@@ -423,8 +513,6 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
 {
     uint32_t screen_rows;
     uint32_t tex_h;
-    uint32_t cols;
-    uint32_t rows;
 
     if (desktop_prepared)
         return true;
@@ -441,16 +529,13 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     }
     layer_tex_build(&desktop_tex, desktop_period_rows, screen_rows);
 
-    if (gpu_pci.gen9) {
-        cols = (width / 8) * 4 / 5;
-        rows = (height / 15) * 4 / 5;
-        desktop_spr_w = cols * 8;
-        desktop_spr_h = rows * 15 + 20;
-    } else {
-        desktop_spr_w = width;
-        desktop_spr_h = height;
-    }
-    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &desktop_sprite)) {
+    /* Full-width desktop on every generation: the chrome scan-out sprite
+     * covers the whole screen and the rain primary shows through the bars and
+     * the terminal's translucent background on Gen9. */
+    desktop_spr_w = width;
+    desktop_spr_h = height;
+    if (!gpu_fb_alloc_align(desktop_spr_w, desktop_spr_h, 256,
+                           &desktop_sprite)) {
         kloge("gpu: console sprite allocation failed\n");
         return false;
     }
@@ -459,7 +544,8 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     /* Allocate the console background early, before the optional buffers, so
      * it always gets GPU address space. Without it the desktop must not take
      * the display, or the terminal would be hidden. */
-    if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &console_bg))
+    if (!gpu_fb_alloc_align(desktop_spr_w, desktop_spr_h, 256,
+                           &console_bg))
         kloge("gpu: console background allocation failed\n");
     else
         gpu_flush((const void *)console_bg.obj.cpu_addr,
@@ -470,7 +556,8 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
      * scan-out buffer does not fit the compositor falls back to the single
      * buffered path below. */
     for (int i = 0; i < 3; i++) {
-        if (!gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &spr_buf[i])) {
+        if (!gpu_fb_alloc_align(desktop_spr_w, desktop_spr_h, 256,
+                               &spr_buf[i])) {
             kloge("gpu: scan-out buffer %d allocation failed\n", i);
             return false;
         }
@@ -484,6 +571,26 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     desktop_pos_y = (height - desktop_spr_h) / 2;
     desktop_prepared = true;
     return true;
+}
+
+/* Seed the console surface before its first compose. Gen9 fills the full-width
+ * sprite uniformly and the light terminal background then flashes the screen,
+ * so only the centred four-fifths terminal box carries the premultiplied white
+ * the console draws; the margins stay transparent and show the rain. The cell
+ * size matches console.c: 8x15. */
+static void seed_terminal_box(gfx_fb_t *fb)
+{
+    uint32_t cols = (fb->width / 8) * 4 / 5;
+    uint32_t rows = (fb->height / 15) * 4 / 5;
+    uint32_t bw = cols * 8;
+    uint32_t bh = rows * 15;
+    uint32_t bx = (fb->width - bw) / 2;
+    uint32_t by = (fb->height - bh) / 2;
+
+    memset((void *) fb->obj.cpu_addr, 0, (size_t) fb->stride * fb->height);
+    for (uint32_t y = by; y < by + bh && y < fb->height; y++)
+        memset((uint8_t *) fb->obj.cpu_addr + (uint64_t) y * fb->stride
+               + (uint64_t) bx * 4, 0xcc, (size_t) bw * 4);
 }
 
 static bool gpu_desktop_commit(void)
@@ -502,7 +609,7 @@ static bool gpu_desktop_commit(void)
      * main loop retries) and leave the firmware/kernel framebuffer in place
      * until it fits. */
     if (console_bg.mem_handle <= 0)
-        gpu_fb_alloc(desktop_spr_w, desktop_spr_h, &console_bg);
+        gpu_fb_alloc_align(desktop_spr_w, desktop_spr_h, 256, &console_bg);
     if (console_bg.mem_handle <= 0)
         return false;
 
@@ -587,20 +694,29 @@ static bool gpu_desktop_commit(void)
 
     desktop_active = true;
 
-    /* Seed the console area with the terminal background so the first scanned
-     * frame is the rain plus the white terminal together, instead of the rain
-     * alone (sprite transparent) until the console draws its first frame. On
-     * Gen9 the terminal is premultiplied translucent (BG_ALPHA 0xCC), so seed
-     * that rather than opaque white; the fourth byte is the alpha. */
-    uint8_t seed = gpu_pci.gen9 ? 0xcc : 0xff;
+    /* Every buffer needs a full first compose after the mode set. */
+    dmg_full();
+    desktop_dirty = true;
 
-    if (console_bg.obj.cpu_addr != NULL)
-        memset((void *)console_bg.obj.cpu_addr, seed,
-               (size_t) console_bg.stride * console_bg.height);
-    for (int i = 0; i < 3; i++)
-        if (spr_buf[i].obj.cpu_addr != NULL)
-            memset((void *)spr_buf[i].obj.cpu_addr, seed,
-                   (size_t) spr_buf[i].stride * spr_buf[i].height);
+    /* Gen8 opaque sprite: white matches the terminal background so the first
+     * scanned frame is seamless. Gen9 seeds only the terminal box and keeps
+     * the margins transparent, so the rain shows around it with no full-screen
+     * flash and the terminal area is up before the console's first frame. */
+    if (gpu_pci.gen9) {
+        if (console_bg.obj.cpu_addr != NULL)
+            seed_terminal_box(&console_bg);
+        for (int i = 0; i < 3; i++)
+            if (spr_buf[i].obj.cpu_addr != NULL)
+                seed_terminal_box(&spr_buf[i]);
+    } else {
+        if (console_bg.obj.cpu_addr != NULL)
+            memset((void *) console_bg.obj.cpu_addr, 0xff,
+                   (size_t) console_bg.stride * console_bg.height);
+        for (int i = 0; i < 3; i++)
+            if (spr_buf[i].obj.cpu_addr != NULL)
+                memset((void *) spr_buf[i].obj.cpu_addr, 0xff,
+                       (size_t) spr_buf[i].stride * spr_buf[i].height);
+    }
 
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
     cursor_desk_y = (int32_t) desktop_spr_h / 2;
@@ -679,118 +795,134 @@ static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
 
 /* Restamp the remembered surface over the console sprite. The terminal writes
  * the same surface on every output burst, so this runs once per frame. */
+static void compose_rect(uint8_t *dst, uint64_t dstride,
+                         int x0, int y0, int x1, int y1)
+{
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > (int) desktop_spr_w)
+        x1 = (int) desktop_spr_w;
+    if (y1 > (int) desktop_spr_h)
+        y1 = (int) desktop_spr_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    int w = x1 - x0;
+
+    /* Console background under the rect (the rain margins are transparent). */
+    if (console_bg.mem_handle > 0) {
+        const uint8_t *bg = (const uint8_t *) console_bg.obj.cpu_addr;
+
+        for (int y = y0; y < y1; y++)
+            memcpy(dst + (uint64_t) y * dstride + (uint64_t) x0 * 4,
+                   bg + (uint64_t) y * console_bg.stride + (uint64_t) x0 * 4,
+                   (size_t) w * 4);
+    }
+
+    /* Window layer over the rect. */
+    if (win_bo[win_active].mem_handle > 0) {
+        const uint8_t *src = (const uint8_t *) win_bo[win_active].obj.cpu_addr;
+        uint64_t sstride = win_bo[win_active].stride;
+
+        for (int y = y0; y < y1; y++) {
+            uint32_t *d = (uint32_t *) (dst + (uint64_t) y * dstride
+                                        + (uint64_t) x0 * 4);
+            const uint32_t *s = (const uint32_t *) (src
+                                                   + (uint64_t) y * sstride
+                                                   + (uint64_t) x0 * 4);
+
+            for (int c = 0; c < w; c++) {
+                uint32_t v = s[c];
+                uint32_t a = v >> 24;
+
+                if (a == 255) {
+                    d[c] = v;
+                } else if (a != 0) {
+                    uint32_t dv = d[c];
+                    uint32_t r = (((v >> 16) & 0xff) * a
+                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
+                    uint32_t g = (((v >> 8) & 0xff) * a
+                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
+                    uint32_t b = ((v & 0xff) * a
+                                  + (dv & 0xff) * (255 - a)) / 255;
+
+                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    } else if (window_active && present_mapped) {
+        int ix0 = x0 > window_x ? x0 : window_x;
+        int iy0 = y0 > window_y ? y0 : window_y;
+        int ix1 = x1 < window_x + window_w ? x1 : window_x + window_w;
+        int iy1 = y1 < window_y + window_h ? y1 : window_y + window_h;
+
+        if (ix0 < ix1 && iy0 < iy1) {
+            const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
+            uint64_t sstride = (uint64_t) window_w * 4;
+
+            for (int y = iy0; y < iy1; y++) {
+                uint32_t *d = (uint32_t *) (dst + (uint64_t) y * dstride
+                                            + (uint64_t) ix0 * 4);
+                const uint32_t *s = (const uint32_t *)
+                    (src + (uint64_t) (y - window_y) * sstride
+                     + (uint64_t) (ix0 - window_x) * 4);
+
+                for (int c = 0; c < ix1 - ix0; c++) {
+                    uint32_t v = s[c];
+                    uint32_t a = v >> 24;
+
+                    if (a == 255) {
+                        d[c] = v;
+                    } else if (a != 0) {
+                        uint32_t dv = d[c];
+                        uint32_t r = (((v >> 16) & 0xff) * a
+                                      + ((dv >> 16) & 0xff) * (255 - a)) / 255;
+                        uint32_t g = (((v >> 8) & 0xff) * a
+                                      + ((dv >> 8) & 0xff) * (255 - a)) / 255;
+                        uint32_t b = ((v & 0xff) * a
+                                      + (dv & 0xff) * (255 - a)) / 255;
+
+                        d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+        }
+    }
+
+    gpu_flush(dst + (uint64_t) y0 * dstride, (uint64_t) (y1 - y0) * dstride);
+}
+
 static void gpu_compose_desktop(void)
 {
     if (!desktop_active)
         return;
 
     /* Compose into the oldest of the three buffers, which the display is not
-     * scanning and which is not queued for the next flip. */
+     * scanning and which is not queued for the next flip. Only the damage this
+     * buffer accumulated since its last turn is rebuilt. */
     gfx_fb_t *dst_fb = &spr_buf[spr_wr];
-    uint32_t dwidth = dst_fb->width;
-    uint32_t dheight = dst_fb->height;
     uint8_t *dst = (uint8_t *) dst_fb->obj.cpu_addr;
     uint64_t dstride = dst_fb->stride;
+    int n = dmg_n[spr_wr];
 
-    /* Rebuild the scan-out from the console background first. The console
-     * never writes this buffer, so a repaint is picked up here instead of
-     * being painted straight over the windows. */
-    if (console_bg.mem_handle > 0) {
-        const uint8_t *bg = (const uint8_t *) console_bg.obj.cpu_addr;
-        uint32_t rows = console_bg.height < dheight
-            ? console_bg.height : dheight;
-
-        for (uint32_t r = 0; r < rows; r++)
-            memcpy(dst + (uint64_t) r * dstride,
-                   bg + (uint64_t) r * console_bg.stride, dstride);
-        gpu_flush(dst, (uint64_t) rows * dstride);
+    if (n <= 0) {
+        /* No damage tracked for this buffer: fall back to a full rebuild so a
+         * stale frame can never reach the display. */
+        compose_rect(dst, dstride, 0, 0,
+                     (int) dst_fb->width, (int) dst_fb->height);
+    } else {
+        for (int i = 0; i < n; i++)
+            compose_rect(dst, dstride, dmg[spr_wr][i].x0, dmg[spr_wr][i].y0,
+                         dmg[spr_wr][i].x1, dmg[spr_wr][i].y1);
     }
+    dmg_n[spr_wr] = 0;
 
-    if (win_bo[win_active].mem_handle > 0) {
-        const uint8_t *src = (const uint8_t *) win_bo[win_active].obj.cpu_addr;
-        uint64_t sstride = win_bo[win_active].stride;
-        int32_t cw = (int32_t) win_bo[win_active].width;
-        int32_t ch = (int32_t) win_bo[win_active].height;
-
-        if ((uint32_t) cw > dwidth)
-            cw = (int32_t) dwidth;
-        if ((uint32_t) ch > dheight)
-            ch = (int32_t) dheight;
-        for (int32_t r = 0; r < ch && cw > 0; r++) {
-            uint32_t *d = (uint32_t *) (dst + (uint64_t) r * dstride);
-            const uint32_t *s = (const uint32_t *) (src
-                                                   + (uint64_t) r * sstride);
-
-            for (int32_t c = 0; c < cw; c++) {
-                uint32_t v = s[c];
-
-                uint32_t a = v >> 24;
-
-                if (a == 255) {
-                    d[c] = v;
-                } else if (a != 0) {
-                    uint32_t dv = d[c];
-                    uint32_t r = (((v >> 16) & 0xff) * a
-                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
-                    uint32_t g = (((v >> 8) & 0xff) * a
-                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
-                    uint32_t b = ((v & 0xff) * a
-                                  + (dv & 0xff) * (255 - a)) / 255;
-
-                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
-                }
-            }
-        }
-        if (cw > 0 && ch > 0)
-            gpu_flush(dst, (uint64_t) ch * dstride);
-    } else if (window_active && present_mapped) {
-        const uint8_t *src = (const uint8_t *) GPU_PRESENT_VADDR;
-        uint64_t sstride = (uint64_t) window_w * 4;
-        int32_t cw = window_w, ch = window_h;
-
-        if ((uint32_t) (window_x + cw) > dwidth)
-            cw = (int32_t) dwidth - window_x;
-        if ((uint32_t) (window_y + ch) > dheight)
-            ch = (int32_t) dheight - window_y;
-        /* Overlay only the opaque window pixels; transparent pixels keep the
-         * console background (terminal and rain) visible. */
-        for (int32_t r = 0; r < ch && cw > 0; r++) {
-            uint32_t *d = (uint32_t *) (dst
-                                        + (uint64_t) (window_y + r) * dstride
-                                        + (uint64_t) window_x * 4);
-            const uint32_t *s = (const uint32_t *) (src
-                                                   + (uint64_t) r * sstride);
-
-            for (int32_t c = 0; c < cw; c++) {
-                uint32_t v = s[c];
-
-                uint32_t a = v >> 24;
-
-                if (a == 255) {
-                    d[c] = v;
-                } else if (a != 0) {
-                    uint32_t dv = d[c];
-                    uint32_t r = (((v >> 16) & 0xff) * a
-                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
-                    uint32_t g = (((v >> 8) & 0xff) * a
-                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
-                    uint32_t b = ((v & 0xff) * a
-                                  + (dv & 0xff) * (255 - a)) / 255;
-
-                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
-                }
-            }
-        }
-        if (cw > 0 && ch > 0)
-            gpu_flush(dst + (uint64_t) window_y * dstride,
-                      (uint64_t) ch * dstride);
-    }
-
-    /* The buffer is fully composed and flushed. Arm the plane to it; the
-     * display latches the surface at the next vertical blank, and the buffer is
-     * three frames old, so no flip ever tears. */
+    /* The buffer is composed and flushed. Arm the plane to it; the display
+     * latches the surface at the next vertical blank, and the buffer is three
+     * frames old, so no flip ever tears. */
     gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
-             (uint32_t)dst_fb->obj.gfx_addr);
+             (uint32_t) dst_fb->obj.gfx_addr);
     spr_wr = (spr_wr + 1) % 3;
 }
 
@@ -903,6 +1035,9 @@ static void gpu_serve(sys_ipc_msg_t *m)
         gpu_present_blit((int64_t) m->xfer[0], (int32_t) m->words[0],
                          (int32_t) m->words[1], (int32_t) m->words[2],
                          (int32_t) m->words[3]);
+        dmg_add((int) m->words[0], (int) m->words[1],
+                (int) (m->words[0] + m->words[2]),
+                (int) (m->words[1] + m->words[3]));
         if (m->xfer[0] != 0)
             sys_handle_close((int64_t) m->xfer[0]);
         return;
@@ -910,10 +1045,14 @@ static void gpu_serve(sys_ipc_msg_t *m)
     if (m->tag == GPU_PRESENT_REUSE) {
         gpu_present_copy((int32_t) m->words[0], (int32_t) m->words[1],
                          (int32_t) m->words[2], (int32_t) m->words[3]);
+        dmg_add((int) m->words[0], (int) m->words[1],
+                (int) (m->words[0] + m->words[2]),
+                (int) (m->words[1] + m->words[3]));
         return;
     }
     if (m->tag == GPU_CONSOLE_FLUSH) {
-        /* The console redrew its background buffer; compose once this loop. */
+        /* The console hands no rect, so rebuild the whole sprite this loop. */
+        dmg_full();
         desktop_dirty = true;
         return;
     }
@@ -952,6 +1091,23 @@ static void gpu_serve(sys_ipc_msg_t *m)
                 sys_handle_close(ack_window_ep);
             ack_window_ep = (int64_t) m->xfer[0];
             m->xfer[0] = 0;
+            /* The presenter packs up to five damage rects into words[1..5],
+             * 16 bits per coordinate. No rect means rebuild the whole sprite. */
+            bool any = false;
+
+            for (int wi = 1; wi < 6; wi++) {
+                uint64_t rw = m->words[wi];
+
+                if (rw == 0)
+                    continue;
+                dmg_add((int) (rw & 0xffff),
+                        (int) ((rw >> 16) & 0xffff),
+                        (int) ((rw >> 32) & 0xffff),
+                        (int) ((rw >> 48) & 0xffff));
+                any = true;
+            }
+            if (!any)
+                dmg_full();
             desktop_dirty = true;
         } else if (m->xfer[0] != 0) {
             rep.words[0] = (uint64_t) (int64_t) -1;

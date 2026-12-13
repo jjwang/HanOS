@@ -920,7 +920,9 @@ static void feed_msg(sys_ipc_msg_t * m)
 /* Desktop status bar: version, wall clock and the rain source. */
 static void draw_status(void)
 {
-    if (console_desktop && !gen9)
+    /* The desktop leaves the top edge to the rain; the compositor menu bar owns
+     * it while an app runs. Only the framebuffer fallback draws this bar. */
+    if (console_desktop)
         return;
 
     struct utsname u;
@@ -1085,22 +1087,14 @@ static bool gpu_console_surface(const bootinfo_t *bi)
          (unsigned)fb_pitch);
 
     /* The terminal grid fills the middle four fifths; the margins show the
-     * background. */
-    if (console_desktop && gen9) {
-        cols = fb_w / FONT_W;
-        rows = (fb_h - STATUS_H) / FONT_H;
-        if (rows > ROW_MAX)
-            rows = ROW_MAX;
-        term_x = 0;
-        term_y = STATUS_H;
-    } else {
-        cols = (fb_w / FONT_W) * 4 / 5;
-        rows = (fb_h / FONT_H) * 4 / 5;
-        if (rows > ROW_MAX)
-            rows = ROW_MAX;
-        term_x = (fb_w - cols * FONT_W) / 2;
-        term_y = (fb_h - rows * FONT_H) / 2;
-    }
+     * rain. The compositor draws the full-width menu bar and dock over the
+     * margins. */
+    cols = (fb_w / FONT_W) * 4 / 5;
+    rows = (fb_h / FONT_H) * 4 / 5;
+    if (rows > ROW_MAX)
+        rows = ROW_MAX;
+    term_x = (fb_w - cols * FONT_W) / 2;
+    term_y = (fb_h - rows * FONT_H) / 2;
 
     /* Publish the grid so a program can size and centre its output. */
     struct winsize ws = { (unsigned short) rows, (unsigned short) cols, 0, 0 };

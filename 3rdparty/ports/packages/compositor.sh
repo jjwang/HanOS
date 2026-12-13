@@ -15,10 +15,11 @@ SRC="$ROOT/userspace/compositor"
 "$STRIP" --strip-unneeded "$STAGE/bin/compositor"
 echo "compositor: $STAGE/bin/compositor"
 
-# Ship the Dock's PNG icon set (used at /usr/share/icons and /data).
+# Ship the Dock's PNG icon set (used at /usr/share/icons and /data), with the
+# attribution and license that accompany the sourced icons.
 if [ -d "$SRC/icons" ]; then
     mkdir -p "$STAGE/share/icons"
-    cp -f "$SRC/icons/"*.png "$STAGE/share/icons/"
+    cp -f "$SRC/icons/"* "$STAGE/share/icons/"
 fi
 
 "$PORTS/cc-dynamic" -I"$STAGE/include" -L"$STAGE/lib" \

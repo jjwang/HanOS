@@ -1,0 +1,13 @@
+Dock icons in this directory come from the Ubuntu Yaru icon theme.
+
+Source   : Ubuntu package yaru-theme-icon, /usr/share/icons/Yaru/256x256/
+Upstream : https://github.com/ubuntu/yaru
+Author   : Sam Hewitt <sam@snwh.org> and Canonical contributors
+License  : Creative Commons Attribution-ShareAlike (CC BY-SA)
+           See YARU-COPYRIGHT for the full notices and license references.
+
+Files    : terminal.png files.png settings.png browser.png editor.png
+           default.png wltest.png wlpop.png wlclient.png
+
+The PNG files are copied unmodified. CC BY-SA requires attribution and that
+derivative works keep a compatible license.

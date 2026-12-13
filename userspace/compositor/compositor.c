@@ -43,6 +43,16 @@
 
 static int g_desk_w = DESK_W;
 static int g_desk_h = DESK_H;
+
+/* Damage the presenter hands the GPU: the rects drawn this frame and last
+ * frame, so a moved or closed window erases its old pixels. Packed 16 bits per
+ * coordinate into up to five words. */
+#define DMG_MAXR 24
+static uint64_t g_dmg_words[5];
+static int g_cur_r[DMG_MAXR][4];
+static int g_cur_n;
+static int g_prev_r[DMG_MAXR][4];
+static int g_prev_n;
 #define MAX_SURF 16
 #define MAX_SEAT 8
 
@@ -1801,6 +1811,11 @@ static void present_win(int idx)
     memset(&m, 0, sizeof(m));
     m.tag = GPU_WINDOW_FRAME;
     m.words[0] = (uint64_t) (int64_t) idx;
+    m.words[1] = g_dmg_words[0];
+    m.words[2] = g_dmg_words[1];
+    m.words[3] = g_dmg_words[2];
+    m.words[4] = g_dmg_words[3];
+    m.words[5] = g_dmg_words[4];
     m.xfer[0] = (uint64_t) rep_send;
     m.xfer_count = 1;
     if (sys_ipc_send(g_gpu_ep, &m) == 0) {
@@ -2173,7 +2188,7 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
 
         if (th < 10)
             th = 10;
-        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2 - 2, th, s->title,
+        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2 - 4, th, s->title,
                     active ? 0xFFEDEDED : 0xFF9A9A9C, w - 80);
     }
 }
@@ -2545,6 +2560,63 @@ static bool png_load(const char *path, uint32_t **out, int *ow, int *oh)
     return ok;
 }
 
+/* Area-average a loaded icon down to the Dock's largest display size, so the
+ * Dock blits a prefiltered image instead of undersampling a 256px source with
+ * a 2x2 bilinear tap (which aliases the glyph edges). */
+static void icon_downsample(struct dock_icon *ic, int target)
+{
+    int sw = ic->w, sh = ic->h;
+
+    if (target <= 0 || sw <= 0 || sh <= 0)
+        return;
+    uint32_t *dst = malloc(sizeof(uint32_t) * (size_t) target * (size_t) target);
+
+    if (dst == NULL)
+        return;
+    for (int dy = 0; dy < target; dy++) {
+        int sy0 = dy * sh / target;
+        int sy1 = (dy + 1) * sh / target;
+
+        if (sy1 <= sy0)
+            sy1 = sy0 + 1;
+        for (int dx = 0; dx < target; dx++) {
+            int sx0 = dx * sw / target;
+            int sx1 = (dx + 1) * sw / target;
+
+            if (sx1 <= sx0)
+                sx1 = sx0 + 1;
+            uint64_t ar = 0, rr = 0, gg = 0, bb = 0;
+            int cnt = 0;
+
+            for (int sy = sy0; sy < sy1 && sy < sh; sy++)
+                for (int sx = sx0; sx < sx1 && sx < sw; sx++) {
+                    uint32_t p = ic->px[sy * sw + sx];
+                    uint64_t a = p >> 24;
+
+                    ar += a;
+                    rr += ((p >> 16) & 0xff) * a;
+                    gg += ((p >> 8) & 0xff) * a;
+                    bb += (p & 0xff) * a;
+                    cnt++;
+                }
+            if (cnt == 0 || ar == 0) {
+                dst[dy * target + dx] = 0;
+                continue;
+            }
+            uint32_t A = (uint32_t) (ar / (uint64_t) cnt);
+            uint32_t R = (uint32_t) (rr / ar);
+            uint32_t G = (uint32_t) (gg / ar);
+            uint32_t B = (uint32_t) (bb / ar);
+
+            dst[dy * target + dx] = (A << 24) | (R << 16) | (G << 8) | B;
+        }
+    }
+    free(ic->px);
+    ic->px = dst;
+    ic->w = target;
+    ic->h = target;
+}
+
 /* Load an app's icon from /usr/share/icons (initrd) or /data, falling back to
  * default.png. Result is cached by app_id. */
 static struct dock_icon *icon_get(const char *id)
@@ -2582,6 +2654,12 @@ static struct dock_icon *icon_get(const char *id)
     for (int d = 0; d < 2 && ic->px == NULL; d++) {
         snprintf(path, sizeof(path), "%sdefault.png", dirs[d]);
         png_load(path, &ic->px, &ic->w, &ic->h);
+    }
+    if (ic->px != NULL) {
+        int tgt = (ic->w >= DOCK_MAG && ic->h >= DOCK_MAG) ? DOCK_MAG
+            : (ic->w < ic->h ? ic->w : ic->h);
+
+        icon_downsample(ic, tgt);
     }
     g_nicons++;
     return ic;
@@ -3007,11 +3085,10 @@ static void draw_menubar(uint32_t * desk, int rw)
     if (g_nsurf <= 0)
         return;
 
-    for (int y = 0; y < MENUBAR_H; y++)
-        for (int x = 0; x < g_desk_w; x++)
-            put_premul(desk, rw, x, y, 232, 233, 238, 200);
-    for (int x = 0; x < g_desk_w; x++)
-        put_premul(desk, rw, x, MENUBAR_H - 1, 20, 20, 24, 110);
+    /* Opaque bar: a translucent bar lets the moving rain show through and the
+     * straight-alpha text blends into it, which reads as blurry. */
+    chrome_fill(desk, rw, 0, 0, g_desk_w, MENUBAR_H, 0xFFE8E9EE);
+    chrome_fill(desk, rw, 0, MENUBAR_H - 1, g_desk_w, 1, 0xFFB9BAC0);
 
     uint32_t ink = 0xFF1C1C20;
     struct surface *f = g_focus;
@@ -3204,9 +3281,117 @@ static void draw_cursor(uint32_t * desk, int rw)
             uint32_t a = (v >> 24) & 0xff;
 
             if (a)
-                put_premul(desk, rw, ox + x, oy + y, (int) ((v >> 16) & 0xff),
-                           (int) ((v >> 8) & 0xff), (int) (v & 0xff), (int) a);
+                 put_premul(desk, rw, ox + x, oy + y, (int) ((v >> 16) & 0xff),
+                            (int) ((v >> 8) & 0xff), (int) (v & 0xff), (int) a);
         }
+}
+
+static void cur_add(int x0, int y0, int x1, int y1)
+{
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > g_desk_w)
+        x1 = g_desk_w;
+    if (y1 > g_desk_h)
+        y1 = g_desk_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+    if (g_cur_n < DMG_MAXR) {
+        g_cur_r[g_cur_n][0] = x0;
+        g_cur_r[g_cur_n][1] = y0;
+        g_cur_r[g_cur_n][2] = x1;
+        g_cur_r[g_cur_n][3] = y1;
+        g_cur_n++;
+    } else {
+        int *b = g_cur_r[0];
+
+        if (x0 < b[0])
+            b[0] = x0;
+        if (y0 < b[1])
+            b[1] = y0;
+        if (x1 > b[2])
+            b[2] = x1;
+        if (y1 > b[3])
+            b[3] = y1;
+    }
+}
+
+static bool rect_covers(const int *a, int x0, int y0, int x1, int y1)
+{
+    return a[0] <= x0 && a[1] <= y0 && a[2] >= x1 && a[3] >= y1;
+}
+
+static uint64_t pack_rect(int x0, int y0, int x1, int y1)
+{
+    return (uint64_t) (x0 & 0xffff)
+        | ((uint64_t) (y0 & 0xffff) << 16)
+        | ((uint64_t) (x1 & 0xffff) << 32)
+        | ((uint64_t) (y1 & 0xffff) << 48);
+}
+
+/* Pack this frame's drawn rects plus last frame's into the presenter message.
+ * Over-damaging is harmless; missing one would leave a stale pixel. */
+static void pack_damage(void)
+{
+    g_cur_n = 0;
+    cur_add(0, 0, g_desk_w, MENUBAR_H);
+    cur_add(0, g_desk_h - (DOCK_ICON + DOCK_PAD * 2 + 8), g_desk_w, g_desk_h);
+    for (int i = 0; i < g_nsurf; i++) {
+        struct surface *s = g_surf[i];
+
+        if (s->minimized)
+            continue;
+        cur_add(s->x, s->y - TITLE_H, s->x + dest_w(s), s->y + dest_h(s));
+    }
+
+    int n = g_cur_n;
+
+    for (int i = 0; i < g_prev_n; i++) {
+        int *p = g_prev_r[i];
+        bool covered = false;
+
+        for (int j = 0; j < n && !covered; j++)
+            covered = rect_covers(g_cur_r[j], p[0], p[1], p[2], p[3]);
+        if (covered)
+            continue;
+        if (n < DMG_MAXR) {
+            g_cur_r[n][0] = p[0];
+            g_cur_r[n][1] = p[1];
+            g_cur_r[n][2] = p[2];
+            g_cur_r[n][3] = p[3];
+            n++;
+        } else {
+            int *b = g_cur_r[0];
+
+            if (p[0] < b[0])
+                b[0] = p[0];
+            if (p[1] < b[1])
+                b[1] = p[1];
+            if (p[2] > b[2])
+                b[2] = p[2];
+            if (p[3] > b[3])
+                b[3] = p[3];
+        }
+    }
+
+    if (n > 5) {
+        g_dmg_words[0] = pack_rect(0, 0, g_desk_w, g_desk_h);
+        for (int i = 1; i < 5; i++)
+            g_dmg_words[i] = 0;
+    } else {
+        for (int i = 0; i < 5; i++)
+            g_dmg_words[i] = i < n
+                ? pack_rect(g_cur_r[i][0], g_cur_r[i][1],
+                            g_cur_r[i][2], g_cur_r[i][3]) : 0;
+    }
+
+    /* Next frame compares against this frame's drawn set. */
+    g_prev_n = g_cur_n;
+    for (int i = 0; i < g_cur_n; i++)
+        for (int k = 0; k < 4; k++)
+            g_prev_r[i][k] = g_cur_r[i][k];
 }
 
 static void render(void)
@@ -3242,6 +3427,7 @@ static void render(void)
     draw_menubar(desk, rw);
     if (!g_win_active)
         draw_cursor(desk, rw);
+    pack_damage();
     if (g_win_active) {
         present_win(g_win_back);
         g_win_back ^= 1;
