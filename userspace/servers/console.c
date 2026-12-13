@@ -375,13 +375,23 @@ static void draw_glyph_ft(uint32_t x, uint32_t y, uint32_t pixw, uint32_t cp,
         && FT_Get_Char_Index(f_mono, cp) != 0)
         f = f_mono;
     FT_Set_Pixel_Sizes(f, 0, FONT_H - 2);
-    FT_Int32 flags = FT_LOAD_RENDER;
+    FT_Int32 flags = FT_LOAD_DEFAULT;
 
     if (f == f_emoji)
         flags |= FT_LOAD_COLOR;
     if (FT_Load_Char(f, cp, flags) != 0)
         return;
     FT_GlyphSlot g = f->glyph;
+
+    /* A corrupt glyph (for example a font read while /data dropped) can have an
+     * outline with points == NULL but n_points > 0; rasterising it faults in
+     * FreeType. Skip such a glyph instead of crashing the console. */
+    if (g->format == FT_GLYPH_FORMAT_OUTLINE) {
+        if (g->outline.n_points > 0 && g->outline.points == NULL)
+            return;
+        if (FT_Render_Glyph(g, FT_RENDER_MODE_NORMAL) != 0)
+            return;
+    }
     FT_Bitmap *bm = &g->bitmap;
 
     if (bm->pixel_mode == FT_PIXEL_MODE_BGRA && bm->rows > 0) {
