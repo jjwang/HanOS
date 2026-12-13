@@ -1922,6 +1922,56 @@ static void chrome_px(uint32_t * desk, int rw, int x, int y, uint32_t c)
     desk[(size_t) y * rw + x] = c;
 }
 
+static void chrome_blend(uint32_t * desk, int rw, int x, int y,
+                         uint32_t argb);
+static float aa_sqrt(float v);
+
+/* Antialiased thick line: per pixel, blend argb by its distance to the segment.
+ * This keeps the traffic-light glyphs smooth instead of a hard Bresenham
+ * staircase. */
+static void chrome_line(uint32_t * desk, int rw, int x0, int y0, int x1,
+                        int y1, uint32_t argb)
+{
+    float ax = x0 + 0.5f, ay = y0 + 0.5f;
+    float bx = x1 + 0.5f, by = y1 + 0.5f;
+    float dx = bx - ax, dy = by - ay;
+    float len2 = dx * dx + dy * dy;
+    const float r = 1.0f;
+
+    if (len2 < 0.0001f)
+        len2 = 0.0001f;
+
+    int minx = (x0 < x1 ? x0 : x1) - 2;
+    int maxx = (x0 > x1 ? x0 : x1) + 2;
+    int miny = (y0 < y1 ? y0 : y1) - 2;
+    int maxy = (y0 > y1 ? y0 : y1) + 2;
+    uint32_t sa = (argb >> 24);
+
+    for (int y = miny; y <= maxy; y++)
+        for (int x = minx; x <= maxx; x++) {
+            float px = x + 0.5f, py = y + 0.5f;
+            float t = ((px - ax) * dx + (py - ay) * dy) / len2;
+
+            if (t < 0.0f)
+                t = 0.0f;
+            else if (t > 1.0f)
+                t = 1.0f;
+            float cx = ax + t * dx, cy = ay + t * dy;
+            float ddx = px - cx, ddy = py - cy;
+            float dist = aa_sqrt(ddx * ddx + ddy * ddy);
+            float cov = r + 0.5f - dist;
+
+            if (cov <= 0.0f)
+                continue;
+            if (cov > 1.0f)
+                cov = 1.0f;
+            uint32_t a = (uint32_t) ((float) sa * cov);
+
+            if (a != 0)
+                chrome_blend(desk, rw, x, y, (a << 24) | (argb & 0xFFFFFFu));
+        }
+}
+
 /* Straight-alpha over of argb onto the pixel, result opaque. */
 static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
 {
@@ -2183,12 +2233,24 @@ static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
     chrome_circle(desk, rw, x + 36, ly, 6, active ? 0xFFFEBC2E : lc);
     chrome_circle(desk, rw, x + 56, ly, 6, active ? 0xFF28C840 : lc);
 
+    /* macOS traffic-light glyphs appear while the pointer is over the group. */
+    if (active && g_ptr_x >= x + 10 && g_ptr_x <= x + 62
+        && g_ptr_y >= ly - 7 && g_ptr_y <= ly + 7) {
+        uint32_t gl = 0xFFFFFFFF;    /* white glyphs */
+
+        chrome_line(desk, rw, x + 14, ly - 2, x + 18, ly + 2, gl);
+        chrome_line(desk, rw, x + 18, ly - 2, x + 14, ly + 2, gl);
+        chrome_line(desk, rw, x + 34, ly, x + 38, ly, gl);
+        chrome_line(desk, rw, x + 54, ly, x + 58, ly, gl);
+        chrome_line(desk, rw, x + 56, ly - 2, x + 56, ly + 2, gl);
+    }
+
     if (s->title[0] && g_ft_ok) {
         int th = TITLE_H - 12;
 
         if (th < 10)
             th = 10;
-        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2 - 4, th, s->title,
+        chrome_text(desk, rw, x + 72, y + (TITLE_H - th) / 2 - 2, th, s->title,
                     active ? 0xFFEDEDED : 0xFF9A9A9C, w - 80);
     }
 }
