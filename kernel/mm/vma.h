@@ -24,6 +24,11 @@ typedef struct {
     uint64_t end;
     uint64_t paddr;
     uint64_t flags;
+    /* 1 when paddr is the base of the kmalloc_pages chunk backing this VMA, so
+     * a full unmap may free it. A VMA produced by splitting a partial overlap
+     * shares its chunk with a sibling and sets this to 0 (the chunk is left to
+     * leak rather than freed twice or freed under a live mapping). */
+    uint8_t owns_alloc;
 } vma_t;
 
 /**

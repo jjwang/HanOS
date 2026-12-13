@@ -94,6 +94,7 @@ int vma_add(vma_map_t * map, uint64_t start, uint64_t end, uint64_t paddr,
     map->tab[pos].end = end;
     map->tab[pos].paddr = paddr;
     map->tab[pos].flags = flags;
+    map->tab[pos].owns_alloc = 1;
     map->len++;
     return 0;
 }
@@ -123,17 +124,44 @@ void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
             uint64_t np = (v->end - v->start) / VMA_PAGE_SIZE;
 
             vmm_unmap(as, v->start, np);
-            kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__, __LINE__);
+            if (v->owns_alloc)
+                kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__,
+                             __LINE__);
             vma_memmove(&map->tab[i], &map->tab[i + 1],
                     (map->len - i - 1) * sizeof(vma_t));
             map->len--;
             continue;
         }
 
+        /* Partial overlap: unmap the covered sub-range and split the VMA so the
+         * kept pieces keep a correct paddr. The backing chunk cannot be freed a
+         * piece at a time, so the pieces drop owns_alloc and the chunk leaks;
+         * this is rare (fixed mappings over a larger reservation) and never
+         * frees a block that is still partly mapped. */
         uint64_t lo = (v->start > start) ? v->start : start;
         uint64_t hi = (v->end < end) ? v->end : end;
+        uint64_t vs = v->start, ve = v->end, vp = v->paddr, vf = v->flags;
 
         vmm_unmap(as, lo, (hi - lo) / VMA_PAGE_SIZE);
+
+        if (vs < lo) {
+            v->end = lo;
+            v->owns_alloc = 0;
+        }
+        if (hi < ve) {
+            if (vs < lo) {
+                /* keep left in place, insert the right piece */
+                if (vma_add(map, hi, ve, vp + (hi - vs), vf) == 0) {
+                    for (uint32_t k = 0; k < map->len; k++)
+                        if (map->tab[k].start == hi)
+                            map->tab[k].owns_alloc = 0;
+                }
+            } else {
+                v->start = hi;
+                v->paddr = vp + (hi - vs);
+                v->owns_alloc = 0;
+            }
+        }
         i++;
     }
 

@@ -696,11 +696,26 @@ uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
     if (flags & MAP_FIXED) {
         /* Keep the requested address. */
     } else {
-        /* The virtual address must not derive from the physical address:
-         * two chunks a multiple of the page-table span apart would share a
-         * slot and overwrite each other. Advance a per-space cursor. */
+        /* Place anonymous mappings on the per-space cursor, but never over a
+         * live VMA: vmm_map would repoint the existing PTE and alias two owners
+         * onto new physical pages (this corrupted the mallocng heap under
+         * churn). Skip the cursor past any overlapping mapping. */
         ptr = as->anon_next;
-        as->anon_next += np * PAGE_SIZE;
+        for (;;) {
+            uint64_t e = ptr + (uint64_t) np * PAGE_SIZE;
+            uint64_t bump = 0;
+
+            for (uint32_t i = 0; i < t->addrspace->vmas.len; i++) {
+                vma_t *v = &t->addrspace->vmas.tab[i];
+
+                if (!(v->end <= ptr || v->start >= e) && v->end > bump)
+                    bump = v->end;
+            }
+            if (bump == 0)
+                break;
+            ptr = (bump + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
+        }
+        as->anon_next = ptr + (uint64_t) np * PAGE_SIZE;
     }
 
     vmm_map(as, ptr, phys_ptr, NUM_PAGES(length), pf);
