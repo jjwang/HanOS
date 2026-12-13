@@ -21,6 +21,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+#include <pthread.h>
 
 #include <bootinfo.h>
 #include <protocol.h>
@@ -42,7 +44,10 @@
 #define LAYER_UI_X          80
 #define LAYER_UI_Y          80
 #define LAYER_SCROLL_SPEED      5   /* Gen7.5 / Gen8 */
-#define LAYER_SCROLL_SPEED_GEN9 8   /* Gen9 scrolls slower at the same step */
+#define LAYER_SCROLL_SPEED_GEN9 1   /* kept for reference; rain uses px/s */
+/* Rain speed in pixels per second. This is the real knob: the scroll advances
+ * by wall-clock time, so loop rate and frame pacing do not change the speed. */
+#define RAIN_PX_PER_SEC     150
 #define LAYER_PERIOD_SCREENS 4
 
 #include "gpu_rain_font.h"
@@ -54,6 +59,8 @@ static gfx_fb_t gpu_primary;
 static uint64_t gpu_heap_next = GPU_HEAP_VADDR;
 
 static bool desktop_active;
+/* Set once the decoupled rain thread runs; the main tick then only paces. */
+static bool rain_started;
 static gfx_fb_t desktop_tex;
 static gfx_fb_t desktop_sprite;     /* console-sized; names the composed size */
 /* The console/window scan-out is triple buffered. The plane surface is latched
@@ -728,28 +735,73 @@ static bool gpu_desktop_commit(void)
     return true;
 }
 
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+/* Scroll the rain by wall-clock time at RAIN_PX_PER_SEC. The sub-pixel
+ * remainder is carried so the exact rate holds whatever the cadence. Shared by
+ * the fallback and the thread; only one is active at a time. */
+static uint64_t rain_last_ns;
+static uint64_t rain_acc;
+
+static void rain_advance(uint64_t now)
+{
+    if (rain_last_ns != 0 && now > rain_last_ns && desktop_period > 0) {
+        uint64_t num = (uint64_t) RAIN_PX_PER_SEC * (now - rain_last_ns)
+            + rain_acc;
+        uint64_t px = num / 1000000000ull;
+
+        rain_acc = num % 1000000000ull;
+        if (px > 0) {
+            /* Decrease the offset so the rain falls top to bottom. */
+            if ((uint64_t) desktop_scroll >= px) {
+                desktop_scroll -= (uint32_t) px;
+            } else {
+                uint64_t s = (uint64_t) desktop_scroll + desktop_period - px;
+
+                desktop_scroll = (uint32_t) (s % desktop_period);
+            }
+            gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
+            gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
+                     (uint32_t) desktop_tex.obj.gfx_addr);
+        }
+    }
+    rain_last_ns = now;
+}
+
+/* Fallback path, used only until the rain thread is up. */
 static void gpu_desktop_tick(void)
 {
-    if (!desktop_active)
+    if (!desktop_active) {
+        gfx_wait_vblank_frame();
         return;
-
-    /* Scroll the rain on the primary plane; the window surface is armed by the
-     * compose, which latches at vertical blank like this offset. */
-    uint32_t speed = gpu_pci.gen9 ? LAYER_SCROLL_SPEED_GEN9
-        : LAYER_SCROLL_SPEED;
-
-    if (desktop_scroll >= speed)
-        desktop_scroll -= speed;
-    else
-        desktop_scroll = desktop_period;
-    gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
-    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
-             (uint32_t)desktop_tex.obj.gfx_addr);
+    }
+    if (!rain_started)
+        rain_advance(mono_ns());
 
     /* Pace to about one display frame with a sleeping poll, so the console
-     * service still runs; the flips are latched by the GPU, so exact timing is
-     * unnecessary here. */
+     * service still runs. */
     gfx_wait_vblank_frame();
+}
+
+/* Decoupled rain scroll: wall-clock pixels/second, independent of compose, so
+ * a window launch never freezes the characters. */
+static void *rain_scroll_thread(void *arg)
+{
+    (void) arg;
+
+    for (;;) {
+        usleep(5000);
+        if (desktop_active)
+            rain_advance(mono_ns());
+    }
+    return NULL;
 }
 
 static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
@@ -1199,6 +1251,14 @@ int main(void)
         }
         if (!desktop_active && desktop_prepared)
             (void)gpu_desktop_commit();
+        if (desktop_active && !rain_started) {
+            pthread_t th;
+
+            if (pthread_create(&th, NULL, rain_scroll_thread, NULL) == 0) {
+                pthread_detach(th);
+                rain_started = true;
+            }
+        }
         /* Compose at most once per display frame so the triple buffer rotates
          * one step per flip; two composes between flips would move the write
          * pointer onto a buffer the display may still scan. */
