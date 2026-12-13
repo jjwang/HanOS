@@ -72,6 +72,7 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
     elf_phdr_t *phdr = NULL;
     elf_shdr_t *shdr = NULL;
     uint64_t *phaddr = NULL;
+    bool load_failed = false;
 
     mem_map_t m;
     m.flags = VMM_FLAGS_DEFAULT | VMM_FLAGS_USERMODE;
@@ -79,7 +80,9 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
     const char *fn = path_name;
 
     if (vfs_load_file(fn, &elf_buff, &elf_len) != 0 || elf_buff == NULL) {
-        kloge("VFS: open \"%s\" failed\n", fn);
+        /* The image could not be read (for example the /data drive dropped).
+         * Keep this distinct from a malformed ELF header. */
+        load_failed = true;
         goto err_exit;
     }
 
@@ -348,7 +351,10 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
     return 0;
 
   err_exit:
-    kloge("ELF(%s): File header error\n", path_name);
+    if (load_failed)
+        kloge("ELF(%s): cannot read image (I/O error)\n", path_name);
+    else
+        kloge("ELF(%s): File header error\n", path_name);
 
     if (phdr)
         kmfree(phdr);

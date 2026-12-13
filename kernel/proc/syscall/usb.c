@@ -38,8 +38,12 @@ int64_t k_usb_block_info(void)
 
 int64_t k_usb_block_read(int64_t lba, int64_t count, int64_t uptr)
 {
-    if (!usb_msc_ready() || lba < 0 || count <= 0
-        || count > USB_BLOCK_MAX_SECTORS) {
+    if (!usb_msc_ready()) {
+        /* No mass storage device: the drive is gone or was never attached. */
+        cpu_set_errno(ENODEV);
+        return -1;
+    }
+    if (lba < 0 || count <= 0 || count > USB_BLOCK_MAX_SECTORS) {
         cpu_set_errno(EINVAL);
         return -1;
     }
@@ -69,8 +73,11 @@ int64_t k_usb_block_read(int64_t lba, int64_t count, int64_t uptr)
 
 int64_t k_usb_block_write(int64_t lba, int64_t count, int64_t uptr)
 {
-    if (!usb_msc_ready() || lba < 0 || count <= 0
-        || count > USB_BLOCK_MAX_SECTORS) {
+    if (!usb_msc_ready()) {
+        cpu_set_errno(ENODEV);
+        return -1;
+    }
+    if (lba < 0 || count <= 0 || count > USB_BLOCK_MAX_SECTORS) {
         cpu_set_errno(EINVAL);
         return -1;
     }

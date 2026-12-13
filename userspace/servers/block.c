@@ -408,8 +408,8 @@ static int32_t blk_read(uint32_t lba, uint8_t count, uint8_t *buf)
         int64_t r = sys_usb_block_read(lba, count, buf);
 
         if (r < 0) {
-            dbg("block: usb_read lba %u cnt %u rc %ld\n", lba, count,
-                (long) r);
+            dbg("block: usb read failed lba %u cnt %u rc %ld "
+                "(device gone or I/O error)\n", lba, count, (long) r);
             return -1;
         }
         return 0;
