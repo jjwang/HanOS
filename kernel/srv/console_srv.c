@@ -22,6 +22,7 @@
 #include <srv/console_srv.h>
 #include <ipc/ipc.h>
 #include <proc/sched.h>
+#include <proc/process.h>
 #include <device/display/fb.h>
 #include <srv/gpu_srv.h>
 #include <mm/mm.h>
@@ -31,6 +32,7 @@
 static endpoint_t *console_in_ep = NULL;
 static bool console_active = false;
 static pid_t console_spawner = PID_MAX;
+static pid_t console_pid = PID_MAX;
 static uint64_t console_fb_size = 0;
 #define CONSOLE_FB_VADDR    0x20000000UL
 #define CONSOLE_MONO_VADDR  0x31000000UL
@@ -150,6 +152,47 @@ static void console_spawn_attach(process_t * tc)
           CONSOLE_FB_VADDR, fb->width, fb->height, (int64_t)tc->pid);
 }
 
+/* Re-exec the console server after it dies, reusing the endpoint and the
+ * already-granted framebuffer and font, so the session recovers instead of
+ * leaving a dead terminal. */
+static bool console_respawn(void)
+{
+    if (console_in_ep == NULL)
+        return false;
+
+    const char *argv[] = { "console", NULL };
+
+    console_spawner = sched_get_pid();
+    sched_set_spawn_hook(console_spawn_attach);
+    process_t *tc = sched_execve(DEFAULT_CONSOLE_SVR, argv, NULL, "/");
+
+    sched_set_spawn_hook(NULL);
+
+    if (tc == NULL)
+        return false;
+    console_pid = tc->pid;
+    console_active = true;
+    klogi("console: restarted (pid %ld)\n", (int64_t) tc->pid);
+    return true;
+}
+
+/* Restart the console server when its process dies, so a crash (for example a
+ * font fault) does not freeze the session. */
+_Noreturn static void console_watchdog(pid_t pid)
+{
+    (void) pid;
+
+    for (;;) {
+        sched_sleep(1000);
+        if (console_pid == PID_MAX || !console_active)
+            continue;
+        if (process_pid_alive(console_pid))
+            continue;
+        klogw("console: server died, restarting\n");
+        (void) console_respawn();
+    }
+}
+
 bool console_server_start(void)
 {
     fb_info_t *fb = fb_get();
@@ -184,10 +227,20 @@ bool console_server_start(void)
         console_active = false;
         return false;
     }
+    console_pid = tc->pid;
 
     process_t *tf = sched_new("conflush", console_flush_kthread, false);
     if (tf != NULL)
         sched_add(tf);
+
+    static bool watch_started;
+
+    if (!watch_started) {
+        watch_started = true;
+        process_t *tw = sched_new("conwatch", console_watchdog, false);
+        if (tw != NULL)
+            sched_add(tw);
+    }
 
     klogi("console: server started (fb 0x%016lx, %ldx%ld)\n",
           CONSOLE_FB_VADDR, (int64_t) fb->width, (int64_t) fb->height);

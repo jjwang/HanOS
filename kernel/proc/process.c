@@ -90,6 +90,22 @@ process_t *process_lookup(pid_t pid)
     return t;
 }
 
+/* Report whether a pid is still alive, without leaking the process pointer. A
+ * process that died but is not yet reaped already reports dead. */
+bool process_pid_alive(pid_t pid)
+{
+    spinlock_acquire(&process_table_lock);
+
+    process_t *t = process_table[process_table_bucket(pid)];
+    while (t != NULL && t->pid != pid)
+        t = t->table_next;
+
+    bool alive = (t != NULL && t->status != PROC_DEAD);
+
+    spinlock_release(&process_table_lock);
+    return alive;
+}
+
 /* Replace the process working directory with a copy of cwd (or "/"). */
 void process_set_cwd(process_t * t, const char *cwd)
 {
