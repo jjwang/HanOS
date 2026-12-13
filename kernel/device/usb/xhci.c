@@ -2388,10 +2388,47 @@ bool usb_bringup_wait(uint32_t timeout_ms)
     return usb_bringup_done;
 }
 
+/* Re-enumerate the mass storage when it drops. A stick that loses its link
+ * (idle power-down, a wedged USB3 link) clears CCS; nothing re-armed it, so
+ * /data stayed dead until reboot. This thread retries the full recover, which
+ * power-cycles and resets the port, whenever the device was known but is not
+ * ready: at once if the port reports connected, otherwise every few seconds to
+ * revive a stuck link. */
+static _Noreturn void usb_msc_watchdog(pid_t pid)
+{
+    (void) pid;
+    int idle = 0;
+
+    for (;;) {
+        sched_sleep(1000);
+        if (!usb_bringup_done || msc.port == 0 || msc.ready) {
+            idle = 0;
+            continue;
+        }
+        bool conn = msc_port_connected();
+
+        idle++;
+        if (!conn && (idle % 5) != 0)
+            continue;           /* absent: reset the port every 5 seconds */
+        msc_lock();
+        if (!msc.ready) {
+            klogi("USB: mass storage %s on port %u, re-enumerating\n",
+                  conn ? "back" : "unresponsive", (uint32_t) msc.port);
+            msc_recover_full();
+        }
+        msc_unlock();
+    }
+}
+
 void usb_hid_start(void)
 {
     process_t *th = sched_new("usbinit", usb_init_thread, false);
 
     if (th != NULL)
         sched_add(th);
+
+    process_t *w = sched_new("usbwatch", usb_msc_watchdog, false);
+
+    if (w != NULL)
+        sched_add(w);
 }
