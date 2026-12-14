@@ -1,0 +1,6 @@
+var searchData=
+[
+  ['zxdg_5fdecoration_5fmanager_5fv1_5ferror_0',['zxdg_decoration_manager_v1_error',['../da/d67/xdg-decoration-client-protocol_8h.html#ad5ef7a66866ceffceb2d8abcceb73f55',1,'zxdg_decoration_manager_v1_error:&#160;xdg-decoration-client-protocol.h'],['../d0/d4b/xdg-decoration-server-protocol_8h.html#ad5ef7a66866ceffceb2d8abcceb73f55',1,'zxdg_decoration_manager_v1_error:&#160;xdg-decoration-server-protocol.h']]],
+  ['zxdg_5ftoplevel_5fdecoration_5fv1_5ferror_1',['zxdg_toplevel_decoration_v1_error',['../da/d67/xdg-decoration-client-protocol_8h.html#a090bb40ca73a6f58b470415f20f17fc6',1,'zxdg_toplevel_decoration_v1_error:&#160;xdg-decoration-client-protocol.h'],['../d0/d4b/xdg-decoration-server-protocol_8h.html#a090bb40ca73a6f58b470415f20f17fc6',1,'zxdg_toplevel_decoration_v1_error:&#160;xdg-decoration-server-protocol.h']]],
+  ['zxdg_5ftoplevel_5fdecoration_5fv1_5fmode_2',['zxdg_toplevel_decoration_v1_mode',['../dc/d2f/group__iface__zxdg__toplevel__decoration__v1.html#ga6d34192e631e9279d2f8c3c25dd38c9e',1,'zxdg_toplevel_decoration_v1_mode:&#160;xdg-decoration-client-protocol.h'],['../dc/d2f/group__iface__zxdg__toplevel__decoration__v1.html#ga6d34192e631e9279d2f8c3c25dd38c9e',1,'zxdg_toplevel_decoration_v1_mode:&#160;xdg-decoration-server-protocol.h']]]
+];
