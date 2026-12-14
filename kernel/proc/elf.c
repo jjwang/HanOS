@@ -217,52 +217,94 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
         uint64_t page_count =
             DIV_ROUNDUP(misalign + phdr[i].memsz, PAGE_SIZE);
 
-        uint64_t addr =
-            VIRT_TO_PHYS(kmalloc_pages
-                         (page_count * PAGE_SIZE, __func__, __LINE__));
-        if (!addr) {
-            kpanic("ELF(%s): cannot alloc %ld bytes memory",
-                   path_name, page_count * PAGE_SIZE);
-        }
-        phaddr[i] = addr;
-
         uint64_t pf = VMM_FLAGS_DEFAULT | VMM_FLAGS_USERMODE;
-        if (phdr[i].flags & PF_W) {
+        if (phdr[i].flags & PF_W)
             pf |= VMM_FLAG_READWRITE;
-        }
 
         uint64_t virt = phdr[i].vaddr - misalign;
         if (hdr.type == ET_SHARED)
             virt += RTDL_ADDR;
 
-        vmm_map(process->addrspace, virt, addr, page_count, pf);
+        uint64_t delta = (hdr.type == ET_SHARED) ? RTDL_ADDR : 0;
+        vma_map_t *vmap = &process->addrspace->vmas;
 
-        /*
-         * It is better if we set initialized data to zero which is also a NULL
-         * pointer.
-         */
-        memset((void *) PHYS_TO_VIRT(addr), 0, PAGE_SIZE * page_count);
+        /* Two PT_LOAD segments can share a boundary page: a BSS segment's
+         * page-aligned vaddr can fall on the last page of the preceding data
+         * segment. Preserve the existing mapping of that page and back with
+         * fresh zero pages only the pages that no earlier segment mapped. */
+        uint64_t pre = 0;
+
+        while (pre < page_count) {
+            uint64_t va = virt + pre * PAGE_SIZE;
+            bool mapped = false;
+
+            for (uint32_t vi = 0; vi < vmap->len; vi++) {
+                if (va >= vmap->tab[vi].start && va < vmap->tab[vi].end) {
+                    mapped = true;
+                    break;
+                }
+            }
+            if (!mapped)
+                break;
+            pre++;
+        }
+
+        uint64_t new_count = page_count - pre;
+        uint64_t addr = 0;
+
+        if (new_count > 0) {
+            addr = VIRT_TO_PHYS(kmalloc_pages(new_count * PAGE_SIZE,
+                                              __func__, __LINE__));
+            if (!addr) {
+                kpanic("ELF(%s): cannot alloc %ld bytes memory",
+                       path_name, new_count * PAGE_SIZE);
+            }
+            memset((void *) PHYS_TO_VIRT(addr), 0,
+                   PAGE_SIZE * new_count);
+            vmm_map(process->addrspace, virt + pre * PAGE_SIZE, addr,
+                    new_count, pf);
+            vma_add(vmap, virt + pre * PAGE_SIZE,
+                    virt + page_count * PAGE_SIZE, addr, pf);
+        }
+        phaddr[i] = addr;
 
         if (debug_info) {
             klogd("ELF(%s): as 0x%016lx - %ld bytes, map 0x%lx to virt 0x%016lx, "
-                  "PML4 0x%016lx, page count %ld\n",
+                  "PML4 0x%016lx, pages %ld pre %ld\n",
                   path_name, process->addrspace, phdr[i].memsz, addr, virt,
                   process->addrspace == NULL ? NULL : process->addrspace->PML4,
-                  page_count);
+                  page_count, pre);
         }
 
-        mem_map_t m1;
-        m1.vaddr = virt;
-        m1.paddr = addr;
-        m1.np = page_count;
-        m1.flags = pf;
-        m1.kind = 0;
+        uint64_t dst = phdr[i].vaddr + delta;
+        uint64_t copied = 0;
 
-        vma_add(&process->addrspace->vmas, m1.vaddr,
-                m1.vaddr + page_count * PAGE_SIZE, m1.paddr, pf);
+        while (copied < phdr[i].filesz) {
+            uint64_t va = dst & ~(PAGE_SIZE - 1);
+            uint64_t off = dst & (PAGE_SIZE - 1);
+            uint64_t chunk = PAGE_SIZE - off;
+            uint64_t phys = 0;
 
-        memcpy((void *) PHYS_TO_VIRT(addr + misalign),
-               elf_buff + phdr[i].offset, phdr[i].filesz);
+            if (chunk > phdr[i].filesz - copied)
+                chunk = phdr[i].filesz - copied;
+            if (new_count > 0 && dst >= virt + pre * PAGE_SIZE
+                && dst < virt + page_count * PAGE_SIZE)
+                phys = addr + (dst - (virt + pre * PAGE_SIZE));
+            else {
+                for (uint32_t vi = 0; vi < vmap->len; vi++) {
+                    if (va >= vmap->tab[vi].start && va < vmap->tab[vi].end) {
+                        phys = vmap->tab[vi].paddr
+                            + (va - vmap->tab[vi].start);
+                        break;
+                    }
+                }
+            }
+            if (phys != 0)
+                memcpy((void *) PHYS_TO_VIRT(phys),
+                       elf_buff + phdr[i].offset + copied, chunk);
+            dst += chunk;
+            copied += chunk;
+        }
 
         if (debug_info) {
             klogd("ELF(%s): %ld hdr's process binary file size %ld "
