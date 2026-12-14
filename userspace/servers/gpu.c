@@ -22,6 +22,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <time.h>
+#include <stdlib.h>
 #include <pthread.h>
 
 #include <bootinfo.h>
@@ -94,6 +95,19 @@ static int32_t window_x, window_y, window_w, window_h;
  * window layer into desktop_sprite, which the display scans out. */
 static gfx_fb_t console_bg;
 static bool desktop_dirty;
+
+/* Panel rectangles sent by the compositor: the background under them is
+ * downsampled, box-blurred and composited beneath the translucent panel. */
+#define GPU_PANEL_MAX 4
+struct gpu_panel {
+    int x0, y0, x1, y1, rad;
+};
+static struct gpu_panel gpu_panels[GPU_PANEL_MAX];
+static int gpu_panel_n;
+static uint32_t *panel_bg_buf;
+static uint32_t *panel_blur_a;
+static uint32_t *panel_blur_b;
+static int panel_blur_cap;
 
 static uint32_t desktop_period;
 static uint32_t desktop_scroll;
@@ -845,6 +859,258 @@ static void gpu_console_reply(sys_ipc_msg_t *m, sys_ipc_msg_t *rep)
 
 #define GPU_PRESENT_VADDR  0x90000000UL
 
+static int panel_inside(const struct gpu_panel *p, int x, int y)
+{
+    if (x < p->x0 || x >= p->x1 || y < p->y0 || y >= p->y1)
+        return 0;
+    int r = p->rad;
+
+    if (r <= 0)
+        return 1;
+    int cx = x, cy = y;
+
+    if (x < p->x0 + r)
+        cx = p->x0 + r;
+    else if (x >= p->x1 - r)
+        cx = p->x1 - r - 1;
+    if (y < p->y0 + r)
+        cy = p->y0 + r;
+    else if (y >= p->y1 - r)
+        cy = p->y1 - r - 1;
+    int dx = x - cx, dy = y - cy;
+
+    return dx * dx + dy * dy <= r * r;
+}
+
+static uint32_t gpu_bg_pixel(int x, int y)
+{
+    uint32_t rain = 0xFF000000u;
+
+    if (gpu_pci.gen9 && desktop_tex.mem_handle > 0 && desktop_period > 0) {
+        uint32_t ty = desktop_scroll + (uint32_t) y;
+
+        if (ty < desktop_tex.height)
+            rain = 0xFF000000u
+                | (layer_get(&desktop_tex, x, (int) ty) & 0xffffffu);
+    }
+    if (console_bg.mem_handle <= 0)
+        return rain;
+    uint32_t cb = *(uint32_t *) ((uint8_t *) console_bg.obj.cpu_addr
+                                 + (uint64_t) y * console_bg.stride
+                                 + (uint64_t) x * 4);
+    uint32_t a = cb >> 24;
+
+    if (!gpu_pci.gen9)
+        return 0xFF000000u | (cb & 0xffffffu);
+    if (a == 255)
+        return cb | 0xFF000000u;
+    uint32_t ia = 255 - a;
+    uint32_t r = ((cb >> 16) & 0xff)
+        + (((rain >> 16) & 0xff) * ia) / 255;
+    uint32_t g = ((cb >> 8) & 0xff)
+        + (((rain >> 8) & 0xff) * ia) / 255;
+    uint32_t b = (cb & 0xff) + ((rain & 0xff) * ia) / 255;
+
+    if (r > 255)
+        r = 255;
+    if (g > 255)
+        g = 255;
+    if (b > 255)
+        b = 255;
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static void panel_blur_ensure(int n)
+{
+    if (n <= panel_blur_cap)
+        return;
+    uint32_t *a = realloc(panel_blur_a, (size_t) n * 4);
+    uint32_t *b = realloc(panel_blur_b, (size_t) n * 4);
+
+    if (a == NULL || b == NULL)
+        return;
+    panel_blur_a = a;
+    panel_blur_b = b;
+    panel_blur_cap = n;
+}
+
+static void compute_panel_bg(void)
+{
+    if (gpu_panel_n <= 0 || desktop_spr_w == 0 || desktop_spr_h == 0)
+        return;
+    size_t need = (size_t) desktop_spr_w * desktop_spr_h * 4;
+
+    if (panel_bg_buf == NULL) {
+        panel_bg_buf = malloc(need);
+        if (panel_bg_buf == NULL)
+            return;
+    }
+    for (int pi = 0; pi < gpu_panel_n; pi++) {
+        struct gpu_panel p = gpu_panels[pi];
+
+        if (p.x0 < 0)
+            p.x0 = 0;
+        if (p.y0 < 0)
+            p.y0 = 0;
+        if (p.x1 > (int) desktop_spr_w)
+            p.x1 = (int) desktop_spr_w;
+        if (p.y1 > (int) desktop_spr_h)
+            p.y1 = (int) desktop_spr_h;
+        int w = p.x1 - p.x0, h = p.y1 - p.y0;
+
+        if (w < 4 || h < 4)
+            continue;
+        int dw = (w + 3) / 4, dh = (h + 3) / 4;
+
+        panel_blur_ensure(dw * dh);
+        if (panel_blur_a == NULL || panel_blur_b == NULL
+            || panel_blur_cap < dw * dh)
+            continue;
+        uint32_t *a = panel_blur_a;
+        uint32_t *b = panel_blur_b;
+
+        for (int dy = 0; dy < dh; dy++) {
+            int sy0 = p.y0 + dy * 4, sy1 = sy0 + 4;
+
+            if (sy1 > p.y1)
+                sy1 = p.y1;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx0 = p.x0 + dx * 4, sx1 = sx0 + 4;
+
+                if (sx1 > p.x1)
+                    sx1 = p.x1;
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int sy = sy0; sy < sy1; sy++)
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        uint32_t v = gpu_bg_pixel(sx, sy);
+
+                        sr += (v >> 16) & 0xff;
+                        sg += (v >> 8) & 0xff;
+                        sb += v & 0xff;
+                        cnt++;
+                    }
+                if (cnt == 0)
+                    cnt = 1;
+                a[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        }
+        const int R = 2;
+
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sx = dx + k;
+
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= dw)
+                        sx = dw - 1;
+                    uint32_t v = a[dy * dw + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                b[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sy = dy + k;
+
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= dh)
+                        sy = dh - 1;
+                    uint32_t v = b[sy * dw + dx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                a[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        for (int yy = 0; yy < h; yy++)
+            for (int xx = 0; xx < w; xx++) {
+                int u = ((2 * xx + 1) * dw * 128) / w - 128;
+                int v = ((2 * yy + 1) * dh * 128) / h - 128;
+
+                if (u < 0)
+                    u = 0;
+                if (v < 0)
+                    v = 0;
+                if (u > (dw - 1) * 256)
+                    u = (dw - 1) * 256;
+                if (v > (dh - 1) * 256)
+                    v = (dh - 1) * 256;
+                int u0 = u >> 8, v0 = v >> 8;
+                int fu = u & 255, fv = v & 255;
+                int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+                int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+                uint32_t p00 = a[v0 * dw + u0], p10 = a[v0 * dw + u1];
+                uint32_t p01 = a[v1 * dw + u0], p11 = a[v1 * dw + u1];
+                int w00 = (256 - fu) * (256 - fv);
+                int w10 = fu * (256 - fv);
+                int w01 = (256 - fu) * fv;
+                int w11 = fu * fv;
+                uint32_t r = (((p00 >> 16) & 0xff) * w00
+                              + ((p10 >> 16) & 0xff) * w10
+                              + ((p01 >> 16) & 0xff) * w01
+                              + ((p11 >> 16) & 0xff) * w11) >> 16;
+                uint32_t g = (((p00 >> 8) & 0xff) * w00
+                              + ((p10 >> 8) & 0xff) * w10
+                              + ((p01 >> 8) & 0xff) * w01
+                              + ((p11 >> 8) & 0xff) * w11) >> 16;
+                uint32_t bl = ((p00 & 0xff) * w00
+                               + (p10 & 0xff) * w10
+                               + (p01 & 0xff) * w01
+                               + (p11 & 0xff) * w11) >> 16;
+
+                panel_bg_buf[(size_t) (p.y0 + yy) * desktop_spr_w
+                             + (p.x0 + xx)] = 0xFF000000u | (r << 16)
+                    | (g << 8) | bl;
+            }
+    }
+}
+
+/* Premultiplied source over premultiplied destination. */
+static uint32_t blend_premul(uint32_t v, uint32_t d)
+{
+    uint32_t a = v >> 24;
+
+    if (a == 255)
+        return v | 0xFF000000u;
+    uint32_t da = d >> 24;
+    uint32_t ia = 255 - a;
+    uint32_t r = ((v >> 16) & 0xff) + (((d >> 16) & 0xff) * ia) / 255;
+    uint32_t g = ((v >> 8) & 0xff) + (((d >> 8) & 0xff) * ia) / 255;
+    uint32_t b = (v & 0xff) + ((d & 0xff) * ia) / 255;
+    uint32_t oa = a + (da * ia) / 255;
+
+    if (r > 255)
+        r = 255;
+    if (g > 255)
+        g = 255;
+    if (b > 255)
+        b = 255;
+    if (oa > 255)
+        oa = 255;
+    return (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
 /* Restamp the remembered surface over the console sprite. The terminal writes
  * the same surface on every output burst, so this runs once per frame. */
 static void compose_rect(uint8_t *dst, uint64_t dstride,
@@ -872,6 +1138,27 @@ static void compose_rect(uint8_t *dst, uint64_t dstride,
                    (size_t) w * 4);
     }
 
+    if (gpu_panel_n > 0 && panel_bg_buf != NULL) {
+        for (int pi = 0; pi < gpu_panel_n; pi++) {
+            const struct gpu_panel *p = &gpu_panels[pi];
+            int ix0 = x0 > p->x0 ? x0 : p->x0;
+            int iy0 = y0 > p->y0 ? y0 : p->y0;
+            int ix1 = x1 < p->x1 ? x1 : p->x1;
+            int iy1 = y1 < p->y1 ? y1 : p->y1;
+
+            if (ix0 >= ix1 || iy0 >= iy1)
+                continue;
+            for (int y = iy0; y < iy1; y++)
+                for (int x = ix0; x < ix1; x++) {
+                    if (!panel_inside(p, x, y))
+                        continue;
+                    *(uint32_t *) (dst + (uint64_t) y * dstride
+                                   + (uint64_t) x * 4) =
+                        panel_bg_buf[(size_t) y * desktop_spr_w + x];
+                }
+        }
+    }
+
     /* Window layer over the rect. */
     if (win_bo[win_active].mem_handle > 0) {
         const uint8_t *src = (const uint8_t *) win_bo[win_active].obj.cpu_addr;
@@ -886,21 +1173,9 @@ static void compose_rect(uint8_t *dst, uint64_t dstride,
 
             for (int c = 0; c < w; c++) {
                 uint32_t v = s[c];
-                uint32_t a = v >> 24;
 
-                if (a == 255) {
-                    d[c] = v;
-                } else if (a != 0) {
-                    uint32_t dv = d[c];
-                    uint32_t r = (((v >> 16) & 0xff) * a
-                                  + ((dv >> 16) & 0xff) * (255 - a)) / 255;
-                    uint32_t g = (((v >> 8) & 0xff) * a
-                                  + ((dv >> 8) & 0xff) * (255 - a)) / 255;
-                    uint32_t b = ((v & 0xff) * a
-                                  + (dv & 0xff) * (255 - a)) / 255;
-
-                    d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
-                }
+                if (v >> 24)
+                    d[c] = blend_premul(v, d[c]);
             }
         }
     } else if (window_active && present_mapped) {
@@ -922,21 +1197,9 @@ static void compose_rect(uint8_t *dst, uint64_t dstride,
 
                 for (int c = 0; c < ix1 - ix0; c++) {
                     uint32_t v = s[c];
-                    uint32_t a = v >> 24;
 
-                    if (a == 255) {
-                        d[c] = v;
-                    } else if (a != 0) {
-                        uint32_t dv = d[c];
-                        uint32_t r = (((v >> 16) & 0xff) * a
-                                      + ((dv >> 16) & 0xff) * (255 - a)) / 255;
-                        uint32_t g = (((v >> 8) & 0xff) * a
-                                      + ((dv >> 8) & 0xff) * (255 - a)) / 255;
-                        uint32_t b = ((v & 0xff) * a
-                                      + (dv & 0xff) * (255 - a)) / 255;
-
-                        d[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
-                    }
+                    if (v >> 24)
+                        d[c] = blend_premul(v, d[c]);
                 }
             }
         }
@@ -957,6 +1220,9 @@ static void gpu_compose_desktop(void)
     uint8_t *dst = (uint8_t *) dst_fb->obj.cpu_addr;
     uint64_t dstride = dst_fb->stride;
     int n = dmg_n[spr_wr];
+
+    if (gpu_panel_n > 0)
+        compute_panel_bg();
 
     if (n <= 0) {
         /* No damage tracked for this buffer: fall back to a full rebuild so a
@@ -1130,6 +1396,43 @@ static void gpu_serve(sys_ipc_msg_t *m)
         }
         return;
     }
+    if (m->tag == GPU_CURSOR_SHAPE) {
+        skl_cursor_set_shape((int) (int64_t) m->words[0]);
+        return;
+    }
+    if (m->tag == GPU_PANELS) {
+        int n = (int) m->words[0];
+
+        if (n < 0)
+            n = 0;
+        if (n > GPU_PANEL_MAX)
+            n = GPU_PANEL_MAX;
+        int changed = n != gpu_panel_n;
+
+        for (int i = 0; i < n; i++) {
+            uint64_t v = m->words[1 + i];
+            struct gpu_panel p;
+
+            p.x0 = (int) (v & 0xfff);
+            p.y0 = (int) ((v >> 12) & 0xfff);
+            p.x1 = (int) ((v >> 24) & 0xfff);
+            p.y1 = (int) ((v >> 36) & 0xfff);
+            p.rad = (int) ((v >> 48) & 0xf);
+            if (p.x0 != gpu_panels[i].x0 || p.y0 != gpu_panels[i].y0
+                || p.x1 != gpu_panels[i].x1 || p.y1 != gpu_panels[i].y1
+                || p.rad != gpu_panels[i].rad)
+                changed = 1;
+            gpu_panels[i] = p;
+        }
+        gpu_panel_n = n;
+        if (changed) {
+            for (int i = 0; i < n; i++)
+                dmg_add(gpu_panels[i].x0, gpu_panels[i].y0,
+                        gpu_panels[i].x1, gpu_panels[i].y1);
+            desktop_dirty = true;
+        }
+        return;
+    }
     if (m->tag == GPU_WINDOW_SURFACE) {
         gpu_window_reply(m, &rep);
         return;
@@ -1257,6 +1560,18 @@ int main(void)
             if (pthread_create(&th, NULL, rain_scroll_thread, NULL) == 0) {
                 pthread_detach(th);
                 rain_started = true;
+            }
+        }
+        /* The rain scrolls the primary plane in hardware; refresh the panel
+         * backdrops at frame rate so the frosted bars blur the moving backdrop. */
+        if (desktop_active && gpu_pci.gen9 && gpu_panel_n > 0) {
+            uint32_t fr = gfx_pipe_frame();
+
+            if (fr != compose_frame) {
+                for (int i = 0; i < gpu_panel_n; i++)
+                    dmg_add(gpu_panels[i].x0, gpu_panels[i].y0,
+                            gpu_panels[i].x1, gpu_panels[i].y1);
+                desktop_dirty = true;
             }
         }
         /* Compose at most once per display frame so the triple buffer rotates

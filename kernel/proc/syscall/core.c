@@ -4371,6 +4371,206 @@ static kernel_object_t *disp_win_obj;
 static memobj_t *disp_win_mo;
 static int64_t disp_x, disp_y, disp_w, disp_h;
 
+#define DISP_PANEL_MAX 4
+struct disp_panel {
+    int x0, y0, x1, y1, rad;
+};
+static struct disp_panel disp_panels[DISP_PANEL_MAX];
+static int disp_panel_n;
+
+static int disp_panel_inside(const struct disp_panel *p, int x, int y)
+{
+    if (x < p->x0 || x >= p->x1 || y < p->y0 || y >= p->y1)
+        return 0;
+    int r = p->rad;
+
+    if (r <= 0)
+        return 1;
+    int cx = x, cy = y;
+
+    if (x < p->x0 + r)
+        cx = p->x0 + r;
+    else if (x >= p->x1 - r)
+        cx = p->x1 - r - 1;
+    if (y < p->y0 + r)
+        cy = p->y0 + r;
+    else if (y >= p->y1 - r)
+        cy = p->y1 - r - 1;
+    int dx = x - cx, dy = y - cy;
+
+    return dx * dx + dy * dy <= r * r;
+}
+
+struct disp_pblur {
+    struct disp_panel p;
+    int dw, dh;
+    uint32_t *grid;
+};
+
+static uint32_t disp_blur_pixel(const struct disp_pblur *pb, int x, int y)
+{
+    int pw = pb->p.x1 - pb->p.x0, ph = pb->p.y1 - pb->p.y0;
+    int xx = x - pb->p.x0, yy = y - pb->p.y0;
+    int dw = pb->dw, dh = pb->dh;
+    int u = ((2 * xx + 1) * dw * 128) / pw - 128;
+    int v = ((2 * yy + 1) * dh * 128) / ph - 128;
+
+    if (u < 0)
+        u = 0;
+    if (v < 0)
+        v = 0;
+    if (u > (dw - 1) * 256)
+        u = (dw - 1) * 256;
+    if (v > (dh - 1) * 256)
+        v = (dh - 1) * 256;
+    int u0 = u >> 8, v0 = v >> 8;
+    int fu = u & 255, fv = v & 255;
+    int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+    int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+    uint32_t p00 = pb->grid[v0 * dw + u0], p10 = pb->grid[v0 * dw + u1];
+    uint32_t p01 = pb->grid[v1 * dw + u0], p11 = pb->grid[v1 * dw + u1];
+    int w00 = (256 - fu) * (256 - fv), w10 = fu * (256 - fv);
+    int w01 = (256 - fu) * fv, w11 = fu * fv;
+    uint32_t r = (((p00 >> 16) & 0xff) * w00
+                  + ((p10 >> 16) & 0xff) * w10
+                  + ((p01 >> 16) & 0xff) * w01
+                  + ((p11 >> 16) & 0xff) * w11) >> 16;
+    uint32_t g = (((p00 >> 8) & 0xff) * w00
+                  + ((p10 >> 8) & 0xff) * w10
+                  + ((p01 >> 8) & 0xff) * w01
+                  + ((p11 >> 8) & 0xff) * w11) >> 16;
+    uint32_t b = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10
+                  + (p01 & 0xff) * w01 + (p11 & 0xff) * w11) >> 16;
+
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+/* Build a downsampled, separable box-blurred copy of the background under each
+ * panel that intersects [row0, row1). The blur works on the opaque background
+ * RGB, so its cost stays bounded by the panel rectangles. */
+static int disp_prepare_blur(fb_info_t * fb, uint64_t pitch, uint64_t fw,
+                             uint64_t fh, int64_t row0, int64_t row1,
+                             struct disp_pblur * out)
+{
+    int n = 0;
+
+    for (int i = 0; i < disp_panel_n && n < DISP_PANEL_MAX; i++) {
+        struct disp_panel p = disp_panels[i];
+
+        if (p.x0 < 0)
+            p.x0 = 0;
+        if (p.y0 < 0)
+            p.y0 = 0;
+        if (p.x1 > (int) fw)
+            p.x1 = (int) fw;
+        if (p.y1 > (int) fh)
+            p.y1 = (int) fh;
+        if (p.x1 <= p.x0 || p.y1 <= p.y0)
+            continue;
+        if (p.y1 <= row0 || p.y0 >= row1)
+            continue;
+        int w = p.x1 - p.x0, h = p.y1 - p.y0;
+        int dw = (w + 3) / 4, dh = (h + 3) / 4;
+        uint32_t *grid = kmalloc((uint64_t) dw * dh * 4);
+        uint32_t *tmp = kmalloc((uint64_t) dw * dh * 4);
+
+        if (grid == NULL || tmp == NULL) {
+            if (grid != NULL)
+                kmfree(grid);
+            if (tmp != NULL)
+                kmfree(tmp);
+            continue;
+        }
+        for (int dy = 0; dy < dh; dy++) {
+            int sy0 = p.y0 + dy * 4;
+            int sy1 = sy0 + 4;
+
+            if (sy1 > p.y1)
+                sy1 = p.y1;
+            for (int dx = 0; dx < dw; dx++) {
+                int sx0 = p.x0 + dx * 4;
+                int sx1 = sx0 + 4;
+
+                if (sx1 > p.x1)
+                    sx1 = p.x1;
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int sy = sy0; sy < sy1; sy++) {
+                    const uint32_t *brow =
+                        (const uint32_t *) (fb->bg + (uint64_t) sy * pitch);
+
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        uint32_t v = brow[sx];
+
+                        sr += (v >> 16) & 0xff;
+                        sg += (v >> 8) & 0xff;
+                        sb += v & 0xff;
+                        cnt++;
+                    }
+                }
+                if (cnt == 0)
+                    cnt = 1;
+                grid[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        }
+        const int R = 2;
+
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sx = dx + k;
+
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= dw)
+                        sx = dw - 1;
+                    uint32_t v = grid[dy * dw + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                tmp[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                uint32_t sr = 0, sg = 0, sb = 0;
+                int cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sy = dy + k;
+
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= dh)
+                        sy = dh - 1;
+                    uint32_t v = tmp[sy * dw + dx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                grid[dy * dw + dx] = 0xFF000000u | ((sr / cnt) << 16)
+                    | ((sg / cnt) << 8) | (sb / cnt);
+            }
+        kmfree(tmp);
+        out[n].p = p;
+        out[n].dw = dw;
+        out[n].dh = dh;
+        out[n].grid = grid;
+        n++;
+    }
+    return n;
+}
+
 /* Compose the console background and the last presented window into the real
  * framebuffer. The console draws into fb->bg, so a console repaint never
  * covers the window: every commit rebuilds background + window on top. */
@@ -4412,6 +4612,8 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
         y1 = (int64_t) fh;
     int64_t cw = x1 - x0, ch = y1 - y0;
     bool have_win = (disp_win_mo != NULL && cw > 0 && ch > 0);
+    struct disp_pblur pbl[DISP_PANEL_MAX];
+    int npb = disp_prepare_blur(fb, pitch, fw, fh, row0, row1, pbl);
 
     /* Compose each scan line (background plus the window) in a scratch row and
      * write it once. Copying the whole background first and then overlaying the
@@ -4423,14 +4625,37 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
     for (uint64_t r = (uint64_t) row0; r < (uint64_t) row1; r++) {
         const uint8_t *bgr = fb->bg + r * pitch;
         uint8_t *dst = fb->addr + r * pitch;
+        bool win_row = have_win && line != NULL && wrow != NULL
+            && (int64_t) r >= y0 && (int64_t) r < y1;
 
-        if (!have_win || line == NULL || wrow == NULL
-            || (int64_t) r < y0 || (int64_t) r >= y1) {
+        if (!win_row && npb == 0) {
             memcpy(dst, bgr, (size_t) fw * 4);
             continue;
         }
 
-        memcpy(line, bgr, (size_t) fw * 4);
+        uint8_t *rowbuf = win_row ? line : dst;
+
+        memcpy(rowbuf, bgr, (size_t) fw * 4);
+
+        /* Replace the panel backdrop with its blurred copy. */
+        if (npb > 0) {
+            uint32_t *rp = (uint32_t *) rowbuf;
+
+            for (int pi = 0; pi < npb; pi++) {
+                const struct disp_pblur *pb = &pbl[pi];
+
+                if ((int) r < pb->p.y0 || (int) r >= pb->p.y1)
+                    continue;
+                for (int px = pb->p.x0; px < pb->p.x1; px++) {
+                    if (!disp_panel_inside(&pb->p, px, (int) r))
+                        continue;
+                    rp[px] = disp_blur_pixel(pb, px, (int) r);
+                }
+            }
+        }
+        if (!win_row)
+            continue;
+
         uint64_t soff = (uint64_t) ((int64_t) r - disp_y)
             * (uint64_t) disp_w * 4 + (uint64_t) (x0 - disp_x) * 4;
 
@@ -4439,10 +4664,7 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
         uint32_t *l = (uint32_t *) line + x0;
         const uint32_t *w = (const uint32_t *) wrow;
 
-        /* Blend the window layer over the background pixel by pixel, the same
-         * way the GPU compose does. A binary "any alpha paints it" left
-         * anti-aliased edges (cursor, shadows, dock, menu bar) hard and grey
-         * on the framebuffer path. */
+        /* Blend the premultiplied window layer over the opaque background. */
         for (int64_t c = 0; c < cw; c++) {
             uint32_t v = w[c];
             uint32_t a = v >> 24;
@@ -4451,14 +4673,20 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
                 l[c] = v;
             } else if (a != 0) {
                 uint32_t dv = l[c];
-                uint32_t r = (((v >> 16) & 0xff) * a
-                              + ((dv >> 16) & 0xff) * (255 - a)) / 255;
-                uint32_t g = (((v >> 8) & 0xff) * a
-                              + ((dv >> 8) & 0xff) * (255 - a)) / 255;
-                uint32_t b = ((v & 0xff) * a
-                              + (dv & 0xff) * (255 - a)) / 255;
+                uint32_t ia = 255 - a;
+                uint32_t rr = ((v >> 16) & 0xff)
+                    + (((dv >> 16) & 0xff) * ia) / 255;
+                uint32_t gg = ((v >> 8) & 0xff)
+                    + (((dv >> 8) & 0xff) * ia) / 255;
+                uint32_t bb = (v & 0xff) + ((dv & 0xff) * ia) / 255;
 
-                l[c] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                if (rr > 255)
+                    rr = 255;
+                if (gg > 255)
+                    gg = 255;
+                if (bb > 255)
+                    bb = 255;
+                l[c] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
             }
         }
         memcpy(dst, line, (size_t) fw * 4);
@@ -4467,6 +4695,9 @@ static int64_t display_commit_rows(int64_t row0, int64_t row1)
         kmfree(line);
     if (wrow != NULL)
         kmfree(wrow);
+    for (int pi = 0; pi < npb; pi++)
+        if (pbl[pi].grid != NULL)
+            kmfree(pbl[pi].grid);
     cpu_set_errno(0);
     return 0;
 }
@@ -4487,6 +4718,42 @@ int64_t k_display_commit(int64_t x0, int64_t y0, int64_t x1, int64_t y1)
         r1 = fh;
     }
     return display_commit_rows(r0, r1);
+}
+
+int64_t k_display_panels(const uint64_t * rects, int64_t n)
+{
+    cpu_set_errno(0);
+    if (n < 0 || n > DISP_PANEL_MAX) {
+        cpu_set_errno(EINVAL);
+        return -1;
+    }
+    uint64_t pk[DISP_PANEL_MAX];
+
+    if (n > 0 && copy_from_user(pk, rects, (uint64_t) n * 8) != 0) {
+        cpu_set_errno(EFAULT);
+        return -1;
+    }
+    int j = 0;
+
+    for (int i = 0; i < n && j < DISP_PANEL_MAX; i++) {
+        uint64_t v = pk[i];
+        int x0 = (int) (v & 0xfff);
+        int y0 = (int) ((v >> 12) & 0xfff);
+        int x1 = (int) ((v >> 24) & 0xfff);
+        int y1 = (int) ((v >> 36) & 0xfff);
+        int rad = (int) ((v >> 48) & 0xf);
+
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+        disp_panels[j].x0 = x0;
+        disp_panels[j].y0 = y0;
+        disp_panels[j].x1 = x1;
+        disp_panels[j].y1 = y1;
+        disp_panels[j].rad = rad;
+        j++;
+    }
+    disp_panel_n = j;
+    return 0;
 }
 
 int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
@@ -4689,6 +4956,7 @@ syscall_ptr_t syscall_funcs[SYSCALL_TABLE_SIZE] = {
 
     [SYSCALL_DISPLAY_PRESENT] = (syscall_ptr_t) k_display_present,
     [SYSCALL_DISPLAY_COMMIT] = (syscall_ptr_t) k_display_commit,
+    [SYSCALL_DISPLAY_PANELS] = (syscall_ptr_t) k_display_panels,
     [SYSCALL_SERVICE_ENDPOINT] = (syscall_ptr_t) k_service_endpoint,
     [SYSCALL_GETRANDOM] = (syscall_ptr_t) k_getentropy,
     [SYSCALL_DEBUGLOG] = (syscall_ptr_t) k_debug_log,

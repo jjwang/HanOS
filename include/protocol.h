@@ -142,6 +142,8 @@
 #define GPU_CONSOLE_FLUSH   0xC5   /* the console redrew its background buffer */
 #define GPU_WINDOW_SURFACE  0xC6   /* out: words[1..3]=w,h,stride; xfer[0..1]=two layers */
 #define GPU_WINDOW_FRAME    0xC7   /* words[0]=layer index; reply after compose */
+#define GPU_PANELS          0xC8   /* words[0]=n; words[1..4]=packed panel rects */
+#define GPU_CURSOR_SHAPE    0xC9   /* words[0]=cursor_shape */
 
 /* MM server (SVC_MM). The allocator stays in the kernel; the server answers
  * meminfo from a read-only stats primitive. */

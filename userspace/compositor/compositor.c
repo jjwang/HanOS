@@ -11,6 +11,7 @@
 #include <wayland-server-core.h>
 #include <wayland-server.h>
 #include <sysfunc.h>
+#include <cursor_images.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <protocol.h>
@@ -39,6 +40,7 @@
 
 /* Global menu bar height. */
 #define MENUBAR_H 24
+#define MENU_N 3
 #define DOCK_MAX_APPS 10
 
 static int g_desk_w = DESK_W;
@@ -179,6 +181,11 @@ static int dock_hit(int32_t x, int32_t y);
 static int dock_collect(struct surface **rep, char ids[][64]);
 static void draw_dock(uint32_t * desk, int rw);
 static void draw_menubar(uint32_t * desk, int rw);
+struct panel_rect {
+    int x, y, w, h, rad;
+};
+#define PANEL_MAX 4
+static int collect_panels(struct panel_rect *out, int max);
 static bool menubar_press(int32_t x, int32_t y);
 static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 
@@ -1972,7 +1979,9 @@ static void chrome_line(uint32_t * desk, int rw, int x0, int y0, int x1,
         }
 }
 
-/* Straight-alpha over of argb onto the pixel, result opaque. */
+/* Premultiplied-alpha over of a straight-alpha colour onto the desk layer.
+ * Stores premultiplied colour and alpha so translucent panels and text keep
+ * a correct alpha when the GPU or framebuffer path scans the layer out. */
 static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
 {
     if (x < 0 || x >= rw || y < 0 || y >= g_desk_h)
@@ -1981,18 +1990,28 @@ static void chrome_blend(uint32_t * desk, int rw, int x, int y, uint32_t argb)
 
     if (sa == 0)
         return;
-    if (sa >= 250) {
-        desk[(size_t) y * rw + x] = argb | 0xFF000000u;
+    uint32_t *pp = &desk[(size_t) y * rw + x];
+
+    if (sa >= 255) {
+        *pp = argb | 0xFF000000u;
         return;
     }
-    uint32_t d = desk[(size_t) y * rw + x];
     uint32_t sr = (argb >> 16) & 0xff, sg = (argb >> 8) & 0xff, sb = argb & 0xff;
+    uint32_t pr = sr * sa / 255, pg = sg * sa / 255, pb = sb * sa / 255;
+    uint32_t d = *pp;
+    uint32_t da = d >> 24;
+    uint32_t ia = 255 - sa;
     uint32_t dr = (d >> 16) & 0xff, dg = (d >> 8) & 0xff, db = d & 0xff;
-    uint32_t r = (sr * sa + dr * (255 - sa)) / 255;
-    uint32_t g = (sg * sa + dg * (255 - sa)) / 255;
-    uint32_t b = (sb * sa + db * (255 - sa)) / 255;
+    uint32_t r = pr + dr * ia / 255;
+    uint32_t g = pg + dg * ia / 255;
+    uint32_t b = pb + db * ia / 255;
+    uint32_t a = sa + da * ia / 255;
 
-    desk[(size_t) y * rw + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    if (a > 255) a = 255;
+    *pp = (a << 24) | (r << 16) | (g << 8) | b;
 }
 
 /* Blend color c at an 0..16 coverage so curved edges are antialiased. */
@@ -2377,8 +2396,13 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
                 }
                 if (cov >= 1.0f)
                     continue;   /* fully inside: keep the drawn pixel */
-                *pp = ((uint32_t) (cov * 255.0f + 0.5f) << 24)
-                    | (*pp & 0xffffffu);
+                uint32_t c = (uint32_t) (cov * 255.0f + 0.5f);
+                uint32_t a = ((*pp >> 24) * c) / 255;
+                uint32_t r = (((*pp >> 16) & 0xff) * c) / 255;
+                uint32_t g = (((*pp >> 8) & 0xff) * c) / 255;
+                uint32_t b = ((*pp & 0xff) * c) / 255;
+
+                *pp = (a << 24) | (r << 16) | (g << 8) | b;
             }
     }
 }
@@ -2430,13 +2454,31 @@ static void put_premul(uint32_t * desk, int rw, int X, int Y, int r, int g,
         | ((uint32_t) og << 8) | (uint32_t) ob;
 }
 
+/* Analytic coverage of a rounded rectangle at pixel (xx, yy). */
+static float round_cov(int xx, int yy, int w, int h, int rad)
+{
+    float hw = w * 0.5f, hh = h * 0.5f, rr = (float) rad;
+    float px = (float) xx + 0.5f, py = (float) yy + 0.5f;
+    float qx = (px > hw ? px - hw : hw - px) - (hw - rr);
+    float qy = (py > hh ? py - hh : hh - py) - (hh - rr);
+    float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
+    float m = qx > qy ? qx : qy;
+    float d = aa_sqrt(ax * ax + ay * ay) + (m < 0 ? m : 0) - rr;
+    float cov = 0.5f - d;
+
+    if (cov <= 0.0f)
+        return 0.0f;
+    if (cov > 1.0f)
+        return 1.0f;
+    return cov;
+}
+
 /* Filled rounded rectangle with antialiased corners (all four). */
 static void chrome_round_rect(uint32_t * desk, int rw, int x, int y, int w,
                               int h, int rad, uint32_t argb)
 {
     if (w <= 0 || h <= 0)
         return;
-    float hw = w * 0.5f, hh = h * 0.5f, rr = (float) rad;
     uint32_t base_a = (argb >> 24) & 0xff;
 
     for (int yy = 0; yy < h; yy++)
@@ -2445,24 +2487,222 @@ static void chrome_round_rect(uint32_t * desk, int rw, int x, int y, int w,
 
             if (X < 0 || X >= rw || Y < 0 || Y >= g_desk_h)
                 continue;
-            float px = (float) xx + 0.5f, py = (float) yy + 0.5f;
-            float qx = (px > hw ? px - hw : hw - px) - (hw - rr);
-            float qy = (py > hh ? py - hh : hh - py) - (hh - rr);
-            float ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-            float m = qx > qy ? qx : qy;
-            float d = aa_sqrt(ax * ax + ay * ay) + (m < 0 ? m : 0) - rr;
-            float cov = 0.5f - d;
+            float cov = round_cov(xx, yy, w, h, rad);
 
             if (cov <= 0.0f)
                 continue;
-            if (cov > 1.0f)
-                cov = 1.0f;
             uint32_t a = (uint32_t) ((float) base_a * cov + 0.5f);
 
             if (a)
                 put_premul(desk, rw, X, Y, (argb >> 16) & 0xff,
                            (argb >> 8) & 0xff, argb & 0xff, (int) a);
         }
+}
+
+static void chrome_fill_alpha(uint32_t * desk, int rw, int x, int y, int w,
+                              int h, uint32_t argb)
+{
+    int r = (argb >> 16) & 0xff, g = (argb >> 8) & 0xff, b = argb & 0xff;
+    int a = (argb >> 24) & 0xff;
+
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++)
+            put_premul(desk, rw, x + xx, y + yy, r, g, b, a);
+}
+
+/* Downsample the desk layer under a panel, run a separable box blur on the
+ * premultiplied pixels, and write the blurred backdrop back inside the panel's
+ * rounded shape. The translucent panel is then composited over it. */
+#define BLUR_DS 4
+static uint32_t *blur_buf_a;
+static uint32_t *blur_buf_b;
+static int blur_buf_cap;
+
+static void blur_ensure(int n)
+{
+    if (n <= blur_buf_cap)
+        return;
+    uint32_t *a = realloc(blur_buf_a, (size_t) n * 4);
+    uint32_t *b = realloc(blur_buf_b, (size_t) n * 4);
+
+    if (a == NULL || b == NULL)
+        return;
+    blur_buf_a = a;
+    blur_buf_b = b;
+    blur_buf_cap = n;
+}
+
+static void blur_panel_rect(uint32_t * desk, int rw, const struct panel_rect *pr)
+{
+    int x0 = pr->x, y0 = pr->y, w = pr->w, h = pr->h, rad = pr->rad;
+
+    if (x0 < 0) {
+        w += x0;
+        x0 = 0;
+    }
+    if (y0 < 0) {
+        h += y0;
+        y0 = 0;
+    }
+    if (x0 + w > g_desk_w)
+        w = g_desk_w - x0;
+    if (y0 + h > g_desk_h)
+        h = g_desk_h - y0;
+    if (w < 4 || h < 4)
+        return;
+    int dw = (w + BLUR_DS - 1) / BLUR_DS;
+    int dh = (h + BLUR_DS - 1) / BLUR_DS;
+
+    blur_ensure(dw * dh);
+    if (blur_buf_a == NULL || blur_buf_b == NULL || blur_buf_cap < dw * dh)
+        return;
+    uint32_t *a = blur_buf_a;
+    uint32_t *b = blur_buf_b;
+
+    for (int dy = 0; dy < dh; dy++) {
+        int sy0 = dy * BLUR_DS, sy1 = sy0 + BLUR_DS;
+
+        if (sy1 > h)
+            sy1 = h;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx0 = dx * BLUR_DS, sx1 = sx0 + BLUR_DS;
+
+            if (sx1 > w)
+                sx1 = w;
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            for (int sy = sy0; sy < sy1; sy++)
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t v = desk[(size_t) (y0 + sy) * rw + (x0 + sx)];
+
+                    sa += v >> 24;
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+            if (cnt == 0)
+                cnt = 1;
+            a[dy * dw + dx] = ((sa / cnt) << 24) | ((sr / cnt) << 16)
+                | ((sg / cnt) << 8) | (sb / cnt);
+        }
+    }
+    /* horizontal box blur, radius 2 on the downsampled grid */
+    const int R = 2;
+
+    for (int dy = 0; dy < dh; dy++)
+        for (int dx = 0; dx < dw; dx++) {
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            for (int k = -R; k <= R; k++) {
+                int sx = dx + k;
+
+                if (sx < 0)
+                    sx = 0;
+                if (sx >= dw)
+                    sx = dw - 1;
+                uint32_t v = a[dy * dw + sx];
+
+                sa += v >> 24;
+                sr += (v >> 16) & 0xff;
+                sg += (v >> 8) & 0xff;
+                sb += v & 0xff;
+                cnt++;
+            }
+            b[dy * dw + dx] = ((sa / cnt) << 24) | ((sr / cnt) << 16)
+                | ((sg / cnt) << 8) | (sb / cnt);
+        }
+    /* vertical box blur back into a */
+    for (int dy = 0; dy < dh; dy++)
+        for (int dx = 0; dx < dw; dx++) {
+            uint32_t sa = 0, sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            for (int k = -R; k <= R; k++) {
+                int sy = dy + k;
+
+                if (sy < 0)
+                    sy = 0;
+                if (sy >= dh)
+                    sy = dh - 1;
+                uint32_t v = b[sy * dw + dx];
+
+                sa += v >> 24;
+                sr += (v >> 16) & 0xff;
+                sg += (v >> 8) & 0xff;
+                sb += v & 0xff;
+                cnt++;
+            }
+            a[dy * dw + dx] = ((sa / cnt) << 24) | ((sr / cnt) << 16)
+                | ((sg / cnt) << 8) | (sb / cnt);
+        }
+    /* bilinear upsample and mask by the rounded shape */
+    for (int yy = 0; yy < h; yy++)
+        for (int xx = 0; xx < w; xx++) {
+            float cov = round_cov(xx, yy, w, h, rad);
+
+            if (cov <= 0.0f)
+                continue;
+            int u = ((2 * xx + 1) * dw * 128 / w) - 128;
+            int v = ((2 * yy + 1) * dh * 128 / h) - 128;
+
+            if (u < 0)
+                u = 0;
+            if (v < 0)
+                v = 0;
+            if (u > (dw - 1) * 256)
+                u = (dw - 1) * 256;
+            if (v > (dh - 1) * 256)
+                v = (dh - 1) * 256;
+            int u0 = u >> 8, v0 = v >> 8;
+            int fu = u & 255, fv = v & 255;
+            int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+            int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+            uint32_t p00 = a[v0 * dw + u0], p10 = a[v0 * dw + u1];
+            uint32_t p01 = a[v1 * dw + u0], p11 = a[v1 * dw + u1];
+            int w00 = (256 - fu) * (256 - fv), w10 = fu * (256 - fv);
+            int w01 = (256 - fu) * fv, w11 = fu * fv;
+            uint32_t ba = (((p00 >> 24) & 0xff) * w00
+                           + ((p10 >> 24) & 0xff) * w10
+                           + ((p01 >> 24) & 0xff) * w01
+                           + ((p11 >> 24) & 0xff) * w11) >> 16;
+            uint32_t br = (((p00 >> 16) & 0xff) * w00
+                           + ((p10 >> 16) & 0xff) * w10
+                           + ((p01 >> 16) & 0xff) * w01
+                           + ((p11 >> 16) & 0xff) * w11) >> 16;
+            uint32_t bg = (((p00 >> 8) & 0xff) * w00
+                           + ((p10 >> 8) & 0xff) * w10
+                           + ((p01 >> 8) & 0xff) * w01
+                           + ((p11 >> 8) & 0xff) * w11) >> 16;
+            uint32_t bb = ((p00 & 0xff) * w00 + (p10 & 0xff) * w10
+                           + (p01 & 0xff) * w01 + (p11 & 0xff) * w11) >> 16;
+            uint32_t *pp = &desk[(size_t) (y0 + yy) * rw + (x0 + xx)];
+
+            if (cov >= 1.0f) {
+                *pp = (ba << 24) | (br << 16) | (bg << 8) | bb;
+            } else {
+                uint32_t o = *pp;
+                uint32_t oc = (uint32_t) (cov * 255.0f + 0.5f);
+                uint32_t ic = 255 - oc;
+                uint32_t na = (((ba) * oc) + ((o >> 24) & 0xff) * ic) / 255;
+                uint32_t nr = (((br) * oc)
+                               + ((o >> 16) & 0xff) * ic) / 255;
+                uint32_t ng = (((bg) * oc)
+                               + ((o >> 8) & 0xff) * ic) / 255;
+                uint32_t nb = (((bb) * oc) + (o & 0xff) * ic) / 255;
+
+                *pp = (na << 24) | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+}
+
+static void blur_panels(uint32_t * desk, int rw, const struct panel_rect *p,
+                        int n)
+{
+    for (int i = 0; i < n; i++)
+        blur_panel_rect(desk, rw, &p[i]);
 }
 
 /* Collect one representative (topmost) surface per running app_id. */
@@ -2708,9 +2948,26 @@ static struct dock_icon *icon_get(const char *id)
 
     const char *dirs[2] = { "/usr/share/icons/", "/data/usr/share/icons/" };
     char path[128];
+    const char *alias = name;
+
+    if (strcmp(name, "bash") == 0 || strcmp(name, "sh") == 0
+        || strcmp(name, "shell") == 0 || strstr(name, "terminal") != NULL
+        || strstr(name, "console") != NULL)
+        alias = "terminal";
+    else if (strstr(name, "browser") != NULL || strstr(name, "firefox") != NULL
+             || strstr(name, "chrom") != NULL || strstr(name, "web") != NULL)
+        alias = "browser";
+    else if (strstr(name, "editor") != NULL || strstr(name, "python") != NULL
+             || strstr(name, "vim") != NULL || strstr(name, "code") != NULL)
+        alias = "editor";
+    else if (strstr(name, "files") != NULL || strstr(name, "nautilus") != NULL
+             || strstr(name, "file") != NULL)
+        alias = "files";
+    else if (strstr(name, "settings") != NULL || strstr(name, "config") != NULL)
+        alias = "settings";
 
     for (int d = 0; d < 2 && ic->px == NULL; d++) {
-        snprintf(path, sizeof(path), "%s%s.png", dirs[d], name);
+        snprintf(path, sizeof(path), "%s%s.png", dirs[d], alias);
         png_load(path, &ic->px, &ic->w, &ic->h);
     }
     for (int d = 0; d < 2 && ic->px == NULL; d++) {
@@ -2798,6 +3055,106 @@ static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
         }
 }
 
+static struct surface *menu_focus_surface(void)
+{
+    struct surface *f = g_focus;
+
+    if (f == NULL)
+        return NULL;
+    for (int i = 0; i < g_nsurf; i++)
+        if (g_surf[i] == f)
+            return f;
+    return NULL;
+}
+
+static int collect_panels(struct panel_rect * out, int max)
+{
+    int n = 0;
+    struct surface *rep[DOCK_MAX_APPS];
+    char ids[DOCK_MAX_APPS][64];
+    int dn = dock_collect(rep, ids);
+
+    if (dn > 0 && n < max) {
+        int x0, y0;
+
+        dock_layout(dn, &x0, &y0);
+        int total = dn * DOCK_ICON + (dn - 1) * DOCK_GAP;
+
+        out[n].x = x0 - DOCK_PAD;
+        out[n].y = y0 - DOCK_PAD;
+        out[n].w = total + 2 * DOCK_PAD;
+        out[n].h = DOCK_ICON + 2 * DOCK_PAD;
+        out[n].rad = 14;
+        n++;
+    }
+    if (g_nsurf > 0 && n < max) {
+        out[n].x = 0;
+        out[n].y = 0;
+        out[n].w = g_desk_w;
+        out[n].h = MENUBAR_H;
+        out[n].rad = 0;
+        n++;
+    }
+    if (g_menu_open && n < max) {
+        out[n].x = 8;
+        out[n].y = MENUBAR_H;
+        out[n].w = 210;
+        out[n].h = MENU_N * 26 + 8;
+        out[n].rad = 10;
+        n++;
+    }
+    struct surface *f = menu_focus_surface();
+
+    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count
+        && n < max) {
+        int mi = g_open_menu;
+        int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
+        int rows = f->menu_defs[mi].item_count;
+
+        out[n].x = dx;
+        out[n].y = MENUBAR_H;
+        out[n].w = 220;
+        out[n].h = rows * 26 + 8;
+        out[n].rad = 10;
+        n++;
+    }
+    return n;
+}
+
+static uint64_t pack_panel_rect(const struct panel_rect *p)
+{
+    uint64_t x0 = (uint64_t) (p->x < 0 ? 0 : p->x) & 0xfff;
+    uint64_t y0 = (uint64_t) (p->y < 0 ? 0 : p->y) & 0xfff;
+    uint64_t x1 = (uint64_t) (p->x + p->w) & 0xfff;
+    uint64_t y1 = (uint64_t) (p->y + p->h) & 0xfff;
+    uint64_t r = (uint64_t) p->rad & 0xf;
+
+    return x0 | (y0 << 12) | (x1 << 24) | (y1 << 36) | (r << 48);
+}
+
+static void publish_panels(const struct panel_rect *p, int n)
+{
+    uint64_t packed[PANEL_MAX];
+    int count = n > PANEL_MAX ? PANEL_MAX : n;
+
+    for (int i = 0; i < count; i++)
+        packed[i] = pack_panel_rect(&p[i]);
+    if (g_win_active) {
+        if (g_gpu_ep <= 0)
+            return;
+        sys_ipc_msg_t m;
+
+        memset(&m, 0, sizeof(m));
+        m.tag = GPU_PANELS;
+        m.words[0] = (uint64_t) count;
+        for (int i = 0; i < count; i++)
+            m.words[1 + i] = packed[i];
+        sys_ipc_send(g_gpu_ep, &m);
+    } else {
+        sys_display_panels(packed, count);
+    }
+}
+
 static void draw_dock(uint32_t * desk, int rw)
 {
     struct surface *rep[DOCK_MAX_APPS];
@@ -2814,7 +3171,7 @@ static void draw_dock(uint32_t * desk, int rw)
 
     chrome_round_rect(desk, rw, x0 - DOCK_PAD, y0 - DOCK_PAD,
                       total + 2 * DOCK_PAD, DOCK_ICON + 2 * DOCK_PAD, 14,
-                      0xD82A2A2C);
+                      0xC82A2A2C);
 
     for (int i = 0; i < n; i++) {
         int ix = x0 + i * (DOCK_ICON + DOCK_GAP), iy = y0, sz = DOCK_ICON;
@@ -2978,7 +3335,6 @@ static void bind_appmenu(struct wl_client *c, void *data, uint32_t v,
 }
 
 static const char *g_menu_items[] = { "About HanOS", "Close Window", "Quit" };
-#define MENU_N 3
 
 static void menu_action(int idx)
 {
@@ -3149,8 +3505,8 @@ static void draw_menubar(uint32_t * desk, int rw)
 
     /* Opaque bar: a translucent bar lets the moving rain show through and the
      * straight-alpha text blends into it, which reads as blurry. */
-    chrome_fill(desk, rw, 0, 0, g_desk_w, MENUBAR_H, 0xFFE8E9EE);
-    chrome_fill(desk, rw, 0, MENUBAR_H - 1, g_desk_w, 1, 0xFFB9BAC0);
+    chrome_fill_alpha(desk, rw, 0, 0, g_desk_w, MENUBAR_H, 0xCCE8E9EE);
+    chrome_fill_alpha(desk, rw, 0, MENUBAR_H - 1, g_desk_w, 1, 0x66B9BAC0);
 
     uint32_t ink = 0xFF1C1C20;
     struct surface *f = g_focus;
@@ -3209,7 +3565,7 @@ static void draw_menubar(uint32_t * desk, int rw)
 
     if (g_menu_open) {
         chrome_round_rect(desk, rw, 8, MENUBAR_H, 210, MENU_N * 26 + 8, 10,
-                          0xFFF2F2F5);
+                          0xE6F2F2F5);
         for (int i = 0; i < MENU_N; i++)
             chrome_text(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
                         g_menu_items[i], ink, 190);
@@ -3220,132 +3576,102 @@ static void draw_menubar(uint32_t * desk, int rw)
         int rows = f->menu_defs[mi].item_count;
 
         chrome_round_rect(desk, rw, dx, MENUBAR_H, 220, rows * 26 + 8, 10,
-                          0xFFF2F2F5);
+                          0xE6F2F2F5);
         for (int i = 0; i < rows; i++)
             chrome_text(desk, rw, dx + 14, MENUBAR_H + 4 + i * 26 + 5, 14,
                         f->menu_defs[mi].items[i].label, ink, 200);
     }
 }
 
-/* The same 24x24 ARGB pointer the GPU draws (DMZ-White left_ptr, hotspot
- * 7,4), so the framebuffer path looks identical to the GPU path. */
-#define SWCUR_W 24
-#define SWCUR_H 24
-#define SWCUR_HOT_X 7
-#define SWCUR_HOT_Y 4
+/* Composite a premultiplied source pixel over the premultiplied layer. */
+static void put_premul_argb(uint32_t * desk, int rw, int X, int Y, uint32_t v)
+{
+    if (X < 0 || X >= rw || Y < 0 || Y >= g_desk_h)
+        return;
+    uint32_t a = v >> 24;
 
-static const uint32_t sw_cursor[24][24] = {
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000,
-      0x02000000, 0x01000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x04000000,
-      0x87000000, 0x0c000000, 0x02000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x09000000,
-      0xff000000, 0x99030303, 0x13000000, 0x02000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xf9151515, 0x95020202, 0x12000000, 0x02000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffdcdcdc, 0xfa111111, 0x8b010101, 0x10000000, 0x02000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfffefefe, 0xffd6d6d6, 0xfa0e0e0e, 0x81010101, 0x0f000000,
-      0x02000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfffbfbfb, 0xffffffff, 0xffd0d0d0, 0xfa0c0c0c, 0x78000000,
-      0x0e000000, 0x02000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfff7f7f7, 0xfffefefe, 0xffffffff, 0xffc9c9c9, 0xfa0a0a0a,
-      0x70000000, 0x0d000000, 0x01000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfff4f4f4, 0xfffbfbfb, 0xffffffff, 0xffffffff, 0xffc3c3c3,
-      0xfa0a0a0a, 0x68000000, 0x0c000000, 0x01000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfff0f0f0, 0xfff8f8f8, 0xffffffff, 0xffffffff, 0xffffffff,
-      0xffbbbbbb, 0xf9090909, 0x60000000, 0x0b000000, 0x01000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffededed, 0xfff4f4f4, 0xfffbfbfb, 0xffffffff, 0xffffffff,
-      0xffffffff, 0xffb4b4b4, 0xf8090909, 0x59000000, 0x0b000000, 0x01000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffe9e9e9, 0xfff1f1f1, 0xfff8f8f8, 0xffffffff, 0xffffffff,
-      0xffffffff, 0xffffffff, 0xffaaaaaa, 0xf7090909, 0x51000000, 0x09000000,
-      0x01000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffe6e6e6, 0xffededed, 0xfff4f4f4, 0xfffbfbfb, 0xffffffff,
-      0xffffffff, 0xffffffff, 0xffffffff, 0xfea2a2a2, 0xf5090909, 0x4b000000,
-      0x08000000, 0x01000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffe3e3e3, 0xffeaeaea, 0xfff1f1f1, 0xfff8f8f8, 0xfffdfdfd,
-      0xfd2b2b2b, 0xfc080808, 0xfc080808, 0xfc080808, 0xff010101, 0xee020202,
-      0x3a000000, 0x04000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffdfdfdf, 0xffe6e6e6, 0xffd7d7d7, 0xff9c9c9c, 0xfffcfcfc,
-      0xfe909090, 0xdf0a0a0a, 0x6b000000, 0x5c000000, 0x59000000, 0x53000000,
-      0x31000000, 0x08000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffdcdcdc, 0xffcbcbcb, 0xfa1a1a1a, 0xfb0b0b0b, 0xffebebeb,
-      0xfff5f5f5, 0xfa0e0e0e, 0x67000000, 0x1a000000, 0x0f000000, 0x0e000000,
-      0x09000000, 0x02000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xffc0c0c0, 0xfa161616, 0xb5040404, 0xcf080808, 0xfd7e7e7e,
-      0xfffcfcfc, 0xfd7f7f7f, 0xc8090909, 0x1b000000, 0x02000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xff000000, 0xfa141414, 0xae030303, 0x45000000, 0x4e000000, 0xf90c0c0c,
-      0xffededed, 0xffefefef, 0xfa0a0a0a, 0x4d000000, 0x09000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0b000000,
-      0xfe000000, 0xa4020202, 0x41000000, 0x13000000, 0x0d000000, 0xc4090909,
-      0xfd818181, 0xfffcfcfc, 0xf8393939, 0x89000000, 0x12000000, 0x01000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x09000000,
-      0x7e000000, 0x35000000, 0x12000000, 0x02000000, 0x03000000, 0x42000000,
-      0xf8080808, 0xf83e3e3e, 0xf50a0a0a, 0x6e000000, 0x11000000, 0x01000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x03000000,
-      0x0e000000, 0x0b000000, 0x02000000, 0x00000000, 0x00000000, 0x08000000,
-      0x4c000000, 0x90000000, 0x65000000, 0x28000000, 0x07000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000,
-      0x02000000, 0x01000000, 0x00000000, 0x00000000, 0x00000000, 0x01000000,
-      0x07000000, 0x12000000, 0x11000000, 0x06000000, 0x01000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-    { 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
-      0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000 },
-};
+    if (a == 0)
+        return;
+    if (a == 255) {
+        desk[(size_t) Y * rw + X] = v | 0xFF000000u;
+        return;
+    }
+    uint32_t d = desk[(size_t) Y * rw + X];
+    uint32_t da = d >> 24;
+    uint32_t ia = 255 - a;
+    uint32_t r = ((v >> 16) & 0xff) + (((d >> 16) & 0xff) * ia) / 255;
+    uint32_t g = ((v >> 8) & 0xff) + (((d >> 8) & 0xff) * ia) / 255;
+    uint32_t b = (v & 0xff) + ((d & 0xff) * ia) / 255;
+    uint32_t oa = a + (da * ia) / 255;
+
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    if (oa > 255) oa = 255;
+    desk[(size_t) Y * rw + X] = (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
+/* Software cursor for the framebuffer path, matching the GPU cursor states. */
+static int g_cursor_shape = CURSOR_ARROW;
 
 static void draw_cursor(uint32_t * desk, int rw)
 {
-    int ox = g_ptr_x - SWCUR_HOT_X, oy = g_ptr_y - SWCUR_HOT_Y;
+    const struct cursor_bitmap *bm = &cursor_bitmaps[g_cursor_shape];
+    int ox = g_ptr_x - bm->hot_x, oy = g_ptr_y - bm->hot_y;
 
-    for (int y = 0; y < SWCUR_H; y++)
-        for (int x = 0; x < SWCUR_W; x++) {
-            uint32_t v = sw_cursor[y][x];
-            uint32_t a = (v >> 24) & 0xff;
+    for (int y = 0; y < bm->h; y++)
+        for (int x = 0; x < bm->w; x++) {
+            uint32_t v = bm->px[y * bm->w + x];
 
-            if (a)
-                 put_premul(desk, rw, ox + x, oy + y, (int) ((v >> 16) & 0xff),
-                            (int) ((v >> 8) & 0xff), (int) (v & 0xff), (int) a);
+            if (v >> 24)
+                put_premul_argb(desk, rw, ox + x, oy + y, v);
         }
+}
+
+static bool id_mentions(const char *id, const char *a, const char *b)
+{
+    if (id == NULL)
+        return false;
+    if (strstr(id, a) != NULL)
+        return true;
+    return b != NULL && strstr(id, b) != NULL;
+}
+
+static void update_cursor_shape(void)
+{
+    struct surface *s = surface_at(g_ptr_x, g_ptr_y);
+    int shape = CURSOR_ARROW;
+    bool over_dock = dock_hit(g_ptr_x, g_ptr_y) >= 0;
+    bool over_bar = g_nsurf > 0 && g_ptr_y < MENUBAR_H;
+
+    if (g_resize != NULL) {
+        shape = CURSOR_RESIZE;
+    } else if (s != NULL && s->xdg_toplevel != NULL && !s->minimized
+               && !s->maximized
+               && g_ptr_x >= s->x + dest_w(s) - 16
+               && g_ptr_y >= s->y + dest_h(s) - 16) {
+        shape = CURSOR_RESIZE;
+    } else if (over_dock || over_bar) {
+        shape = CURSOR_HAND;
+    } else if (s != NULL && s->xdg_toplevel != NULL
+               && !s->minimized && g_ptr_y >= s->y
+               && (id_mentions(s->app_id, "term", "console")
+                   || id_mentions(s->app_id, "edit", NULL)
+                   || id_mentions(s->app_id, "text", NULL)
+                   || id_mentions(s->title, "vim", "nano"))) {
+        shape = CURSOR_TEXT;
+    }
+    if (shape == g_cursor_shape)
+        return;
+    g_cursor_shape = shape;
+    if (g_win_active && g_gpu_ep > 0) {
+        sys_ipc_msg_t m;
+
+        memset(&m, 0, sizeof(m));
+        m.tag = GPU_CURSOR_SHAPE;
+        m.words[0] = (uint64_t) shape;
+        sys_ipc_send(g_gpu_ep, &m);
+    }
 }
 
 static void cur_add(int x0, int y0, int x1, int y1)
@@ -3485,8 +3811,14 @@ static void render(void)
         draw_surface(desk, rw, s, s->x, s->y);
         window_round_mask(desk, rw, s);
     }
+    struct panel_rect panels[PANEL_MAX];
+    int np = collect_panels(panels, PANEL_MAX);
+
+    blur_panels(desk, rw, panels, np);
+    update_cursor_shape();
     draw_dock(desk, rw);
     draw_menubar(desk, rw);
+    publish_panels(panels, np);
     if (!g_win_active)
         draw_cursor(desk, rw);
     pack_damage();

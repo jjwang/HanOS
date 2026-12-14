@@ -477,6 +477,14 @@ int32_t sys_display_commit_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1)
     return (int32_t) ret;
 }
 
+void sys_display_panels(const uint64_t *rects, int32_t n)
+{
+    int64_t ret, errno;
+
+    (void) ret;
+    SYSCALL2(SYSCALL_DISPLAY_PANELS, (uint64_t) rects, n);
+}
+
 int64_t sys_service_endpoint(int32_t svc)
 {
     int64_t ret, errno;
