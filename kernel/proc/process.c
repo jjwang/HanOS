@@ -37,6 +37,34 @@
 
 static pid_t curr_pid = 1;
 
+void fpu_save(void *buf)
+{
+    __asm__ volatile ("fxsave64 (%0)"::"r"(buf):"memory");
+}
+
+void fpu_restore(const void *buf)
+{
+    __asm__ volatile ("fxrstor64 (%0)"::"r"(buf):"memory");
+}
+
+void fpu_state_reset(void *buf)
+{
+    uint8_t *p = buf;
+
+    memset(p, 0, 512);
+    *(uint16_t *) (p + 0) = 0x037F;     /* x87 control word */
+    *(uint32_t *) (p + 24) = 0x1F80;    /* MXCSR */
+}
+
+void *fpu_state_alloc(void)
+{
+    uint8_t *b = kmalloc_pages(512, __func__, __LINE__);
+
+    if (b != NULL)
+        fpu_state_reset(b);
+    return b;
+}
+
 /* Global process table: an intrusive chained hash of every live process keyed by
  * pid. It turns pid lookups that used to scan every run queue into a single
  * bucket walk. */
@@ -118,6 +146,7 @@ process_t *process_make(const char *name, void (*entry)(pid_t),
 
     process_t *nproc = kmalloc(sizeof(process_t));
     memset(nproc, 0, sizeof(process_t));
+    nproc->fpu_state = fpu_state_alloc();
 
     nproc->umask = 022;
     nproc->pid = new_pid;
@@ -248,6 +277,10 @@ process_t *process_fork(process_t * tp)
         goto norm_exit;
 
     memcpy(tc, tp, sizeof(process_t));
+    tc->fpu_state = NULL;
+    tc->fpu_state = fpu_state_alloc();
+    if (tc->fpu_state != NULL && tp->fpu_state != NULL)
+        memcpy(tc->fpu_state, tp->fpu_state, 512);
 
     handle_table_init(&tc->handles);
     tc->cwd = NULL;
@@ -332,7 +365,10 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
     if (tc == NULL)
         return NULL;
 
+    if (tp->fpu_state != NULL)
+        fpu_save(tp->fpu_state);
     memcpy(tc, tp, sizeof(process_t));
+    tc->fpu_state = NULL;
 
     tc->cwd = NULL;
     process_set_cwd(tc, tp->cwd);
@@ -342,6 +378,10 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
         kmfree(tc);
         return NULL;
     }
+
+    tc->fpu_state = fpu_state_alloc();
+    if (tc->fpu_state != NULL && tp->fpu_state != NULL)
+        memcpy(tc->fpu_state, tp->fpu_state, 512);
 
     tc->pid = tid;
     tc->ppid = tp->pid;
@@ -520,6 +560,8 @@ void process_free(process_t * t)
     process_table_remove(t);
 
     kmfree_pages((void *) t->kstack_limit, __func__, __LINE__);
+    if (t->fpu_state != NULL)
+        kmfree_pages(t->fpu_state, __func__, __LINE__);
 
     /* Threads share the address space. Free it and its mappings only after the
      * last thread leaves. */

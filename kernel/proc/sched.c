@@ -203,6 +203,9 @@ void do_context_switch(void *stack, int64_t mode)
         && *(volatile uint64_t *) curr->kstack_limit != STACK_CANARY)
         kpanic("sched: kernel stack overflow in pid %ld\n", curr->pid);
 
+    if (curr != NULL && curr->fpu_state != NULL)
+        fpu_save(curr->fpu_state);
+
     if (curr != NULL) {
         /* Process status: 0 - ready, 1 - running, 2 - sleeping */
         curr->context = stack;
@@ -319,6 +322,9 @@ void do_context_switch(void *stack, int64_t mode)
         write_cr("cr4", cr4 ^ (1ULL << 7));
         write_cr("cr4", cr4);
     }
+
+    if (next != NULL && next->fpu_state != NULL)
+        fpu_restore(next->fpu_state);
 
     exit_context_switch(next->context, next_cr3);
 }
@@ -1091,6 +1097,11 @@ int32_t sched_execve_inplace(const char *path, const char *argv[],
 
     t->fs_base = 0;
     write_msr(MSR_FS_BASE, 0);
+
+    if (t->fpu_state != NULL) {
+        fpu_state_reset(t->fpu_state);
+        fpu_restore(t->fpu_state);
+    }
 
     /* exec resets caught signal dispositions and drops pending signals. */
     memset(t->signals.actions, 0, sizeof(t->signals.actions));

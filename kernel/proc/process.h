@@ -222,6 +222,7 @@ typedef struct process {
     /* Saved CPU context (restored by exit_context_switch) and the kernel and
      * user stacks the process uses. */
     void *context;
+    void *fpu_state;            /* 512-byte FXSAVE area, 16-byte aligned */
     void *kstack_top;
     void *kstack_limit;
     void *ustack_top;
@@ -308,6 +309,11 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
 
 /* Replace the process working directory with a copy of cwd. */
 void process_set_cwd(process_t * t, const char *cwd);
+
+void fpu_save(void *buf);
+void fpu_restore(const void *buf);
+void fpu_state_reset(void *buf);
+void *fpu_state_alloc(void);
 
 process_t *process_make(const char *name, void (*entry)(pid_t),
                   process_priority_t priority, process_mode_t mode,
