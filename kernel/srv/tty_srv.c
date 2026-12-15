@@ -108,6 +108,22 @@ bool tty_server_deliver_key(uint8_t key)
     return ok;
 }
 
+bool tty_server_deliver_gui(uint32_t key, uint32_t pressed, uint32_t super)
+{
+    if (!tty_active || tty_ep == NULL)
+        return false;
+
+    ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = TTY_GUI_KEY;
+    m.words[0] = key;
+    m.words[1] = pressed;
+    m.words[2] = super;
+
+    return ipc_send(tty_ep, &m) == 0;
+}
+
 void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons)
 {
     if (!tty_active || tty_ep == NULL)

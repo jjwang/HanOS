@@ -28,6 +28,10 @@ bool tty_server_deliver_key(uint8_t key);
  * forwards it to the key subscriber (the compositor). */
 void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons);
 
+/* Relay a GUI key event (Super modifier and chords) to the compositor, bypassing
+ * the tty input queue. */
+bool tty_server_deliver_gui(uint32_t key, uint32_t pressed, uint32_t super);
+
 /* Blocking read/write against the tty server (reads wait for a key). */
 int64_t tty_server_read(void *buf, uint64_t len);
 int64_t tty_server_write(const void *buf, uint64_t len);

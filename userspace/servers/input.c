@@ -152,6 +152,19 @@ static void send_key(uint64_t key_ep, uint64_t ch)
     sys_ipc_send((int64_t) key_ep, &m);
 }
 
+/* Super (GUI) modifier and chords go to the compositor only, never to the tty
+ * input queue. */
+static void send_gui(uint64_t key_ep, uint32_t key, uint32_t pressed,
+                     uint32_t super)
+{
+    sys_ipc_msg_t m = { 0 };
+    m.tag = INPUT_GUI_KEY_TAG;
+    m.words[0] = key;
+    m.words[1] = pressed;
+    m.words[2] = super;
+    sys_ipc_send((int64_t) key_ep, &m);
+}
+
 /* An arrow key arrives as the VT sequence ESC [ A/B/C/D, so a full-screen
  * program reads it the way it reads a terminal. */
 static void send_arrow(uint64_t key_ep, uint8_t final)
@@ -205,6 +218,7 @@ static void mouse_byte(uint64_t key_ep, uint8_t data)
 static bool shift;
 static bool caps;
 static bool ctrl;
+static bool super;              /* Super (GUI) modifier held */
 static bool ext;                /* previous byte was the 0xE0 prefix */
 
 /* Map a raw character to the key the tty expects and hand it to the kernel.
@@ -249,7 +263,9 @@ static long repeat_make_ms;     /* time of the last make of the repeat key */
 static void key_press(uint64_t key_ep, uint8_t idx, uint8_t payload, bool arrow)
 {
     key_down[idx] = true;
-    if (arrow)
+    if (super)
+        send_gui(key_ep, payload, 1, 1);
+    else if (arrow)
         send_arrow(key_ep, payload);
     else
         send_char(key_ep, payload);
@@ -311,7 +327,9 @@ static void repeat_tick(uint64_t key_ep)
     if (now < repeat_next)
         return;
 
-    if (repeat_arrow)
+    if (super)
+        send_gui(key_ep, repeat_payload, 1, 1);
+    else if (repeat_arrow)
         send_arrow(key_ep, repeat_payload);
     else
         send_char(key_ep, repeat_payload);
@@ -356,6 +374,13 @@ static void ps2_byte(uint64_t key_ep, uint8_t raw)
     if (was_ext) {
         uint8_t idx = (uint8_t) (sc | 0x80);
 
+        if (sc == 0x5b || sc == 0x5c) {     /* Left/Right GUI (Super) */
+            if (pressed != super) {
+                super = pressed;
+                send_gui(key_ep, 0, pressed ? 1u : 0u, super ? 1u : 0u);
+            }
+            return;
+        }
         if (pressed) {
             uint8_t fin = arrow_final(sc);
 

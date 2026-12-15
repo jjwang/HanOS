@@ -92,6 +92,10 @@ _Noreturn static void input_kthread(pid_t pid)
         } else if (m.tag == INPUT_KEY_TAG) {
             /* The tty server owns /dev/tty. */
             tty_server_deliver_key((uint8_t) m.words[0]);
+        } else if (m.tag == INPUT_GUI_KEY_TAG) {
+            tty_server_deliver_gui((uint32_t) m.words[0],
+                                   (uint32_t) m.words[1],
+                                   (uint32_t) m.words[2]);
         }
     }
 }

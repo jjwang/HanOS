@@ -146,6 +146,15 @@ static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
 static bool g_menu_open;        /* Apple menu dropdown open */
+static float g_dock_mag[DOCK_MAX_APPS]; /* eased Dock hover scale 0..1 */
+static char g_bounce_id[DOCK_MAX_APPS][64];
+static uint32_t g_bounce_t[DOCK_MAX_APPS];
+static int g_bounce_n;
+#define MAX_SW 8
+static struct surface *g_sw_list[MAX_SW];
+static int g_sw_n, g_sw_sel;
+static bool g_switcher_open;
+static bool g_super_down;
 static bool g_desktop_up;       /* a client has driven the desktop once */
 static int g_open_menu = -1;  /* focused appmenu dropdown index, -1 none */
 #define MB_MAXMENU 8
@@ -370,6 +379,114 @@ static void focus_surface(struct surface *s)
     g_menu_open = false;
 }
 
+static void switcher_collect(void)
+{
+    g_sw_n = 0;
+    for (int i = 0; i < g_nsurf && g_sw_n < MAX_SW; i++) {
+        struct surface *s = g_surf[i];
+
+        if (s->xdg_toplevel == NULL || s->is_subsurf || s->is_popup
+            || s->minimized)
+            continue;
+        g_sw_list[g_sw_n++] = s;
+    }
+}
+
+static void focus_top_window(void)
+{
+    if (g_focus != NULL)
+        return;
+    for (int i = g_nsurf - 1; i >= 0; i--) {
+        struct surface *s = g_surf[i];
+
+        if (s->xdg_toplevel == NULL || s->is_subsurf || s->is_popup
+            || s->minimized)
+            continue;
+        surface_raise(s);
+        focus_surface(s);
+        break;
+    }
+}
+
+static void super_close(bool same_app)
+{
+    if (g_focus == NULL || g_focus->xdg_toplevel == NULL)
+        return;
+    if (!same_app) {
+        struct surface *s = g_focus;
+
+        xdg_toplevel_send_close(s->xdg_toplevel);
+        surface_remove(s);
+        focus_top_window();
+        comp_log("compositor: super close\n");
+        fflush(stdout);
+        return;
+    }
+    char app[64];
+
+    snprintf(app, sizeof(app), "%s", g_focus->app_id);
+    for (int i = g_nsurf - 1; i >= 0; i--) {
+        struct surface *s = g_surf[i];
+
+        if (s->xdg_toplevel == NULL || s->is_subsurf || s->is_popup)
+            continue;
+        if (strcmp(s->app_id, app) == 0) {
+            xdg_toplevel_send_close(s->xdg_toplevel);
+            surface_remove(s);
+        }
+    }
+    focus_top_window();
+    comp_log("compositor: super quit %s\n", app);
+    fflush(stdout);
+}
+
+static void handle_gui_key(uint32_t key, uint32_t pressed, uint32_t super)
+{
+    if (key == 0) {
+        g_super_down = super != 0;
+        if (!g_super_down && g_switcher_open) {
+            g_switcher_open = false;
+            g_dirty = true;
+        }
+        return;
+    }
+    if (!super || !pressed)
+        return;
+    if (key >= 'A' && key <= 'Z')
+        key = key - 'A' + 'a';
+    if (key == '\t' || key == 9) {
+        if (!g_switcher_open) {
+            switcher_collect();
+            if (g_sw_n == 0)
+                return;
+            int cur = 0;
+
+            for (int i = 0; i < g_sw_n; i++)
+                if (g_sw_list[i] == g_focus)
+                    cur = i;
+            g_sw_sel = (cur + 1) % g_sw_n;
+            g_switcher_open = true;
+            comp_log("compositor: super tab open\n");
+        } else {
+            g_sw_sel = (g_sw_sel + 1) % g_sw_n;
+            comp_log("compositor: super tab %d\n", g_sw_sel);
+        }
+        struct surface *s = g_sw_list[g_sw_sel];
+
+        if (s != NULL) {
+            surface_raise(s);
+            focus_surface(s);
+        }
+        g_dirty = true;
+    } else if (key == 'w') {
+        super_close(false);
+        g_dirty = true;
+    } else if (key == 'q') {
+        super_close(true);
+        g_dirty = true;
+    }
+}
+
 static void place_surface(struct surface *s)
 {
     int slot = s->slot % 4;
@@ -491,12 +608,19 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
                     s->h = h;
                 }
                 if (s->px != NULL) {
+                    bool was_has = s->has;
+
                     for (int y = 0; y < h; y++)
                         memcpy((uint8_t *) s->px + (size_t) y * w * 4,
                                data + (size_t) y * stride, (size_t) w * 4);
                     s->has = true;
                     if (!s->placed && !s->is_subsurf && !s->is_popup)
                         place_surface(s);
+                    if (!was_has && s->xdg_toplevel != NULL
+                        && !s->is_subsurf && !s->is_popup) {
+                        surface_raise(s);
+                        focus_surface(s);
+                    }
                     g_dirty = true;
                 }
             }
@@ -3168,6 +3292,40 @@ static void draw_dock(uint32_t * desk, int rw)
 
     dock_layout(n, &x0, &y0);
     int total = n * DOCK_ICON + (n - 1) * DOCK_GAP;
+    uint32_t now = now_ms();
+
+    /* Track app ids to bounce a tile when it first appears. */
+    bool seen[DOCK_MAX_APPS];
+
+    for (int i = 0; i < DOCK_MAX_APPS; i++)
+        seen[i] = false;
+    for (int i = 0; i < n; i++) {
+        int bi = -1;
+
+        for (int k = 0; k < g_bounce_n; k++)
+            if (strcmp(g_bounce_id[k], ids[i]) == 0) {
+                bi = k;
+                break;
+            }
+        if (bi < 0 && g_bounce_n < DOCK_MAX_APPS) {
+            bi = g_bounce_n++;
+            snprintf(g_bounce_id[bi], sizeof(g_bounce_id[bi]), "%s", ids[i]);
+            g_bounce_t[bi] = now;
+        }
+        if (bi >= 0)
+            seen[bi] = true;
+    }
+    int outn = 0;
+
+    for (int k = 0; k < g_bounce_n; k++)
+        if (seen[k]) {
+            if (outn != k) {
+                strcpy(g_bounce_id[outn], g_bounce_id[k]);
+                g_bounce_t[outn] = g_bounce_t[k];
+            }
+            outn++;
+        }
+    g_bounce_n = outn;
 
     chrome_round_rect(desk, rw, x0 - DOCK_PAD, y0 - DOCK_PAD,
                       total + 2 * DOCK_PAD, DOCK_ICON + 2 * DOCK_PAD, 14,
@@ -3175,12 +3333,26 @@ static void draw_dock(uint32_t * desk, int rw)
 
     for (int i = 0; i < n; i++) {
         int ix = x0 + i * (DOCK_ICON + DOCK_GAP), iy = y0, sz = DOCK_ICON;
+        float m = (i < DOCK_MAX_APPS) ? g_dock_mag[i] : 0.0f;
 
-        if (i == g_dock_hover) {
-            sz = DOCK_MAG;
-            ix -= (DOCK_MAG - DOCK_ICON) / 2;
-            iy -= (DOCK_MAG - DOCK_ICON);
+        if (m > 0.0f) {
+            int delta = (int) ((DOCK_MAG - DOCK_ICON) * m + 0.5f);
+
+            sz = DOCK_ICON + delta;
+            ix -= delta / 2;
+            iy -= delta;
         }
+        for (int k = 0; k < g_bounce_n; k++)
+            if (strcmp(g_bounce_id[k], ids[i]) == 0) {
+                uint32_t dt = now - g_bounce_t[k];
+
+                if (dt < 600) {
+                    float p = (float) dt / 600.0f;
+
+                    iy -= (int) (4.0f * p * (1.0f - p) * 18.0f);
+                }
+                break;
+            }
         struct dock_icon *ic = icon_get(ids[i]);
 
         if (ic != NULL && ic->px != NULL) {
@@ -3583,6 +3755,68 @@ static void draw_menubar(uint32_t * desk, int rw)
     }
 }
 
+#define SW_TILE_W   112
+#define SW_TILE_H   108
+#define SW_GAP      10
+
+static void switcher_bounds(int n, int *x0, int *y0, int *w, int *h)
+{
+    int total = n * SW_TILE_W + (n > 0 ? (n - 1) * SW_GAP : 0);
+    int boxw = total + 28, boxh = SW_TILE_H + 28;
+
+    *x0 = (g_desk_w - boxw) / 2;
+    *y0 = (g_desk_h - boxh) / 2;
+    if (*x0 < 0)
+        *x0 = 0;
+    if (*y0 < 0)
+        *y0 = 0;
+    *w = boxw;
+    *h = boxh;
+}
+
+static void draw_switcher(uint32_t * desk, int rw)
+{
+    if (!g_switcher_open || g_sw_n <= 0)
+        return;
+    int bx, by, bw, bh;
+
+    switcher_bounds(g_sw_n, &bx, &by, &bw, &bh);
+    chrome_round_rect(desk, rw, bx, by, bw, bh, 16, 0xE6202028);
+
+    for (int i = 0; i < g_sw_n; i++) {
+        struct surface *s = g_sw_list[i];
+        int tx = bx + 14 + i * (SW_TILE_W + SW_GAP);
+        int ty = by + 14;
+
+        if (i == g_sw_sel) {
+            chrome_round_rect(desk, rw, tx, ty, SW_TILE_W, SW_TILE_H, 12,
+                              0x44FFFFFF);
+            chrome_round_rect(desk, rw, tx + 2, ty + 2, SW_TILE_W - 4,
+                              SW_TILE_H - 4, 10, 0x33FFFFFF);
+        }
+        const char *id = s->app_id[0] ? s->app_id
+            : (s->title[0] ? s->title : "app");
+        struct dock_icon *ic = icon_get(id);
+        int isz = DOCK_ICON;
+
+        if (ic != NULL && ic->px != NULL)
+            draw_icon(desk, rw, tx + (SW_TILE_W - isz) / 2, ty + 10, isz, ic);
+        else {
+            chrome_round_rect(desk, rw, tx + (SW_TILE_W - isz) / 2, ty + 10,
+                              isz, isz, isz / 5, app_color(id));
+        }
+        const char *label = s->title[0] ? s->title : id;
+        int tw = 0;
+
+        for (const char *q = label; *q; q++)
+            tw += 7;
+        if (tw > SW_TILE_W - 8)
+            tw = SW_TILE_W - 8;
+        chrome_text(desk, rw, tx + (SW_TILE_W - tw) / 2, ty + 68, 13, label,
+                    0xFFFFFFFF, SW_TILE_W - 8);
+    }
+}
+
 /* Composite a premultiplied source pixel over the premultiplied layer. */
 static void put_premul_argb(uint32_t * desk, int rw, int X, int Y, uint32_t v)
 {
@@ -3782,6 +4016,32 @@ static void pack_damage(void)
             g_prev_r[i][k] = g_cur_r[i][k];
 }
 
+static bool anim_tick(void)
+{
+    bool active = false;
+    uint32_t now = now_ms();
+
+    for (int i = 0; i < DOCK_MAX_APPS; i++) {
+        float target = (i == g_dock_hover) ? 1.0f : 0.0f;
+        float cur = g_dock_mag[i];
+        float d = target - cur;
+
+        if (d > 0.001f || d < -0.001f) {
+            cur += d * 0.35f;
+            if (d < 0.02f && d > -0.02f)
+                cur = target;
+            g_dock_mag[i] = cur;
+            active = true;
+        } else {
+            g_dock_mag[i] = target;
+        }
+    }
+    for (int k = 0; k < g_bounce_n; k++)
+        if (now - g_bounce_t[k] < 600)
+            active = true;
+    return active;
+}
+
 static void render(void)
 {
     int rw = g_desk_w;
@@ -3818,6 +4078,7 @@ static void render(void)
     update_cursor_shape();
     draw_dock(desk, rw);
     draw_menubar(desk, rw);
+    draw_switcher(desk, rw);
     publish_panels(panels, np);
     if (!g_win_active)
         draw_cursor(desk, rw);
@@ -3970,6 +4231,10 @@ int main(int argc, char **argv)
                     pointer_move((int32_t) (int64_t) km.words[0],
                                  (int32_t) (int64_t) km.words[1],
                                  (uint32_t) km.words[2]);
+                else if (km.tag == TTY_GUI_KEY)
+                    handle_gui_key((uint32_t) km.words[0],
+                                   (uint32_t) km.words[1],
+                                   (uint32_t) km.words[2]);
             }
         }
         /* Repaint at least once a second when idle. A late or dropped present
@@ -3982,6 +4247,16 @@ int main(int argc, char **argv)
             if (!g_dirty && g_desktop_up && t - idle_paint >= 1000) {
                 idle_paint = t;
                 g_dirty = true;
+            }
+        }
+        {
+            static uint32_t last_anim;
+            uint32_t t = now_ms();
+
+            if (t - last_anim >= 16) {
+                last_anim = t;
+                if (anim_tick())
+                    g_dirty = true;
             }
         }
         if (g_dirty) {

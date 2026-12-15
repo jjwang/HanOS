@@ -2212,9 +2212,15 @@ static void hid_keyboard(const uint8_t * rep)
 {
     static uint8_t prev[8];
     static bool caps;
+    static bool prev_super;
     bool shift = (rep[0] & 0x22) != 0;  /* LShift | RShift */
     bool ctrl = (rep[0] & 0x11) != 0;   /* LCtrl | RCtrl */
+    bool super = (rep[0] & 0x88) != 0;  /* LGui | RGui */
 
+    if (super != prev_super) {
+        prev_super = super;
+        tty_server_deliver_gui(0, super ? 1u : 0u, super ? 1u : 0u);
+    }
     for (int32_t i = 2; i < 8; i++) {
         uint8_t code = rep[i];
 
@@ -2228,6 +2234,10 @@ static void hid_keyboard(const uint8_t * rep)
             /* Arrow keys become the VT sequence ESC [ A/B/C/D. */
             static const uint8_t arrow[4] = { 'C', 'D', 'B', 'A' };
 
+            if (super) {
+                tty_server_deliver_gui(arrow[code - 0x4f], 1, 1);
+                continue;
+            }
             tty_server_deliver_key(0x1b);
             tty_server_deliver_key('[');
             tty_server_deliver_key(arrow[code - 0x4f]);
@@ -2238,6 +2248,10 @@ static void hid_keyboard(const uint8_t * rep)
 
         if (ch == 0)
             continue;
+        if (super) {
+            tty_server_deliver_gui((uint32_t) (uint8_t) ch, 1, 1);
+            continue;
+        }
         if (ctrl && (ch == 'd' || ch == 'D'))
             ch = 0x04;          /* Ctrl-D: EOF */
         tty_server_deliver_key((uint8_t) ch);

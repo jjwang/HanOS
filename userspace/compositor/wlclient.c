@@ -28,6 +28,7 @@ static const char *role = "X";
 static uint32_t fill_c, edge_c;
 static volatile int configured;
 static volatile int frame_done;
+static volatile int closed;
 
 /* wl_output: read the geometry/mode so the client learns the display the way a
  * standard client does. The test only needs the events to arrive. */
@@ -77,6 +78,32 @@ static void xdgs_configure(void *d, struct xdg_surface *s, uint32_t serial)
 }
 
 static const struct xdg_surface_listener xdgs_listener = { xdgs_configure };
+
+static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
+                          struct wl_array *states)
+{
+    (void) d; (void) t; (void) w; (void) h; (void) states;
+}
+
+static void top_close(void *d, struct xdg_toplevel *t)
+{
+    (void) d; (void) t;
+    closed = 1;
+}
+
+static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h)
+{
+    (void) d; (void) t; (void) w; (void) h;
+}
+
+static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c)
+{
+    (void) d; (void) t; (void) c;
+}
+
+static const struct xdg_toplevel_listener top_listener = {
+    top_configure, top_close, top_bounds, top_caps
+};
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial)
 {
@@ -295,6 +322,7 @@ int main(int argc, char **argv)
     xdg_surf = xdg_wm_base_get_xdg_surface(wm_base, surf);
     xdg_surface_add_listener(xdg_surf, &xdgs_listener, NULL);
     xdg_top = xdg_surface_get_toplevel(xdg_surf);
+    xdg_toplevel_add_listener(xdg_top, &top_listener, NULL);
     xdg_toplevel_set_title(xdg_top, role);
     xdg_toplevel_set_app_id(xdg_top, "wltest");
     if (appmenu != NULL) {
@@ -335,6 +363,12 @@ int main(int argc, char **argv)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int f = 0;
     for (;;) {
+        if (closed) {
+            wl_display_flush(dpy);
+            printf("wlc: %s closed\n", role);
+            fflush(stdout);
+            return 0;
+        }
         if (f >= frames) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -358,7 +392,8 @@ int main(int argc, char **argv)
         wl_surface_commit(surf);
         wl_display_flush(dpy);
 
-        for (int guard = 0; (!frame_done || buf_busy) && guard < 400; guard++) {
+        for (int guard = 0; (!frame_done || buf_busy) && guard < 400
+             && !closed; guard++) {
             struct pollfd pfd = {.fd = wl_display_get_fd(dpy),
                 .events = POLLIN };
 
@@ -366,6 +401,11 @@ int main(int argc, char **argv)
                 printf("wlc: %s dispatch FAIL\n", role);
                 return 1;
             }
+        }
+        if (closed) {
+            printf("wlc: %s closed\n", role);
+            fflush(stdout);
+            return 0;
         }
         if ((f % 25) == 0 && f < frames) {
             printf("wlc: %s frame %d\n", role, f);

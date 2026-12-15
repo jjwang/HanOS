@@ -30,6 +30,8 @@
 /* Message tag used by the input server to hand a mouse delta (words[0]=dx,
  * words[1]=dy) to the kernel. */
 #define INPUT_MOUSE_TAG     0x41
+/* GUI keys bypass the tty queue: words[0]=key, words[1]=pressed, words[2]=super. */
+#define INPUT_GUI_KEY_TAG   0x42
 /* Value used for the end-of-file key (Ctrl-D). Matches the kernel's EOF. */
 #define INPUT_KEY_EOF       0xFF
 /* Message tag used by a server to write a byte to the kernel console. */
