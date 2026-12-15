@@ -126,6 +126,8 @@ static uint64_t ref_tag_for_svc(int32_t svc)
         return VFS_FD_FORK;
     if (svc == SVC_EXT_ID)
         return EXT2_FD_REF;
+    if (svc == SVC_NET_ID)
+        return NET_FD_REF;
     return 0;
 }
 

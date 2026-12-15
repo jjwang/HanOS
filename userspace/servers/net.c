@@ -76,6 +76,7 @@ typedef struct {
  */
 typedef struct {
     bool used;
+    int32_t refs;               /* open file table references */
     bool bound;
     bool stream;                /* SOCK_STREAM (TCP) when true */
     uint32_t ip;
@@ -934,6 +935,7 @@ static int32_t sock_alloc(void)
             continue;
         memset(&socks[i], 0, sizeof(socks[i]));
         socks[i].used = true;
+        socks[i].refs = 1;
         return i + 1;
     }
     return -1;
@@ -2310,11 +2312,28 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         return;
     }
 
+    if (m->tag == NET_FD_REF) {
+        net_sock_t *s = sock_get((int32_t) m->words[0]);
+
+        if (s == NULL) {
+            rep->words[0] = (uint64_t) (int64_t) -9;
+            return;
+        }
+        s->refs++;
+        rep->words[0] = 0;
+        return;
+    }
+
     if (m->tag == NET_CLOSE) {
         net_sock_t *s = sock_get((int32_t) m->words[0]);
 
         if (s == NULL) {
             rep->words[0] = (uint64_t) (int64_t) -9;
+            return;
+        }
+        if (s->refs > 1) {
+            s->refs--;
+            rep->words[0] = 0;
             return;
         }
         if (s->unix_stream) {
