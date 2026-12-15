@@ -97,6 +97,9 @@ struct surface {
     bool is_subsurf;
     bool minimized;             /* collapsed to the title bar */
     bool maximized;             /* filling the desktop */
+    uint8_t anim_kind;          /* 0 none, 1 minimize, 2 restore, 3 open */
+    uint32_t anim_start;
+    float anim_p;
     /* Menu published through hanos_appmenu, shown while this surface holds
      * focus. Built in place as the client streams set_title/add_menu/add_item
      * and committed as a unit. */
@@ -155,6 +158,17 @@ static struct surface *g_sw_list[MAX_SW];
 static int g_sw_n, g_sw_sel;
 static bool g_switcher_open;
 static bool g_super_down;
+struct menu_fade {
+    float a;
+};
+static struct menu_fade g_apple_fade, g_app_fade;
+struct appmenu_cache {
+    bool valid;
+    int dx;
+    int rows;
+    char labels[16][48];
+};
+static struct appmenu_cache g_app_cache;
 static bool g_desktop_up;       /* a client has driven the desktop once */
 static int g_open_menu = -1;  /* focused appmenu dropdown index, -1 none */
 #define MB_MAXMENU 8
@@ -195,6 +209,8 @@ struct panel_rect {
 };
 #define PANEL_MAX 4
 static int collect_panels(struct panel_rect *out, int max);
+static void window_minimize(struct surface *s);
+static void window_restore(struct surface *s);
 static bool menubar_press(int32_t x, int32_t y);
 static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 
@@ -318,6 +334,26 @@ static void surface_raise(struct surface *s)
     surface_remove(s);
     if (g_nsurf < MAX_SURF)
         g_surf[g_nsurf++] = s;
+}
+
+static void window_minimize(struct surface *s)
+{
+    if (s == NULL || s->minimized)
+        return;
+    s->minimized = true;
+    s->anim_kind = 1;
+    s->anim_start = now_ms();
+    s->anim_p = 0.0f;
+}
+
+static void window_restore(struct surface *s)
+{
+    if (s == NULL || !s->minimized)
+        return;
+    s->minimized = false;
+    s->anim_kind = 2;
+    s->anim_start = now_ms();
+    s->anim_p = 0.0f;
 }
 
 /* On-screen size: the viewport destination when scaled, else the buffer. */
@@ -618,6 +654,9 @@ static void s_commit(struct wl_client *c, struct wl_resource *r)
                         place_surface(s);
                     if (!was_has && s->xdg_toplevel != NULL
                         && !s->is_subsurf && !s->is_popup) {
+                        s->anim_kind = 3;
+                        s->anim_start = now_ms();
+                        s->anim_p = 0.0f;
                         surface_raise(s);
                         focus_surface(s);
                     }
@@ -1820,12 +1859,12 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                 struct surface *d = rep[di];
 
                 if (d->minimized) {
-                    d->minimized = false;
+                    window_restore(d);
                     surface_raise(d);
                     focus_surface(d);
                 } else if (g_focus == d) {
-                    d->minimized = true;
                     g_focus = NULL;
+                    window_minimize(d);
                 } else {
                     surface_raise(d);
                     focus_surface(d);
@@ -1855,7 +1894,10 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                 }
                 ex = g_ptr_x - (s->x + 36);
                 if (!handled && ex * ex + ey * ey <= 49) {
-                    s->minimized = !s->minimized;
+                    if (s->minimized)
+                        window_restore(s);
+                    else
+                        window_minimize(s);
                     comp_log("compositor: minimize=%d\n", (int)s->minimized);
                     handled = true;
                 }
@@ -1881,7 +1923,7 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
             surface_raise(s);
             focus_surface(s);
             if (!handled && s->minimized) {
-                s->minimized = false;   /* click the collapsed title to restore */
+                window_restore(s);      /* click the collapsed title to restore */
             } else if (!handled) {
                 g_drag = s;
                 g_drag_ox = g_ptr_x - s->x;
@@ -2245,8 +2287,9 @@ static struct glyph_ent *glyph_find(FT_Face f, uint32_t cp, int px)
     return NULL;
 }
 
-static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
-                        const char *s, uint32_t fg, int maxw)
+static int chrome_text_alpha( uint32_t * desk, int rw, int x, int y, int px,
+                              const char *s, uint32_t fg, int maxw,
+                              uint32_t alpha)
 {
     int pen = x;
 
@@ -2328,7 +2371,7 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
                 for (int tx = 0; tx < tw; tx++) {
                     int sx = (e->w > 1) ? tx * e->w / tw : 0;
                     uint8_t *q = &e->bm[sy * e->pitch + sx * 4];
-                    uint32_t a = q[3];
+                    uint32_t a = (uint32_t) q[3] * alpha / 255;
 
                     if (a)
                         chrome_blend(desk, rw, pen + tx, y + ty,
@@ -2341,7 +2384,8 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
 
             for (int ty = 0; ty < e->rows; ty++)
                 for (int tx = 0; tx < e->w; tx++) {
-                    uint32_t cov = e->bm[ty * e->pitch + tx];
+                    uint32_t cov = (uint32_t) e->bm[ty * e->pitch + tx]
+                        * alpha / 255;
 
                     if (cov)
                         chrome_blend(desk, rw, gx + tx, gy + ty,
@@ -2353,6 +2397,12 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
             break;
     }
     return pen - x;
+}
+
+static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
+                        const char *s, uint32_t fg, int maxw)
+{
+    return chrome_text_alpha(desk, rw, x, y, px, s, fg, maxw, 255);
 }
 
 static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
@@ -2865,6 +2915,28 @@ static void dock_layout(int n, int *x0, int *y0)
     *y0 = g_desk_h - DOCK_PAD - DOCK_ICON;
 }
 
+static bool dock_icon_rect(const char *app_id, int *rx, int *ry, int *rw,
+                           int *rh)
+{
+    struct surface *rep[DOCK_MAX_APPS];
+    char ids[DOCK_MAX_APPS][64];
+    int n = dock_collect(rep, ids);
+    int x0, y0;
+
+    if (n <= 0)
+        return false;
+    dock_layout(n, &x0, &y0);
+    for (int i = 0; i < n; i++)
+        if (strcmp(ids[i], app_id) == 0) {
+            *rx = x0 + i * (DOCK_ICON + DOCK_GAP);
+            *ry = y0;
+            *rw = DOCK_ICON;
+            *rh = DOCK_ICON;
+            return true;
+        }
+    return false;
+}
+
 static int dock_hit(int32_t x, int32_t y)
 {
     struct surface *rep[DOCK_MAX_APPS];
@@ -3219,7 +3291,7 @@ static int collect_panels(struct panel_rect * out, int max)
         out[n].rad = 0;
         n++;
     }
-    if (g_menu_open && n < max) {
+    if (g_apple_fade.a > 0.01f && n < max) {
         out[n].x = 8;
         out[n].y = MENUBAR_H;
         out[n].w = 210;
@@ -3228,19 +3300,29 @@ static int collect_panels(struct panel_rect * out, int max)
         n++;
     }
     struct surface *f = menu_focus_surface();
+    bool live_open = (f != NULL && g_open_menu >= 0
+                      && g_open_menu < f->menu_count);
 
-    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count
-        && n < max) {
-        int mi = g_open_menu;
-        int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
-        int rows = f->menu_defs[mi].item_count;
+    if ((live_open || g_app_fade.a > 0.01f) && n < max) {
+        int dx = 8, rows = 0;
 
-        out[n].x = dx;
-        out[n].y = MENUBAR_H;
-        out[n].w = 220;
-        out[n].h = rows * 26 + 8;
-        out[n].rad = 10;
-        n++;
+        if (live_open) {
+            int mi = g_open_menu;
+
+            dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
+            rows = f->menu_defs[mi].item_count;
+        } else if (g_app_cache.valid) {
+            dx = g_app_cache.dx;
+            rows = g_app_cache.rows;
+        }
+        if (rows > 0) {
+            out[n].x = dx;
+            out[n].y = MENUBAR_H;
+            out[n].w = 220;
+            out[n].h = rows * 26 + 8;
+            out[n].rad = 10;
+            n++;
+        }
     }
     return n;
 }
@@ -3735,23 +3817,39 @@ static void draw_menubar(uint32_t * desk, int rw)
     }
     chrome_text(desk, rw, g_desk_w - 52, (MENUBAR_H - 14) / 2, 14, cb, ink, 48);
 
-    if (g_menu_open) {
-        chrome_round_rect(desk, rw, 8, MENUBAR_H, 210, MENU_N * 26 + 8, 10,
-                          0xE6F2F2F5);
-        for (int i = 0; i < MENU_N; i++)
-            chrome_text(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
-                        g_menu_items[i], ink, 190);
-    }
-    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count) {
+    bool live_open = (f != NULL && g_open_menu >= 0
+                      && g_open_menu < f->menu_count);
+
+    if (live_open) {
         int mi = g_open_menu;
         int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
         int rows = f->menu_defs[mi].item_count;
 
+        g_app_cache.valid = true;
+        g_app_cache.dx = dx;
+        g_app_cache.rows = rows < 16 ? rows : 16;
+        for (int i = 0; i < g_app_cache.rows; i++)
+            snprintf(g_app_cache.labels[i], sizeof(g_app_cache.labels[i]),
+                     "%s", f->menu_defs[mi].items[i].label);
+    }
+    if (g_apple_fade.a > 0.004f) {
+        uint32_t a = (uint32_t) (g_apple_fade.a * 255.0f + 0.5f);
+
+        chrome_round_rect(desk, rw, 8, MENUBAR_H, 210, MENU_N * 26 + 8, 10,
+                          (a << 24) | 0xF2F2F5);
+        for (int i = 0; i < MENU_N; i++)
+            chrome_text_alpha(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
+                              g_menu_items[i], ink, 190, a);
+    }
+    if (g_app_fade.a > 0.004f && g_app_cache.valid) {
+        uint32_t a = (uint32_t) (g_app_fade.a * 255.0f + 0.5f);
+        int dx = g_app_cache.dx, rows = g_app_cache.rows;
+
         chrome_round_rect(desk, rw, dx, MENUBAR_H, 220, rows * 26 + 8, 10,
-                          0xE6F2F2F5);
+                          (a << 24) | 0xF2F2F5);
         for (int i = 0; i < rows; i++)
-            chrome_text(desk, rw, dx + 14, MENUBAR_H + 4 + i * 26 + 5, 14,
-                        f->menu_defs[mi].items[i].label, ink, 200);
+            chrome_text_alpha(desk, rw, dx + 14, MENUBAR_H + 4 + i * 26 + 5,
+                              14, g_app_cache.labels[i], ink, 200, a);
     }
 }
 
@@ -4016,6 +4114,112 @@ static void pack_damage(void)
             g_prev_r[i][k] = g_cur_r[i][k];
 }
 
+static void draw_window_anim(uint32_t * desk, int rw, struct surface *s)
+{
+    int ww = dest_w(s), wh = TITLE_H + dest_h(s);
+    int wx = s->x, wy = s->y - TITLE_H;
+
+    if (ww <= 0 || wh <= 0)
+        return;
+    float p = s->anim_p;
+
+    if (p < 0.0f)
+        p = 0.0f;
+    if (p > 1.0f)
+        p = 1.0f;
+    float e = p * p * (3.0f - 2.0f * p);
+    int tx, ty, tw, th, opacity = 255;
+
+    if (s->anim_kind == 1 || s->anim_kind == 2) {
+        int dx = (g_desk_w - DOCK_ICON) / 2;
+        int dy = g_desk_h - DOCK_PAD - DOCK_ICON;
+        int dw = DOCK_ICON, dh = DOCK_ICON;
+        const char *id = s->app_id[0] ? s->app_id
+            : (s->title[0] ? s->title : "app");
+
+        dock_icon_rect(id, &dx, &dy, &dw, &dh);
+        if (s->anim_kind == 1) {
+            tx = wx + (int) ((dx - wx) * e);
+            ty = wy + (int) ((dy - wy) * e);
+            tw = ww + (int) ((dw - ww) * e);
+            th = wh + (int) ((dh - wh) * e);
+            if (p > 0.75f)
+                opacity = (int) (255.0f
+                                 * (1.0f - (p - 0.75f) / 0.25f * 0.35f));
+        } else {
+            tx = dx + (int) ((wx - dx) * e);
+            ty = dy + (int) ((wy - dy) * e);
+            tw = dw + (int) ((ww - dw) * e);
+            th = dh + (int) ((wh - dh) * e);
+        }
+    } else {
+        float sc = 0.90f + 0.10f * e;
+
+        tw = (int) (ww * sc);
+        th = (int) (wh * sc);
+        tx = wx + (ww - tw) / 2;
+        ty = wy + (wh - th) / 2;
+        opacity = (int) (90.0f + 165.0f * e);
+    }
+    if (tw < 8) {
+        tw = 8;
+        tx = wx;
+    }
+    if (th < 8) {
+        th = 8;
+        ty = wy;
+    }
+    int tbh = (int) ((long) TITLE_H * th / wh);
+
+    if (tbh < 3)
+        tbh = 3;
+    if (tbh > th)
+        tbh = th;
+    uint32_t bar = (s == g_focus) ? 0x3B3B3D : 0x2A2A2C;
+
+    chrome_round_rect(desk, rw, tx, ty, tw, tbh, tbh > 8 ? 4 : tbh / 2,
+                      ((uint32_t) opacity << 24) | bar);
+    int cy = ty + tbh, ch = th - tbh;
+
+    if (s->has && s->px != NULL && s->w > 0 && s->h > 0 && ch > 0)
+        for (int dy = 0; dy < ch; dy++) {
+            int sy = (int) ((uint64_t) dy * s->h / ch);
+
+            for (int dx = 0; dx < tw; dx++) {
+                int sx = (int) ((uint64_t) dx * s->w / tw);
+                uint32_t v = s->px[(size_t) sy * s->w + sx];
+                uint32_t sa = (v >> 24) * (uint32_t) opacity / 255;
+
+                if (sa == 0)
+                    continue;
+                uint32_t r = ((v >> 16) & 0xff) * (uint32_t) opacity / 255;
+                uint32_t g = ((v >> 8) & 0xff) * (uint32_t) opacity / 255;
+                uint32_t b = (v & 0xff) * (uint32_t) opacity / 255;
+
+                put_premul_argb(desk, rw, tx + dx, cy + dy,
+                                (sa << 24) | (r << 16) | (g << 8) | b);
+            }
+        }
+}
+
+static bool fade_step(struct menu_fade * f, bool target)
+{
+    float tgt = target ? 1.0f : 0.0f;
+
+    if (f->a == tgt)
+        return false;
+    if (f->a < tgt) {
+        f->a += 0.15f;
+        if (f->a > tgt)
+            f->a = tgt;
+    } else {
+        f->a -= 0.15f;
+        if (f->a < tgt)
+            f->a = tgt;
+    }
+    return true;
+}
+
 static bool anim_tick(void)
 {
     bool active = false;
@@ -4039,6 +4243,30 @@ static bool anim_tick(void)
     for (int k = 0; k < g_bounce_n; k++)
         if (now - g_bounce_t[k] < 600)
             active = true;
+    for (int i = 0; i < g_nsurf; i++) {
+        struct surface *s = g_surf[i];
+
+        if (s->anim_kind == 0)
+            continue;
+        active = true;
+        uint32_t dur = (s->anim_kind == 3) ? 160 : 240;
+        uint32_t el = now - s->anim_start;
+
+        if (el >= dur) {
+            s->anim_p = 1.0f;
+            s->anim_kind = 0;
+        } else {
+            s->anim_p = (float) el / (float) dur;
+        }
+    }
+    struct surface *f = menu_focus_surface();
+    bool app_target = (f != NULL && g_open_menu >= 0
+                       && g_open_menu < f->menu_count);
+
+    if (fade_step(&g_apple_fade, g_menu_open))
+        active = true;
+    if (fade_step(&g_app_fade, app_target))
+        active = true;
     return active;
 }
 
@@ -4065,8 +4293,12 @@ static void render(void)
         struct surface *s = g_surf[i];
 
         /* A minimized window is hidden; the Dock represents it. */
-        if (s->minimized)
+        if (s->minimized && s->anim_kind != 1)
             continue;
+        if (s->anim_kind != 0) {
+            draw_window_anim(desk, rw, s);
+            continue;
+        }
         draw_chrome(desk, rw, s);
         draw_surface(desk, rw, s, s->x, s->y);
         window_round_mask(desk, rw, s);
