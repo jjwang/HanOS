@@ -100,6 +100,13 @@ struct surface {
     uint8_t anim_kind;          /* 0 none, 1 minimize, 2 restore, 3 open */
     uint32_t anim_start;
     float anim_p;
+    bool ghosted;               /* close ghost spawned */
+    bool geom_anim;             /* maximize/restore geometry tween */
+    uint32_t geom_start;
+    float geom_p;
+    int gx0, gy0, gw0, gh0;
+    int gx1, gy1, gw1, gh1;
+    int gvp1_w, gvp1_h;
     /* Menu published through hanos_appmenu, shown while this surface holds
      * focus. Built in place as the client streams set_title/add_menu/add_item
      * and committed as a unit. */
@@ -169,6 +176,19 @@ struct appmenu_cache {
     char labels[16][48];
 };
 static struct appmenu_cache g_app_cache;
+struct close_ghost {
+    uint32_t *px;
+    int sw, sh;
+    int x, y, w, h;
+    uint32_t bar;
+    uint32_t start;
+    float p;
+    bool used;
+};
+static struct close_ghost g_ghosts[8];
+
+static void spawn_close_ghost(struct surface *s);
+static void draw_close_ghosts(uint32_t * desk, int rw);
 static bool g_desktop_up;       /* a client has driven the desktop once */
 static int g_open_menu = -1;  /* focused appmenu dropdown index, -1 none */
 #define MB_MAXMENU 8
@@ -283,6 +303,8 @@ static void surface_free(struct wl_resource *r)
 
     if (s == NULL)
         return;
+    if (!s->ghosted)
+        spawn_close_ghost(s);
     surface_remove(s);
     if (s->parent != NULL) {
         struct surface *p = s->parent;
@@ -452,6 +474,8 @@ static void super_close(bool same_app)
         struct surface *s = g_focus;
 
         xdg_toplevel_send_close(s->xdg_toplevel);
+        spawn_close_ghost(s);
+        s->ghosted = true;
         surface_remove(s);
         focus_top_window();
         comp_log("compositor: super close\n");
@@ -468,6 +492,8 @@ static void super_close(bool same_app)
             continue;
         if (strcmp(s->app_id, app) == 0) {
             xdg_toplevel_send_close(s->xdg_toplevel);
+            spawn_close_ghost(s);
+            s->ghosted = true;
             surface_remove(s);
         }
     }
@@ -1768,6 +1794,8 @@ static void xdg_configure_size(struct surface *s, int w, int h, bool maximized)
  * the window fills the desktop even before the client reacts to the configure. */
 static void win_maximize(struct surface *s)
 {
+    int tx, ty, tw, th, fvpw, fvph;
+
     if (!s->maximized) {
         s->save_x = s->x;
         s->save_y = s->y;
@@ -1775,20 +1803,37 @@ static void win_maximize(struct surface *s)
         s->save_vp_dh = s->vp_dh;
         s->maximized = true;
         s->minimized = false;
-        s->x = 0;
-        s->y = MENUBAR_H + TITLE_H;
-        s->vp_dw = g_desk_w;
-        s->vp_dh = g_desk_h - MENUBAR_H - TITLE_H;
+        tx = 0;
+        ty = MENUBAR_H + TITLE_H;
+        tw = g_desk_w;
+        th = g_desk_h - MENUBAR_H - TITLE_H;
+        fvpw = tw;
+        fvph = th;
         xdg_configure_size(s, g_desk_w,
-                             g_desk_h - MENUBAR_H - TITLE_H, true);
+                           g_desk_h - MENUBAR_H - TITLE_H, true);
     } else {
         s->maximized = false;
-        s->x = s->save_x;
-        s->y = s->save_y;
-        s->vp_dw = s->save_vp_dw;
-        s->vp_dh = s->save_vp_dh;
-        xdg_configure_size(s, dest_w(s), dest_h(s), false);
+        tx = s->save_x;
+        ty = s->save_y;
+        fvpw = s->save_vp_dw;
+        fvph = s->save_vp_dh;
+        tw = fvpw > 0 ? fvpw : s->w;
+        th = fvph > 0 ? fvph : s->h;
+        xdg_configure_size(s, tw, th, false);
     }
+    s->gx0 = s->x;
+    s->gy0 = s->y;
+    s->gw0 = dest_w(s);
+    s->gh0 = dest_h(s);
+    s->gx1 = tx;
+    s->gy1 = ty;
+    s->gw1 = tw > 0 ? tw : 1;
+    s->gh1 = th > 0 ? th : 1;
+    s->gvp1_w = fvpw;
+    s->gvp1_h = fvph;
+    s->geom_anim = true;
+    s->geom_start = now_ms();
+    s->geom_p = 0.0f;
     g_dirty = true;
 }
 
@@ -2578,6 +2623,57 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
 
                 *pp = (a << 24) | (r << 16) | (g << 8) | b;
             }
+    }
+}
+
+static void put_premul(uint32_t * desk, int rw, int X, int Y, int r, int g,
+                       int b, int a);
+
+/* Signed distance to a rounded rectangle for the soft window shadow. */
+static float round_sdf(float px, float py, int w, int h, int rad)
+{
+    float hw = w * 0.5f, hh = h * 0.5f, rr = (float) rad;
+    float qx = (px - hw < 0.0f ? hw - px : px - hw) - (hw - rr);
+    float qy = (py - hh < 0.0f ? hh - py : py - hh) - (hh - rr);
+    float ax = qx > 0.0f ? qx : 0.0f;
+    float ay = qy > 0.0f ? qy : 0.0f;
+    float m = qx > qy ? qx : qy;
+
+    return aa_sqrt(ax * ax + ay * ay) + (m < 0.0f ? m : 0.0f) - rr;
+}
+
+/* Soft, low shadow around the window; evaluated per pixel near the border. */
+static void draw_window_shadow(uint32_t * desk, int rw, struct surface *s)
+{
+    if (s->xdg_toplevel == NULL || s->w <= 0 || !s->has || s->minimized)
+        return;
+    int x = s->x, y0 = s->y - TITLE_H;
+    int w = dest_w(s), h = TITLE_H + dest_h(s);
+    const int spread = 10;
+
+    if (w <= 0 || h <= 0)
+        return;
+    for (int Y = y0 - spread; Y < y0 + h + spread; Y++) {
+        if (Y < 0 || Y >= g_desk_h)
+            continue;
+        for (int X = x - spread; X < x + w + spread; X++) {
+            if (X < 0 || X >= rw)
+                continue;
+            if (X >= x + TITLE_RADIUS && X < x + w - TITLE_RADIUS
+                && Y >= y0 + TITLE_RADIUS && Y < y0 + h - TITLE_RADIUS)
+                continue;
+            float px = (float) (X - x) + 0.5f;
+            float py = (float) (Y - y0) + 0.5f - 2.0f;
+            float d = round_sdf(px, py, w, h, TITLE_RADIUS);
+
+            if (d <= 0.0f || d >= (float) spread)
+                continue;
+            float f = 1.0f - d / (float) spread;
+            int a = (int) (58.0f * f * f + 0.5f);
+
+            if (a > 0)
+                put_premul(desk, rw, X, Y, 0, 0, 0, a);
+        }
     }
 }
 
@@ -4114,6 +4210,113 @@ static void pack_damage(void)
             g_prev_r[i][k] = g_cur_r[i][k];
 }
 
+static void spawn_close_ghost(struct surface *s)
+{
+    if (s == NULL || s->xdg_toplevel == NULL || !s->has || s->px == NULL
+        || s->w <= 0 || s->h <= 0 || s->minimized)
+        return;
+    int slot = -1;
+
+    for (int i = 0; i < 8; i++)
+        if (!g_ghosts[i].used) {
+            slot = i;
+            break;
+        }
+    if (slot < 0) {
+        uint32_t oldest = 0xffffffffu;
+
+        for (int i = 0; i < 8; i++)
+            if (g_ghosts[i].start < oldest) {
+                oldest = g_ghosts[i].start;
+                slot = i;
+            }
+        if (slot >= 0)
+            free(g_ghosts[slot].px);
+    }
+    if (slot < 0)
+        return;
+    size_t bytes = (size_t) s->w * s->h * 4;
+    uint32_t *copy = malloc(bytes);
+
+    if (copy == NULL)
+        return;
+    memcpy(copy, s->px, bytes);
+    struct close_ghost *g = &g_ghosts[slot];
+
+    memset(g, 0, sizeof(*g));
+    g->px = copy;
+    g->sw = s->w;
+    g->sh = s->h;
+    g->x = s->x;
+    g->y = s->y - TITLE_H;
+    g->w = dest_w(s);
+    g->h = TITLE_H + dest_h(s);
+    g->bar = (s == g_focus) ? 0x3B3B3D : 0x2A2A2C;
+    g->start = now_ms();
+    g->used = true;
+}
+
+static void draw_close_ghosts(uint32_t * desk, int rw)
+{
+    for (int gi = 0; gi < 8; gi++) {
+        struct close_ghost *g = &g_ghosts[gi];
+
+        if (!g->used || g->px == NULL)
+            continue;
+        float p = g->p;
+
+        if (p < 0.0f)
+            p = 0.0f;
+        if (p > 1.0f)
+            p = 1.0f;
+        float e = p * p * (3.0f - 2.0f * p);
+        float sc = 1.0f - 0.05f * e;
+        int tw = (int) (g->w * sc), th = (int) (g->h * sc);
+        int tx = g->x + (g->w - tw) / 2, ty = g->y + (g->h - th) / 2;
+        int opacity = (int) (255.0f * (1.0f - e));
+
+        if (tw < 8)
+            tw = 8;
+        if (th < 8)
+            th = 8;
+        int tbh = (int) ((long) TITLE_H * th / g->h);
+
+        if (tbh < 3)
+            tbh = 3;
+        if (tbh > th)
+            tbh = th;
+        if (opacity > 0) {
+            chrome_round_rect(desk, rw, tx, ty, tw, tbh,
+                              tbh > 8 ? 4 : tbh / 2,
+                              ((uint32_t) opacity << 24) | g->bar);
+            int cy = ty + tbh, ch = th - tbh;
+
+            if (ch > 0)
+                for (int dy = 0; dy < ch; dy++) {
+                    int sy = (int) ((uint64_t) dy * g->sh / ch);
+
+                    for (int dx = 0; dx < tw; dx++) {
+                        int sx = (int) ((uint64_t) dx * g->sw / tw);
+                        uint32_t v = g->px[(size_t) sy * g->sw + sx];
+                        uint32_t sa = (v >> 24) * (uint32_t) opacity / 255;
+
+                        if (sa == 0)
+                            continue;
+                        uint32_t r = ((v >> 16) & 0xff)
+                            * (uint32_t) opacity / 255;
+                        uint32_t gg = ((v >> 8) & 0xff)
+                            * (uint32_t) opacity / 255;
+                        uint32_t b = (v & 0xff) * (uint32_t) opacity / 255;
+
+                        put_premul_argb(desk, rw, tx + dx, cy + dy,
+                                        (sa << 24) | (r << 16)
+                                        | (gg << 8) | b);
+                    }
+                }
+        }
+    }
+}
+
 static void draw_window_anim(uint32_t * desk, int rw, struct surface *s)
 {
     int ww = dest_w(s), wh = TITLE_H + dest_h(s);
@@ -4246,17 +4449,56 @@ static bool anim_tick(void)
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
-        if (s->anim_kind == 0)
+        if (s->anim_kind != 0) {
+            active = true;
+            uint32_t dur = (s->anim_kind == 3) ? 160 : 240;
+            uint32_t el = now - s->anim_start;
+
+            if (el >= dur) {
+                s->anim_p = 1.0f;
+                s->anim_kind = 0;
+            } else {
+                s->anim_p = (float) el / (float) dur;
+            }
+        }
+        if (s->geom_anim) {
+            active = true;
+            uint32_t dur = 220;
+            uint32_t el = now - s->geom_start;
+            float p = el >= dur ? 1.0f : (float) el / (float) dur;
+            float e = p * p * (3.0f - 2.0f * p);
+
+            if (el >= dur) {
+                s->x = s->gx1;
+                s->y = s->gy1;
+                s->vp_dw = s->gvp1_w;
+                s->vp_dh = s->gvp1_h;
+                s->geom_anim = false;
+                s->geom_p = 1.0f;
+            } else {
+                s->x = s->gx0 + (int) ((s->gx1 - s->gx0) * e);
+                s->y = s->gy0 + (int) ((s->gy1 - s->gy0) * e);
+                s->vp_dw = s->gw0 + (int) ((s->gw1 - s->gw0) * e);
+                s->vp_dh = s->gh0 + (int) ((s->gh1 - s->gh0) * e);
+                s->geom_p = p;
+            }
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        struct close_ghost *g = &g_ghosts[i];
+
+        if (!g->used)
             continue;
         active = true;
-        uint32_t dur = (s->anim_kind == 3) ? 160 : 240;
-        uint32_t el = now - s->anim_start;
+        uint32_t el = now - g->start;
+        uint32_t dur = 180;
 
+        g->p = el >= dur ? 1.0f : (float) el / (float) dur;
         if (el >= dur) {
-            s->anim_p = 1.0f;
-            s->anim_kind = 0;
-        } else {
-            s->anim_p = (float) el / (float) dur;
+            if (g->px != NULL)
+                free(g->px);
+            g->px = NULL;
+            g->used = false;
         }
     }
     struct surface *f = menu_focus_surface();
@@ -4302,7 +4544,9 @@ static void render(void)
         draw_chrome(desk, rw, s);
         draw_surface(desk, rw, s, s->x, s->y);
         window_round_mask(desk, rw, s);
+        draw_window_shadow(desk, rw, s);
     }
+    draw_close_ghosts(desk, rw);
     struct panel_rect panels[PANEL_MAX];
     int np = collect_panels(panels, PANEL_MAX);
 
