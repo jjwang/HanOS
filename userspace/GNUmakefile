@@ -1,5 +1,6 @@
 # Do not apply built-in suffix rules to third-party sources.
 MAKEFLAGS += -r
+.DEFAULT_GOAL := all
 
 CC       := x86_64-elf-gcc
 LD       := $(CC)
