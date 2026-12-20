@@ -189,6 +189,17 @@ static uint32_t rows;
 static uint32_t term_x;         /* top-left pixel of the terminal grid */
 static uint32_t term_y;
 static bool console_desktop;
+static bool gui_desktop;
+
+static bool ports_image_present(void)
+{
+    int fd = open("/etc/ports-image", O_RDONLY);
+
+    if (fd < 0)
+        return false;
+    close(fd);
+    return true;
+}
 static int64_t gpu_msg_ep;
 static bool gen9;             /* Skylake Gen9 software-alpha sprite */
 static uint64_t status_last_sec;
@@ -266,8 +277,9 @@ static void flush(void)
     }
 
     if (term_dirty_min >= 0) {
-        uint32_t x0 = console_desktop ? 0 : term_x;
-        uint32_t x1 = console_desktop ? fb_w : term_x + cols * FONT_W;
+        uint32_t x0 = (console_desktop || gui_desktop) ? 0 : term_x;
+        uint32_t x1 = (console_desktop || gui_desktop) ? fb_w
+            : term_x + cols * FONT_W;
         uint64_t len = (uint64_t) (x1 - x0) * 4;
 
         int32_t y0 = term_dirty_min;
@@ -291,7 +303,7 @@ static void flush(void)
         for (int32_t y = rain_dirty_min; y <= rain_dirty_max; y++) {
             uint64_t off = (uint64_t) y * fb_pitch;
 
-            if ((uint32_t) y < term_y || (uint32_t) y >= ty1) {
+            if (gui_desktop || (uint32_t) y < term_y || (uint32_t) y >= ty1) {
                 memcpy(fbio + off, back + off, fb_pitch);
             } else {
                 if (term_x > 0)
@@ -554,6 +566,8 @@ static void rain_start(rain_col_t * col)
  * to the terminal and must not be overwritten. */
 static bool rain_visible(uint32_t col, uint32_t row)
 {
+    if (gui_desktop)
+        return true;
     int32_t x0 = (int32_t) (col * FONT_W);
     int32_t y0 = (int32_t) (row * FONT_H);
     int32_t tx0 = (int32_t) term_x;
@@ -746,6 +760,8 @@ static uint32_t premul(uint32_t rgb, uint32_t a)
 
 static void render_cell(uint32_t row, uint32_t col)
 {
+    if (gui_desktop)
+        return;
     VTermScreenCell cell;
     VTermPos pos;
     uint32_t cp;
@@ -1096,9 +1112,27 @@ static bool gpu_console_surface(const bootinfo_t *bi)
         console_desktop = bi.desktop != 0;
     }
     gen9 = bi.gpu_gen9 != 0;
-    clog("console: gen9=%d desktop=%d %ux%u pitch=%u\n", (int)gen9,
-         (int)console_desktop, (unsigned)fb_w, (unsigned)fb_h,
-         (unsigned)fb_pitch);
+    gui_desktop = ports_image_present();
+    if (!gui_desktop) {
+        struct timespec gd = { 0, 10 * 1000 * 1000 };
+
+        for (int i = 0; i < 500; i++) {
+            int fd = open("/bin/hansh", O_RDONLY);
+
+            if (fd >= 0) {
+                close(fd);
+                gui_desktop = ports_image_present();
+                break;
+            }
+            nanosleep(&gd, NULL);
+            gui_desktop = ports_image_present();
+            if (gui_desktop)
+                break;
+        }
+    }
+    clog("console: gen9=%d desktop=%d gui=%d %ux%u pitch=%u\n", (int)gen9,
+         (int)console_desktop, (int)gui_desktop, (unsigned)fb_w,
+         (unsigned)fb_h, (unsigned)fb_pitch);
 
     /* The terminal grid fills the middle four fifths; the margins show the
      * rain. The compositor draws the full-width menu bar and dock over the
@@ -1120,13 +1154,27 @@ static bool gpu_console_surface(const bootinfo_t *bi)
         return 1;
 
     memset(back, 0, (uint64_t) fb_pitch * fb_h);
-    if (console_desktop) {
-        draw_status();
-    } else {
+    if (!console_desktop)
         rain_init();
-        rain_tick();
+    if (gui_desktop) {
+        if (!console_desktop || !gen9) {
+            uint32_t *bp = (uint32_t *) back;
+
+            for (uint64_t i = 0; i < (uint64_t) fb_w * fb_h; i++)
+                bp[i] = 0xFF000000u;
+            rain_tick();
+        }
+        memcpy(fbio, back, (uint64_t) fb_pitch * fb_h);
+        term_dirty_min = 0;
+        term_dirty_max = (int32_t) fb_h - 1;
+        flush();
+    } else {
+        if (console_desktop)
+            draw_status();
+        else
+            rain_tick();
+        memcpy(fbio, back, (uint64_t) fb_pitch * fb_h);
     }
-    memcpy(fbio, back, (uint64_t) fb_pitch * fb_h);
 
     vt = vterm_new((int) rows, (int) cols);
     if (vt == NULL)
@@ -1153,15 +1201,17 @@ static bool gpu_console_surface(const bootinfo_t *bi)
 
     /* Paint the empty terminal over the centre; the margins keep the
      * background. */
-    for (uint32_t r = 0; r < rows && r < ROW_MAX; r++)
-        for (uint32_t c = 0; c < cols && c < COL_MAX; c++)
-            cell_dirty[r][c] = true;
-    dmg_rmin = 0;
-    dmg_rmax = (int32_t) rows - 1;
-    dmg_cmin = 0;
-    dmg_cmax = (int32_t) cols - 1;
-    render_dirty();
-    flush();
+    if (!gui_desktop) {
+        for (uint32_t r = 0; r < rows && r < ROW_MAX; r++)
+            for (uint32_t c = 0; c < cols && c < COL_MAX; c++)
+                cell_dirty[r][c] = true;
+        dmg_rmin = 0;
+        dmg_rmax = (int32_t) rows - 1;
+        dmg_cmin = 0;
+        dmg_cmax = (int32_t) cols - 1;
+        render_dirty();
+        flush();
+    }
 
     bool blink_on = true;
     uint32_t blink_ticks = 0;
@@ -1178,21 +1228,23 @@ static bool gpu_console_surface(const bootinfo_t *bi)
         if (r == 0) {
             if (m.tag == CONSOLE_SYNC_TAG)
                 sync_reply = (int64_t) m.xfer[0];
-            else
+            else if (!gui_desktop)
                 feed_msg(&m);
             while (sys_ipc_recv_nb((int64_t) bi.console_ep, &m) == 0) {
                 if (m.tag == CONSOLE_SYNC_TAG)
                     sync_reply = (int64_t) m.xfer[0];
-                else
+                else if (!gui_desktop)
                     feed_msg(&m);
             }
 
-            vterm_screen_flush_damage(vs);
-            render_dirty();
-            blink_on = true;    /* solid while output flows */
-            blink_ticks = 0;
-            put_cursor(true);
-            flush();
+            if (!gui_desktop) {
+                vterm_screen_flush_damage(vs);
+                render_dirty();
+                blink_on = true;        /* solid while output flows */
+                blink_ticks = 0;
+                put_cursor(true);
+                flush();
+            }
             if (sync_reply != 0) {
                 sys_ipc_msg_t rep;
 
@@ -1201,6 +1253,13 @@ static bool gpu_console_surface(const bootinfo_t *bi)
                 sys_handle_close(sync_reply);
             }
         } else {
+            if (gui_desktop) {
+                if ((!console_desktop || !gen9) && (rain_div++ & 1) == 0) {
+                    rain_tick();
+                    flush();
+                }
+                continue;
+            }
             if (console_desktop) {
                 if (++status_ticks >= 30) {
                     status_ticks = 0;

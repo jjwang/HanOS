@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Count words in a text file.
 
-path = "churchill.txt"
+path = "joke.txt"
 with open(path, "r") as f:
     text = f.read()
 

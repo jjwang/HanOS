@@ -80,9 +80,10 @@ int32_t main(void)
      * libraries, and the compositor died with unresolved symbols. Wait until
      * the VFS exposes them before loading it. A plain image has no ports
      * marker and no compositor, so it skips the library wait. */
+    int ports = 0;
+
     {
         struct timespec wd = { 0, 10 * 1000 * 1000 };
-        int ports = 0;
 
         for (int i = 0; i < 600; i++) {
             if (shell_file("/bin/hansh")) {
@@ -103,10 +104,16 @@ int32_t main(void)
         }
     }
 
-    {
-        int pfd[2];
+    if (ports) {
+        for (;;) {
+            int pfd[2];
 
-        if (pipe(pfd) == 0) {
+            if (pipe(pfd) != 0) {
+                struct timespec d = { 0, 500 * 1000 * 1000 };
+
+                nanosleep(&d, NULL);
+                continue;
+            }
             int32_t cpid = sys_fork();
 
             if (cpid == 0) {
@@ -127,9 +134,6 @@ int32_t main(void)
                 sys_exec("/bin/compositor", av);
                 sys_exit(1);
             } else if (cpid > 0) {
-                /* Show the login prompt only after the compositor signals
-                 * that its display and socket are up. poll() only bounds a
-                 * failed compositor; the normal path returns on the byte. */
                 struct pollfd pr = {.fd = pfd[0], .events = POLLIN };
                 char c = 0;
 
@@ -137,13 +141,16 @@ int32_t main(void)
                 if (poll(&pr, 1, 10000) > 0)
                     (void) read(pfd[0], &c, 1);
                 close(pfd[0]);
+                sys_wait(cpid);
+                struct timespec d = { 0, 200 * 1000 * 1000 };
+
+                nanosleep(&d, NULL);
             } else {
                 close(pfd[0]);
                 close(pfd[1]);
             }
         }
     }
-
 
     /* Loop to start shell program */
     for (;;) {

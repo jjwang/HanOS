@@ -95,6 +95,7 @@ static int32_t window_x, window_y, window_w, window_h;
  * window layer into desktop_sprite, which the display scans out. */
 static gfx_fb_t console_bg;
 static bool desktop_dirty;
+static bool console_bg_transparent = true;
 
 /* Panel rectangles sent by the compositor: the background under them is
  * downsampled, box-blurred and composited beneath the translucent panel. */
@@ -594,24 +595,12 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     return true;
 }
 
-/* Seed the console surface before its first compose. Gen9 fills the full-width
- * sprite uniformly and the light terminal background then flashes the screen,
- * so only the centred four-fifths terminal box carries the premultiplied white
- * the console draws; the margins stay transparent and show the rain. The cell
- * size matches console.c: 8x15. */
-static void seed_terminal_box(gfx_fb_t *fb)
+/* Clear the console surface before its first compose. A transparent seed keeps
+ * the initial frame free of a full-screen terminal flash; the rain primary
+ * shows through until the console paints its first frame. */
+static void seed_console_surface(gfx_fb_t *fb)
 {
-    uint32_t cols = (fb->width / 8) * 4 / 5;
-    uint32_t rows = (fb->height / 15) * 4 / 5;
-    uint32_t bw = cols * 8;
-    uint32_t bh = rows * 15;
-    uint32_t bx = (fb->width - bw) / 2;
-    uint32_t by = (fb->height - bh) / 2;
-
     memset((void *) fb->obj.cpu_addr, 0, (size_t) fb->stride * fb->height);
-    for (uint32_t y = by; y < by + bh && y < fb->height; y++)
-        memset((uint8_t *) fb->obj.cpu_addr + (uint64_t) y * fb->stride
-               + (uint64_t) bx * 4, 0xcc, (size_t) bw * 4);
 }
 
 static bool gpu_desktop_commit(void)
@@ -719,25 +708,13 @@ static bool gpu_desktop_commit(void)
     dmg_full();
     desktop_dirty = true;
 
-    /* Gen8 opaque sprite: white matches the terminal background so the first
-     * scanned frame is seamless. Gen9 seeds only the terminal box and keeps
-     * the margins transparent, so the rain shows around it with no full-screen
-     * flash and the terminal area is up before the console's first frame. */
-    if (gpu_pci.gen9) {
-        if (console_bg.obj.cpu_addr != NULL)
-            seed_terminal_box(&console_bg);
-        for (int i = 0; i < 3; i++)
-            if (spr_buf[i].obj.cpu_addr != NULL)
-                seed_terminal_box(&spr_buf[i]);
-    } else {
-        if (console_bg.obj.cpu_addr != NULL)
-            memset((void *) console_bg.obj.cpu_addr, 0xff,
-                   (size_t) console_bg.stride * console_bg.height);
-        for (int i = 0; i < 3; i++)
-            if (spr_buf[i].obj.cpu_addr != NULL)
-                memset((void *) spr_buf[i].obj.cpu_addr, 0xff,
-                       (size_t) spr_buf[i].stride * spr_buf[i].height);
-    }
+    /* Keep the first scanned frame dark instead of flashing a white terminal
+     * box before the console server draws its first frame. */
+    if (console_bg.obj.cpu_addr != NULL)
+        seed_console_surface(&console_bg);
+    for (int i = 0; i < 3; i++)
+        if (spr_buf[i].obj.cpu_addr != NULL)
+            seed_console_surface(&spr_buf[i]);
 
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
     cursor_desk_y = (int32_t) desktop_spr_h / 2;
@@ -1111,6 +1088,28 @@ static uint32_t blend_premul(uint32_t v, uint32_t d)
     return (oa << 24) | (r << 16) | (g << 8) | b;
 }
 
+static void console_bg_rescan(void)
+{
+    const uint8_t *bg = (const uint8_t *) console_bg.obj.cpu_addr;
+    bool clear = true;
+
+    if (bg == NULL || console_bg.mem_handle <= 0) {
+        console_bg_transparent = true;
+        return;
+    }
+    for (uint32_t y = 0; y < console_bg.height && clear; y++) {
+        const uint32_t *row = (const uint32_t *) (bg + (uint64_t) y
+                                                  * console_bg.stride);
+
+        for (uint32_t x = 0; x < console_bg.width; x++)
+            if ((row[x] >> 24) != 0) {
+                clear = false;
+                break;
+            }
+    }
+    console_bg_transparent = clear;
+}
+
 /* Restamp the remembered surface over the console sprite. The terminal writes
  * the same surface on every output burst, so this runs once per frame. */
 static void compose_rect(uint8_t *dst, uint64_t dstride,
@@ -1127,6 +1126,41 @@ static void compose_rect(uint8_t *dst, uint64_t dstride,
     if (x0 >= x1 || y0 >= y1)
         return;
     int w = x1 - x0;
+
+    if (console_bg_transparent && panel_bg_buf != NULL
+        && win_bo[win_active].mem_handle > 0
+        && x0 == 0 && y0 == 0 && x1 == (int) desktop_spr_w
+        && y1 == (int) desktop_spr_h) {
+        const uint8_t *src = (const uint8_t *) win_bo[win_active].obj.cpu_addr;
+        uint64_t sstride = win_bo[win_active].stride;
+
+        for (int y = 0; y < y1; y++)
+            memcpy(dst + (uint64_t) y * dstride,
+                   src + (uint64_t) y * sstride, (size_t) desktop_spr_w * 4);
+        for (int pi = 0; pi < gpu_panel_n; pi++) {
+            const struct gpu_panel *p = &gpu_panels[pi];
+            int px0 = p->x0 < 0 ? 0 : p->x0;
+            int py0 = p->y0 < 0 ? 0 : p->y0;
+            int px1 = p->x1 > (int) desktop_spr_w ? (int) desktop_spr_w
+                : p->x1;
+            int py1 = p->y1 > (int) desktop_spr_h ? (int) desktop_spr_h
+                : p->y1;
+
+            for (int y = py0; y < py1; y++)
+                for (int x = px0; x < px1; x++) {
+                    if (!panel_inside(p, x, y))
+                        continue;
+                    uint32_t *pp = (uint32_t *) (dst + (uint64_t) y * dstride
+                                                 + (uint64_t) x * 4);
+                    uint32_t base = panel_bg_buf[(size_t) y * desktop_spr_w
+                                                 + x];
+
+                    *pp = (*pp >> 24) ? blend_premul(*pp, base) : base;
+                }
+        }
+        gpu_flush(dst, (uint64_t) y1 * dstride);
+        return;
+    }
 
     /* Console background under the rect (the rain margins are transparent). */
     if (console_bg.mem_handle > 0) {
@@ -1370,6 +1404,7 @@ static void gpu_serve(sys_ipc_msg_t *m)
     }
     if (m->tag == GPU_CONSOLE_FLUSH) {
         /* The console hands no rect, so rebuild the whole sprite this loop. */
+        console_bg_rescan();
         dmg_full();
         desktop_dirty = true;
         return;
@@ -1378,6 +1413,7 @@ static void gpu_serve(sys_ipc_msg_t *m)
         int32_t dx = (int32_t) (int64_t) m->words[0];
         int32_t dy = (int32_t) (int64_t) m->words[1];
 
+        skl_cursor_show();
         if (desktop_active) {
             cursor_desk_x += dx;
             cursor_desk_y += dy;
@@ -1562,18 +1598,10 @@ int main(void)
                 rain_started = true;
             }
         }
-        /* The rain scrolls the primary plane in hardware; refresh the panel
-         * backdrops at frame rate so the frosted bars blur the moving backdrop. */
-        if (desktop_active && gpu_pci.gen9 && gpu_panel_n > 0) {
-            uint32_t fr = gfx_pipe_frame();
-
-            if (fr != compose_frame) {
-                for (int i = 0; i < gpu_panel_n; i++)
-                    dmg_add(gpu_panels[i].x0, gpu_panels[i].y0,
-                            gpu_panels[i].x1, gpu_panels[i].y1);
-                desktop_dirty = true;
-            }
-        }
+        /* Panel backdrops rebuild on compositor presents, which already carry
+         * the panel damage rectangles. Do not rotate the sprite buffers every
+         * frame while the desktop is idle: cyclic flips across buffers with a
+         * stale region flicker on Skylake. */
         /* Compose at most once per display frame so the triple buffer rotates
          * one step per flip; two composes between flips would move the write
          * pointer onto a buffer the display may still scan. */

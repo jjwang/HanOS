@@ -182,6 +182,11 @@ typedef struct {
 #define TTY_KEY_SUBSCRIBE   0x65        /* xfer: subscriber endpoint */
 #define TTY_MOUSE           0x66        /* kernel relay: words[0]=dx, words[1]=dy, words[2]=buttons */
 #define TTY_GUI_KEY         0x67        /* words[0]=key, words[1]=pressed, words[2]=super */
+#define TTY_OUT_SUBSCRIBE   0x68        /* xfer: subscriber endpoint */
+#define TTY_OUT_DATA        0x69        /* words[5]=len; bytes in words[0..4] */
+#define TTY_KEY_ROUTE       0x6A        /* words[0]=feed key ring */
+#define TTY_FLUSH           0x6B        /* clear the key ring */
+#define TTY_INJECT          0x6C        /* words[0]=key byte */
 #define TTY_EAGAIN          (-11)
 
 /* FAT32 server (a block-server client). File descriptors are server state:

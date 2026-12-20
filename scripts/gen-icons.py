@@ -141,6 +141,15 @@ def icon_editor():
     return im
 
 
+def icon_minesweeper():
+    im = blank()
+    circle(im, 31, 37, 18, (72, 80, 94))
+    circle(im, 25, 31, 5, (168, 176, 192))
+    seg(im, 39, 22, 48, 13, 5, (230, 170, 80))
+    circle(im, 51, 10, 3, (255, 95, 87))
+    return im
+
+
 def icon_default():
     im = blank()
     ring(im, 32, 32, 22, 5, BLUE)
@@ -197,6 +206,7 @@ def main():
     set_ = {
         "default": icon_default(),
         "terminal": icon_terminal(),
+        "minesweeper": icon_minesweeper(),
         "files": icon_files(),
         "settings": icon_settings(),
         "browser": icon_browser(),

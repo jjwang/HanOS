@@ -17,3 +17,4 @@ bool skl_cursor_init(gfx_pci_t *pci, gfx_mem_manager_t *mgr, gfx_gtt_t *gtt,
 void skl_cursor_move(int32_t dx, int32_t dy);
 void skl_cursor_set(int32_t x, int32_t y);
 void skl_cursor_set_shape(int shape);
+void skl_cursor_show(void);

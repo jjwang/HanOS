@@ -36,7 +36,7 @@ qemu-system-x86_64 $ACCEL -cpu "$CPU" -M q35,smm=off -m 2G -smp "$SMP" \
     -monitor "unix:$MON,server,nowait" >/dev/null 2>&1 &
 pid=$!
 
-# Bridge the guest serial console and feed the login, then start wltest.
+# Mirror the guest serial console into the log file.
 python3 - "$SER" "$LOG" <<'PY' &
 import socket
 import sys
@@ -54,9 +54,6 @@ else:
     raise SystemExit("wl: cannot connect to the serial socket")
 
 log = open(log_path, "ab", buffering=0)
-seen = False
-tail = b""
-lines = [b"root\n", b"hanos\n", b"hanos\n", b"/bin/wltest 120 100\n", b"/data/bin/wlsub\n", b"/bin/wlpop\n"]
 
 while True:
     try:
@@ -66,19 +63,111 @@ while True:
     if not data:
         break
     log.write(data)
-    if not seen:
-        tail = (tail + data)[-128:]
-        if b"/bin/login" in tail:
-            time.sleep(3.0)
-            for line in lines:
-                for byte in line:
-                    s.sendall(bytes([byte]))
-                    time.sleep(0.02)
-                time.sleep(1.5)
-            seen = True
 PY
 bridge=$!
 
+drive_login() {
+    python3 - "$MON" "$LOG" <<'PYLOG'
+import socket
+import sys
+import time
+
+mon, log_path = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX)
+for _ in range(240):
+    try:
+        s.connect(mon)
+        break
+    except OSError:
+        time.sleep(0.25)
+time.sleep(0.5)
+
+def cmd(line, wait=0.15):
+    try:
+        s.sendall((line + "\n").encode())
+    except OSError:
+        return
+    time.sleep(wait)
+
+def read_log():
+    try:
+        return open(log_path, "rb").read().decode("latin1")
+    except OSError:
+        return ""
+
+def wait_new(pat, base, timeout):
+    t = time.time()
+    while time.time() - t < timeout:
+        if read_log().count(pat) > base:
+            return True
+        time.sleep(0.2)
+    return False
+
+def type_text(txt):
+    for ch in txt:
+        key = ch
+        if ch == " ":
+            key = "spc"
+        elif ch == "/":
+            key = "slash"
+        elif ch == ".":
+            key = "dot"
+        elif ch == "-":
+            key = "minus"
+        cmd("sendkey " + key, 0.5)
+
+def type_line(txt):
+    type_text(txt)
+    cmd("sendkey ret", 0.5)
+
+for _attempt in range(4):
+    c0 = read_log().count("compositor: login confirm")
+    o0 = read_log().count("compositor: login ok")
+    type_line("hanos")
+    confirmed = wait_new("compositor: login confirm", c0, 30)
+    if confirmed:
+        type_line("hanos")
+    if wait_new("compositor: login ok", o0, 35):
+        break
+
+time.sleep(2.0)
+cmd("mouse_move -29 270", 0.4)
+cmd("mouse_button 1", 0.25)
+cmd("mouse_button 0", 0.4)
+waitlog_ok = True
+t = time.time()
+while time.time() - t < 40 and "terminal: ready" not in read_log():
+    time.sleep(0.2)
+t = time.time()
+while time.time() - t < 40 and "terminal: focused" not in read_log():
+    time.sleep(0.2)
+cmd("mouse_move -221 -525", 0.4)
+cmd("mouse_button 1", 0.2)   # focus terminal, raise it above later windows
+cmd("mouse_button 0", 0.3)
+type_line("/bin/wltest 120 100")
+t = time.time()
+while time.time() - t < 60:
+    d = read_log()
+    if "wlc: A frame 0" in d and "wlc: B frame 0" in d:
+        break
+    time.sleep(0.2)
+first_line = True
+for line in ["/data/bin/wlsub", "/bin/wlpop", "/bin/wlstd 120"]:
+    f0 = read_log().count("terminal: focused")
+    cmd("mouse_button 1", 0.2)
+    cmd("mouse_button 0", 0.3)
+    if first_line:
+        wait_new("terminal: focused", f0, 20)
+        first_line = False
+    type_line(line)
+    time.sleep(0.5)
+cmd("mouse_move -44 1", 0.3)
+cmd("mouse_button 1", 0.2)
+cmd("mouse_button 0", 0.3)
+cmd("mouse_move 294 254", 0.3)
+s.close()
+PYLOG
+}
 # Wait until both clients are up, then click and drag with the PS/2 pointer.
 drive_pointer() {
     i=0
@@ -132,8 +221,8 @@ def good_shot():
                 for X in range(x0, min(x1, W)):
                     if p(px(X, Y)): n += 1
             return n
-        blue = cnt(74, 64, 226, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
-        green = cnt(264, 64, 436, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
+        blue = cnt(264, 64, 416, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
+        green = cnt(454, 64, 626, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
         return blue > 200 and green > 200
     except Exception:
         return False
@@ -143,19 +232,28 @@ for _ in range(3):
     if good_shot():
         break
     time.sleep(0.6)
-# Pointer starts at the desk centre (400,300). A sits at 70,60 (160x120).
-cmd("mouse_move -250 -180")
-cmd("mouse_button 1")          # press on A -> focus A, start drag
-cmd("mouse_move 120 80", 0.4)  # drag A to 190,140
+# Pointer starts at the desk centre (400,300). Terminal takes slot 0;
+# A sits at 260,60 (160x120) and B at 450,60 (180x140).
+cmd("mouse_move -60 -255")
+cmd("mouse_button 1")          # press A title bar -> focus A, start drag
+cmd("mouse_move 120 80", 0.4)  # drag A by 120,80
 cmd("mouse_button 0")          # release
-cmd("mouse_move 80 -70")       # to B (260,60 180x140) centre
+cmd("mouse_move 80 5")         # to B (450,60 180x140) centre
 cmd("mouse_button 1")          # press on B -> focus B
 cmd("mouse_button 0")
 cmd("sendkey z")               # key goes to the focused client (B)
-time.sleep(1.5)
+time.sleep(0.8)
+# Super chords: switcher, close focused window, quit the app.
+cmd("sendkey meta_l-tab 150", 0.8)
+cmd("mouse_button 1", 0.2)   # refocus B so Super+W/Q act on wltest
+cmd("mouse_button 0", 0.3)
+cmd("sendkey meta_l-w 120", 0.8)
+cmd("sendkey meta_l-q 120", 0.8)
+time.sleep(1.0)
 s.close()
 PY2
 }
+drive_login
 if [ "${NO_POINTER:-0}" != 1 ]; then drive_pointer & fi
 
 cleanup() {
@@ -172,12 +270,12 @@ cleanup() {
 
 i=0
 while [ "$i" -lt "$WAIT_BOOT" ]; do
-    [ -f "$LOG" ] && grep -aqE 'name "(bash|hansh|login)"|HanOS login' "$LOG" && break
+    [ -f "$LOG" ] && grep -aq 'compositor: ready' "$LOG" && break
     sleep 1; i=$((i + 1))
 done
 
-if ! { [ -f "$LOG" ] && grep -aqE 'name "(bash|hansh|login)"|HanOS login' "$LOG"; }; then
-    echo "wl: shell did not start" >&2
+if ! { [ -f "$LOG" ] && grep -aq 'compositor: ready' "$LOG"; }; then
+    echo "wl: compositor did not start" >&2
     cleanup
     tail -30 "$LOG" 2>/dev/null >&2
     exit 1
@@ -185,9 +283,13 @@ fi
 
 i=0
 while [ "$i" -lt "$WAIT_TEST" ]; do
-    grep -aq 'wlpop: done' "$LOG" 2>/dev/null && break
+    if grep -aq 'wlpop: done' "$LOG" 2>/dev/null \
+        && grep -aq 'wls: done' "$LOG" 2>/dev/null; then
+        break
+    fi
     grep -aq 'wlsub: no wl_subcompositor\|wlsub: globals FAIL\|wlsub: buffer FAIL' "$LOG" 2>/dev/null && break
     grep -aq 'wlpop: no xdg_wm_base\|wlpop: globals FAIL\|wlpop: buffer FAIL\|wlpop: .* configure FAIL' "$LOG" 2>/dev/null && break
+    grep -aq 'wls: connect FAIL\|wls: globals FAIL\|wls: configure FAIL' "$LOG" 2>/dev/null && break
     sleep 1; i=$((i + 1))
 done
 
@@ -201,6 +303,9 @@ check() {
     fi
 }
 
+check 'compositor: login ok' 'graphical login'
+check 'compositor: launch terminal' 'Dock terminal launch'
+check 'terminal: ready' 'terminal window'
 check 'wlc: A ready'        'client A surface'
 check 'wlc: B ready'        'client B surface'
 # The two clients share the serial console, so their own lines can be split by
@@ -224,6 +329,14 @@ check 'wlpop: decoration mode' 'server-side decoration negotiation'
 check 'wlpop: viewport set' 'viewporter used by client'
 check 'compositor: viewport dest 120x80' 'viewporter destination applied'
 check 'wlpop: done' 'popup test completed'
+check 'compositor: super tab open' 'Super+Tab switcher'
+check 'compositor: super close' 'Super+W close'
+check 'compositor: super quit wltest' 'Super+Q quit'
+check 'wls: ready 140x110' 'standard xdg client opened'
+check 'wls: maximize request' 'standard client maximize request'
+check 'wls: resized' 'standard client resize configure'
+check 'wls: popup committed' 'standard client context popup'
+check 'wls: done' 'standard client completed'
 
 if grep -aq 'wlc: .* FAIL\|wltest: .* FAIL\|compositor: .*FAIL' "$LOG"; then
     echo "wl: guest reported failure" >&2
@@ -261,12 +374,23 @@ def cnt(x0, y0, x1, y1, p):
         for X in range(x0, min(x1,W)):
             if p(px(X,Y)): n += 1
     return n
-blue = cnt(74, 64, 226, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
-green = cnt(264, 64, 436, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
+blue = cnt(264, 64, 416, 176, lambda c: c[2] > c[0]+30 and c[2] > 100)
+green = cnt(454, 64, 626, 196, lambda c: c[1] > c[0]+30 and c[1] > 100)
 gray = cnt(0, 0, W, H, lambda c: (abs(c[0]-32)+abs(c[1]-40)+abs(c[2]-48) < 24))
 frac = gray/float(W*H)
-ok = blue > 200 and green > 200 and frac < 0.10
-print("visual: %dx%d blue=%d green=%d grayfrac=%.3f %s" % (W,H,blue,green,frac,"ok" if ok else "FAIL"))
+# Menu bar backdrop: translucent blurred bar over the desktop varies instead of
+# painting the old opaque light bar (232,233,238).
+bar = [px(X, Y) for Y in range(0, min(24, H)) for X in range(0, W)]
+mean_r = sum(c[0] for c in bar) / float(len(bar))
+barvar = sum((c[0] - mean_r) ** 2 for c in bar) / float(len(bar))
+opaque = 0
+for c in bar:
+    if abs(c[0]-232) < 10 and abs(c[1]-233) < 10 and abs(c[2]-238) < 10:
+        opaque += 1
+opaque_frac = opaque / float(len(bar))
+blur_ok = barvar > 80 and opaque_frac < 0.5
+ok = blue > 200 and green > 200 and frac < 0.10 and blur_ok
+print("visual: %dx%d blue=%d green=%d grayfrac=%.3f barvar=%.1f opaque=%.2f %s" % (W,H,blue,green,frac,barvar,opaque_frac,"ok" if ok else "FAIL"))
 raise SystemExit(0 if ok else 1)
 PY3
 then :

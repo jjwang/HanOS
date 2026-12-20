@@ -16,6 +16,7 @@
 
 /* 64x64 ARGB cursor surface. The tip is the hotspot at (x, y). */
 #define CURSOR_SIZE     64
+#define CURSOR_SLOT     (CURSOR_SIZE * CURSOR_SIZE * 4)
 
 static struct {
     gfx_pci_t *pci;
@@ -27,7 +28,9 @@ static struct {
     int32_t hot_x;
     int32_t hot_y;
     int32_t shape;
+    uint32_t slot;
     bool ready;
+    bool visible;
 } cursor = { 0 };
 
 /* Copy the selected cursor bitmap into the top-left of the 64x64 ARGB
@@ -36,7 +39,7 @@ static void cursor_draw(volatile uint8_t * base, int shape)
 {
     const struct cursor_bitmap *bm = &cursor_bitmaps[shape];
 
-    memset((void *) base, 0, CURSOR_SIZE * CURSOR_SIZE * 4);
+    memset((void *) base, 0, CURSOR_SLOT);
     for (int y = 0; y < bm->h; y++) {
         volatile uint32_t *row =
             (volatile uint32_t *) (base + (uint64_t) y * CURSOR_SIZE * 4);
@@ -62,10 +65,15 @@ static uint32_t cursor_pos(int32_t x, int32_t y)
         | (((uint32_t) y & CURSOR_POS_Y_MASK) << CURSOR_POS_Y_SHIFT);
 }
 
+static uint32_t cursor_base(void)
+{
+    return (uint32_t) cursor.obj.gfx_addr + cursor.slot * CURSOR_SLOT;
+}
+
 bool skl_cursor_init(gfx_pci_t * pci, gfx_mem_manager_t * mgr, gfx_gtt_t * gtt,
                      uint32_t width, uint32_t height)
 {
-    uint32_t size = CURSOR_SIZE * CURSOR_SIZE * 4;
+    uint32_t size = CURSOR_SLOT * 2;
 
     if (cursor.ready)
         return true;
@@ -76,10 +84,11 @@ bool skl_cursor_init(gfx_pci_t * pci, gfx_mem_manager_t * mgr, gfx_gtt_t * gtt,
     }
 
     cursor.shape = CURSOR_ARROW;
+    cursor.slot = 0;
     cursor.hot_x = cursor_bitmaps[CURSOR_ARROW].hot_x;
     cursor.hot_y = cursor_bitmaps[CURSOR_ARROW].hot_y;
     cursor_draw((volatile uint8_t *) cursor.obj.cpu_addr, cursor.shape);
-    gpu_flush((const void *)cursor.obj.cpu_addr, size);
+    gpu_flush((const void *)cursor.obj.cpu_addr, CURSOR_SLOT);
 
     cursor.pci = pci;
     cursor.width = width;
@@ -99,18 +108,30 @@ bool skl_cursor_init(gfx_pci_t * pci, gfx_mem_manager_t * mgr, gfx_gtt_t * gtt,
                  PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(32));
     }
 
-    /* Square 64x64 ARGB: FBC off, then control, position and finally base
-     * (the CURBASE write arms the double-buffered cursor state). */
+    /* Square 64x64 ARGB: FBC off, keep the plane disabled until the first
+     * pointer report, then position and base. */
     gfx_outd(pci, CUR_FBC_CTL_A, 0);
-    gfx_outd(pci, CURACNTR, CURSOR_MODE_64_ARGB_AX);
+    gfx_outd(pci, CURACNTR, 0);
     gfx_outd(pci, CURAPOS,
              cursor_pos(cursor.x - cursor.hot_x, cursor.y - cursor.hot_y));
-    gfx_outd(pci, CURABASE, (uint32_t) cursor.obj.gfx_addr);
+    gfx_outd(pci, CURABASE, cursor_base());
 
     cursor.ready = true;
+    cursor.visible = false;
     klogi("GFX: cursor: 64x64 ARGB at %d,%d (gpu 0x%08x)\n", cursor.x,
           cursor.y, (uint32_t) cursor.obj.gfx_addr);
     return true;
+}
+
+void skl_cursor_show(void)
+{
+    if (!cursor.ready || cursor.visible)
+        return;
+    cursor.visible = true;
+    gfx_outd(cursor.pci, CURACNTR, CURSOR_MODE_64_ARGB_AX);
+    gfx_outd(cursor.pci, CURAPOS,
+             cursor_pos(cursor.x - cursor.hot_x, cursor.y - cursor.hot_y));
+    gfx_outd(cursor.pci, CURABASE, cursor_base());
 }
 
 void skl_cursor_set(int32_t x, int32_t y)
@@ -134,7 +155,7 @@ void skl_cursor_set(int32_t x, int32_t y)
      * hotspot, so the surface top-left is offset by it. */
     gfx_outd(cursor.pci, CURAPOS,
              cursor_pos(cursor.x - cursor.hot_x, cursor.y - cursor.hot_y));
-    gfx_outd(cursor.pci, CURABASE, (uint32_t) cursor.obj.gfx_addr);
+    gfx_outd(cursor.pci, CURABASE, cursor_base());
 }
 
 void skl_cursor_move(int32_t dx, int32_t dy)
@@ -151,9 +172,13 @@ void skl_cursor_set_shape(int shape)
     if (shape == cursor.shape)
         return;
     cursor.shape = shape;
+    cursor.slot ^= 1;
     cursor.hot_x = cursor_bitmaps[shape].hot_x;
     cursor.hot_y = cursor_bitmaps[shape].hot_y;
-    cursor_draw((volatile uint8_t *) cursor.obj.cpu_addr, shape);
-    gpu_flush((const void *)cursor.obj.cpu_addr, CURSOR_SIZE * CURSOR_SIZE * 4);
+    volatile uint8_t *base = (volatile uint8_t *) cursor.obj.cpu_addr
+        + cursor.slot * CURSOR_SLOT;
+
+    cursor_draw(base, shape);
+    gpu_flush((const void *)base, CURSOR_SLOT);
     skl_cursor_set(cursor.x, cursor.y);
 }

@@ -180,13 +180,16 @@ memobj_t *memobj_alloc_handle(uint64_t len, handle_t * out)
         return NULL;
 
     memobj_t *mo = memobj_create(len);
-    if (mo == NULL)
+    if (mo == NULL) {
+        kloge("memobj: create failed len=%lu\n", (unsigned long) len);
         return NULL;
+    }
 
     handle_t h = handle_alloc(&t->handles, memobj_object(mo),
                               HANDLE_RIGHT_READ | HANDLE_RIGHT_WRITE
                               | HANDLE_RIGHT_MAP | HANDLE_RIGHT_TRANSFER);
     if (h == HANDLE_INVALID) {
+        kloge("memobj: handle alloc failed len=%lu\n", (unsigned long) len);
         memobj_unref(mo);
         return NULL;
     }

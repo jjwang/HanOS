@@ -193,7 +193,7 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 		[ -e "$$lib" ] && cp -fL "$$lib" initrd-ports-hdd/lib/; \
 	done
 	if [ -f $(PORTS_STAGE)/bin/bash ]; then cp -f $(PORTS_STAGE)/bin/bash initrd-ports-hdd/bin/bash; fi
-	for app in compositor wlclient wltest wlsub wlpop; do \
+	for app in compositor terminal minesweeper wlclient wltest wlsub wlpop wlstd; do \
 		[ -f $(PORTS_STAGE)/bin/$$app ] && cp -f $(PORTS_STAGE)/bin/$$app initrd-ports-hdd/bin/; \
 	done
 	mkdir -p initrd-ports-hdd/usr/share/fonts

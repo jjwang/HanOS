@@ -2176,37 +2176,38 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         uint32_t len = (uint32_t) m->words[3];
         int64_t memh = (m->xfer_count >= 2) ? (int64_t) m->xfer[1] : 0;
         uint8_t pkt[NET_RBUF];
+        uint32_t send_len = len;
 
-        if (s == NULL || memh == 0 || len > NET_RBUF) {
+        if (s == NULL || memh == 0) {
             if (memh != 0)
                 sys_handle_close(memh);
             rep->words[0] = (uint64_t) (int64_t) -22;   /* -EINVAL */
             return;
         }
-        if (len > 0 && sys_mem_map(memh, NET_BUF_ADDR, 1) != 0) {
-            sys_handle_close(memh);
-            rep->words[0] = (uint64_t) (int64_t) -5;    /* -EIO */
-            return;
-        }
-        if (len > 0) {
-            memcpy(pkt, (const void *) (uint64_t) NET_BUF_ADDR, len);
-            sys_mem_unmap(memh, NET_BUF_ADDR);
-        }
-        sys_handle_close(memh);
 
         if (s->unix_stream) {
             net_sock_t *p = (s->peer > 0) ? sock_get(s->peer) : NULL;
 
             if (p == NULL) {
+                sys_handle_close(memh);
                 rep->words[0] = (uint64_t) (int64_t) -32;       /* -EPIPE */
                 return;
             }
-            /* Push only the bytes the peer queue can take. The caller resends
-             * the rest; nothing is dropped. A full queue reports EAGAIN. */
+            if (len > 0 && sys_mem_map(memh, NET_BUF_ADDR, 1) != 0) {
+                sys_handle_close(memh);
+                rep->words[0] = (uint64_t) (int64_t) -5;        /* -EIO */
+                return;
+            }
+            /* Stream semantics: take as much as the peer ring can hold and
+             * report the exact byte count. libwayland resends the remainder. */
             uint32_t space = NET_RBUF - p->count;
             uint32_t n = (len < space) ? len : space;
 
-            sock_push(p, pkt, n, 0, 0);
+            if (n > 0)
+                sock_push(p, (const void *) (uint64_t) NET_BUF_ADDR, n, 0, 0);
+            if (len > 0)
+                sys_mem_unmap(memh, NET_BUF_ADDR);
+            sys_handle_close(memh);
             sock_flush(p);
             net_wake_pollers();
             if (len > 0 && n == 0) {
@@ -2218,8 +2219,21 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             return;
         }
 
+        if (send_len > NET_RBUF)
+            send_len = NET_RBUF;
+        if (send_len > 0 && sys_mem_map(memh, NET_BUF_ADDR, 1) != 0) {
+            sys_handle_close(memh);
+            rep->words[0] = (uint64_t) (int64_t) -5;    /* -EIO */
+            return;
+        }
+        if (send_len > 0) {
+            memcpy(pkt, (const void *) (uint64_t) NET_BUF_ADDR, send_len);
+            sys_mem_unmap(memh, NET_BUF_ADDR);
+        }
+        sys_handle_close(memh);
+
         if (s->stream) {
-            int32_t n = tcp_send(s, pkt, len);
+            int32_t n = tcp_send(s, pkt, send_len);
 
             if (n < 0) {
                 rep->words[0] = (uint64_t) (int64_t) -5;        /* -EIO */
@@ -2233,17 +2247,17 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         if (is_loopback(ip)) {
             for (int32_t i = 0; i < NET_MAX_SOCKS; i++) {
                 if (addr_match(&socks[i], ip, port)) {
-                    sock_push(&socks[i], pkt, len, s->ip, s->port);
+                    sock_push(&socks[i], pkt, send_len, s->ip, s->port);
                     sock_flush(&socks[i]);
                     break;
                 }
             }
         } else if (nic_ok) {
-            udp_send(s, ip, port, pkt, len);
+            udp_send(s, ip, port, pkt, send_len);
         }
 
         rep->words[0] = 0;
-        rep->words[1] = len;
+        rep->words[1] = send_len;
         return;
     }
 

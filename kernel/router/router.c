@@ -19,6 +19,7 @@
 #include <lib/time.h>
 #include <ipc/object.h>
 #include <proc/sched.h>
+#include <lib/klog.h>
 
 static struct {
     endpoint_t *ep;
@@ -142,6 +143,7 @@ bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
         send_rc = ipc_send_objs(ep, &m, objs, rights, n);
     }
     if (send_rc != 0) {
+        kloge("router: send to service %u failed\n", (unsigned) id);
         for (uint8_t k = 0; k < n; k++)
             object_unref(objs[k]);
         object_unref(endpoint_object(reply));
@@ -149,11 +151,13 @@ bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
     }
 
     int32_t r = ipc_recv_timeout(reply, rep, timeout_ms);
+    if (r != 0)
+        kloge("router: service %u reply timeout\n", (unsigned) id);
     object_unref(endpoint_object(reply));
     return r == 0;
 }
 
 bool router_forward(service_id_t id, const ipc_msg_t *req, ipc_msg_t *rep)
 {
-    return router_forward_timeout(id, req, rep, 1000);
+    return router_forward_timeout(id, req, rep, 5000);
 }

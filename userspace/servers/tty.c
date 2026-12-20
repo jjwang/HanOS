@@ -32,6 +32,8 @@
 
 static uint8_t keys[TTY_KEY_MAX];
 static int64_t key_sub = -1;      /* endpoint notified of every key */
+static int64_t out_sub = -1;      /* terminal app receiving output */
+static bool key_route = true;     /* feed the tty key ring */
 static uint32_t khead;
 static uint32_t ktail;
 static uint32_t kcount;
@@ -85,11 +87,23 @@ static void out_flush(bool blocking)
                 << ((j % 8) * 8);
         wm.words[5] = k;
 
+        if (out_sub >= 0) {
+            sys_ipc_msg_t tm = wm;
+
+            tm.tag = TTY_OUT_DATA;
+            if (sys_ipc_send(out_sub, &tm) != 0) {
+                if (!blocking)
+                    return;
+                /* The terminal stopped draining its output endpoint. Drop the
+                 * subscription instead of wedging every writer in the tty. */
+                sys_handle_close(out_sub);
+                out_sub = -1;
+            }
+        }
         if (sys_ipc_send((int64_t) bi.console_ep, &wm) != 0) {
             if (!blocking)
                 return;
-            while (sys_ipc_send((int64_t) bi.console_ep, &wm) != 0)
-                ;
+            /* Mirroring to the console is best-effort on a full queue. */
         }
         out_tail = (out_tail + (uint32_t) k) % OUT_MAX;
         out_count -= (uint32_t) k;
@@ -108,7 +122,7 @@ static void out_write(const uint8_t * p, uint64_t len)
     static char ser_line[256];
     static uint32_t ser_len;
 
-    if (tty_canon) {
+    if (tty_canon && out_sub < 0) {
         for (uint64_t i = 0; i < len; i++) {
             ser_line[ser_len++] = (char) p[i];
             if (p[i] == '\n' || ser_len >= sizeof(ser_line)) {
@@ -249,6 +263,37 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         return;
     }
 
+    if (m->tag == TTY_OUT_SUBSCRIBE) {
+        if (out_sub >= 0)
+            sys_handle_close(out_sub);
+        out_sub = (int64_t) m->xfer[0];
+        m->xfer[0] = 0;
+        rep->words[0] = 0;
+        return;
+    }
+
+    if (m->tag == TTY_KEY_ROUTE) {
+        key_route = m->words[0] != 0;
+        rep->words[0] = 0;
+        return;
+    }
+
+    if (m->tag == TTY_FLUSH) {
+        khead = ktail = kcount = 0;
+        line_len = 0;
+        eof_pending = false;
+        rep->words[0] = 0;
+        return;
+    }
+
+    if (m->tag == TTY_INJECT) {
+        key_push((uint8_t) m->words[0]);
+        if (wait_reply != 0 && read_ready())
+            flush_deferred();
+        rep->words[0] = 0;
+        return;
+    }
+
     if (m->tag == TTY_MOUSE) {
         if (key_sub >= 0) {
             sys_ipc_msg_t nm;
@@ -291,6 +336,10 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             sys_ipc_send(key_sub, &nm);
         }
 
+        if (!key_route) {
+            rep->words[0] = 0;
+            return;
+        }
         if (k != INPUT_KEY_EOF)
             eof_pending = false;
 
@@ -492,7 +541,7 @@ int32_t main(void)
 
         sys_ipc_msg_t m;
         int32_t ready = (out_count > 0)
-            ? sys_ipc_recv_nb((int64_t) bi.service_ep, &m)
+            ? sys_ipc_recv_timeout((int64_t) bi.service_ep, &m, 1)
             : sys_ipc_recv_timeout((int64_t) bi.service_ep, &m, 500);
 
         if (ready != 0)

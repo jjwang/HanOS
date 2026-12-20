@@ -21,6 +21,10 @@ for pkg in $packages; do
             deps="$ROOT/userspace/compositor/compositor.c
 $ROOT/userspace/compositor/wlclient.c
 $ROOT/userspace/compositor/wltest.c
+$ROOT/userspace/compositor/wlstd.c
+$ROOT/userspace/compositor/terminal.c
+$ROOT/userspace/compositor/minesweeper.c
+$ROOT/userspace/include/evdev_ascii.h
 $ROOT/userspace/runtime/sysfunc.c"
             ;;
     esac

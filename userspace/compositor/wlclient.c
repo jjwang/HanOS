@@ -25,6 +25,7 @@ static struct wl_buffer *buf;
 static uint32_t *px;
 static int W, H;
 static const char *role = "X";
+static const char *app_id = "wltest";
 static uint32_t fill_c, edge_c;
 static volatile int configured;
 static volatile int frame_done;
@@ -254,6 +255,9 @@ int main(int argc, char **argv)
         role = argv[1];
     int frames = (argc >= 3) ? atoi(argv[2]) : 200;
     int rfd = (argc >= 4) ? atoi(argv[3]) : -1;
+
+    if (argc >= 5)
+        app_id = argv[4];
 #define READY(ch) do { if (rfd >= 0) { ssize_t _w = write(rfd, (ch), 1); (void)_w; close(rfd); rfd = -1; } } while (0)
 
     if (role[0] == 'A') {
@@ -324,12 +328,24 @@ int main(int argc, char **argv)
     xdg_top = xdg_surface_get_toplevel(xdg_surf);
     xdg_toplevel_add_listener(xdg_top, &top_listener, NULL);
     xdg_toplevel_set_title(xdg_top, role);
-    xdg_toplevel_set_app_id(xdg_top, "wltest");
+    xdg_toplevel_set_app_id(xdg_top, app_id);
     if (appmenu != NULL) {
         struct hanos_menu_v1 *menu = hanos_appmenu_v1_get_menu(appmenu, surf);
 
         hanos_menu_v1_add_listener(menu, &menu_listener, NULL);
-        hanos_menu_v1_set_title(menu, role[0] == 'A' ? "Files" : "Editor");
+        const char *mt = "Editor";
+
+        if (strcmp(app_id, "files") == 0)
+            mt = "Files";
+        else if (strcmp(app_id, "browser") == 0)
+            mt = "Browser";
+        else if (strcmp(app_id, "terminal") == 0)
+            mt = "Terminal";
+        else if (strcmp(app_id, "editor") == 0)
+            mt = "Editor";
+        else if (role[0] == 'A')
+            mt = "Files";
+        hanos_menu_v1_set_title(menu, mt);
         hanos_menu_v1_add_menu(menu, "File");
         hanos_menu_v1_add_item(menu, 10, "New Window");
         hanos_menu_v1_add_item(menu, 11, "Close");
