@@ -1,3 +1,7 @@
+/**
+ * @file wltest.c
+ * @brief Launcher for multi-client Wayland end-to-end tests.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <unistd.h>

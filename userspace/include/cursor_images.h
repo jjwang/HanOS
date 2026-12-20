@@ -1,5 +1,7 @@
-/* DMZ-White cursor bitmaps (left_ptr, fd_double_arrow, xterm, hand2),
- * 24x24 premultiplied ARGB with their hotspots. */
+/**
+ * @file cursor_images.h
+ * @brief DMZ-White 24x24 premultiplied ARGB cursor bitmaps and hotspots.
+ */
 #pragma once
 #include <stdint.h>
 

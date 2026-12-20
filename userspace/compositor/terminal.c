@@ -1,4 +1,8 @@
-/* HanOS graphical terminal: libvterm Wayland client attached to the system tty. */
+/**
+ * @file terminal.c
+ * @brief Graphical terminal Wayland client for HanOS.
+ * @details Renders libvterm cells with FreeType and attaches to the system tty.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -68,6 +72,7 @@ static int shell_pid = -1;
 static FT_Library g_ft;
 static FT_Face g_face;
 
+/** @brief Cached FreeType glyph bitmap and metrics for the terminal. */
 struct glyph {
     bool used;
     uint32_t cp;

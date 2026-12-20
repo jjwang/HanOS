@@ -1,3 +1,9 @@
+/**
+ * @file compositor.c
+ * @brief Wayland desktop compositor for HanOS.
+ * @details Handles xdg-shell clients, window management, the menu bar, Dock,
+ * graphical login and composition into the shared window layer.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -64,6 +70,7 @@ static int g_prev_n;
 #define MAX_SURF 16
 #define MAX_SEAT 8
 
+/** @brief Client Wayland surface and compositor window state. */
 struct surface {
     struct wl_resource *res;
     struct wl_resource *buffer;
@@ -133,14 +140,17 @@ struct surface {
     int save_w, save_h;
 };
 
+/** @brief Per-client keyboard and pointer resources for the seat. */
 struct seat_client {
     struct wl_client *client;
     struct wl_resource *keyboard;
     struct wl_resource *pointer;
 };
 
-/* xdg_positioner state, filled by the create/set requests before the client
- * builds an xdg_popup from it. Placement is resolved in get_popup. */
+/**
+ * @brief xdg_positioner state filled by create and set requests.
+ * @details Placement is resolved when the client builds an xdg_popup.
+ */
 struct positioner {
     int w, h;
     int ax, ay, aw, ah;         /* anchor rect in parent window geometry */
@@ -173,6 +183,7 @@ static bool g_dock_init_done;
 static const char *const g_pinned_id[DOCK_PINNED] = {
     "terminal", "minesweeper"
 };
+/** @brief Screen rectangle assigned to a window in the Exposé overview. */
 struct expose_tile {
     struct surface *s;
     int x, y, w, h;
@@ -184,10 +195,12 @@ static struct surface *g_sw_list[MAX_SW];
 static int g_sw_n, g_sw_sel;
 static bool g_switcher_open;
 static bool g_super_down;
+/** @brief Eased opacity of one menu-bar dropdown. */
 struct menu_fade {
     float a;
 };
 static struct menu_fade g_apple_fade, g_app_fade;
+/** @brief Cached dropdown geometry and labels for the focused app menu. */
 struct appmenu_cache {
     bool valid;
     int dx;
@@ -195,6 +208,7 @@ struct appmenu_cache {
     char labels[16][48];
 };
 static struct appmenu_cache g_app_cache;
+/** @brief Fading window snapshot used by the close animation. */
 struct close_ghost {
     uint32_t *px;
     int sw, sh;
@@ -266,6 +280,7 @@ static void login_submit(void);
 static bool login_button_hit(int32_t x, int32_t y);
 static void tty_key_route(bool on);
 static void update_cursor_shape(void);
+/** @brief Panel rectangle sent to the GPU for background blur. */
 struct panel_rect {
     int x, y, w, h, rad;
 };
@@ -2662,6 +2677,7 @@ static FT_Face face_for(uint32_t cp)
  * Re-rasterising menu-bar and title text every frame is a large part of the
  * software render cost, so rasterise once and blit from the copy. */
 #define GLYPH_CACHE_N 512
+/** @brief Rasterised FreeType glyph cache entry. */
 struct glyph_ent {
     bool used;
     FT_Face face;
@@ -3482,6 +3498,7 @@ static int dock_hit(int32_t x, int32_t y)
     return -1;
 }
 
+/** @brief Loaded PNG icon and dimensions for one Dock entry. */
 struct dock_icon {
     char id[64];
     uint32_t *px;

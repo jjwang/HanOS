@@ -1,6 +1,9 @@
-/* wlstd: standard xdg-shell client sample. It speaks only wl_shm,
- * xdg_wm_base, xdg_surface and xdg_toplevel, ignores hanos_appmenu, accepts
- * configure sizes and opens a context popup through xdg_positioner. */
+/**
+ * @file wlstd.c
+ * @brief Standard xdg-shell Wayland client sample.
+ * @details Uses only wl_shm, xdg_wm_base, xdg_surface and xdg_toplevel, and
+ * opens a context popup through xdg_positioner.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>

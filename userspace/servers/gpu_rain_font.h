@@ -1,4 +1,7 @@
-/* Baked 8x14 ASCII glyphs (0x20..0x7e) for the GPU matrix rain. */
+/**
+ * @file gpu_rain_font.h
+ * @brief Baked 8x14 ASCII glyphs for the GPU matrix rain.
+ */
 #define GPU_FONT_W 8
 #define GPU_FONT_H 14
 static const unsigned char gpu_font_ascii[95][14] = {

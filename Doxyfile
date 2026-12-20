@@ -936,7 +936,10 @@ EXCLUDE_SYMLINKS       = NO
 # exclude all test directories for example use the pattern */test/*
 
 EXCLUDE_PATTERNS       = */_help.c \
-                         */3rd-party/*
+                         */3rd-party/* \
+                         */compositor/*-protocol.h \
+                         */compositor/*-protocol.c \
+                         */proc/sched_base.asm
 
 # The EXCLUDE_SYMBOLS tag can be used to specify one or more symbol names
 # (namespaces, classes, functions, etc.) that should be excluded from the

@@ -1,7 +1,9 @@
-/* wlpop: exercise xdg_popup and xdg_positioner. Map a toplevel window, then a
- * popup anchored to its bottom-left edge through a positioner. Prints markers
- * when the toplevel and popup are configured, so the end-to-end harness can
- * check the handshake and placement without the display. */
+/**
+ * @file wlpop.c
+ * @brief Wayland client that exercises xdg_popup and xdg_positioner.
+ * @details Maps a toplevel, anchors a popup through a positioner, and prints
+ * serial markers when both are configured.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>

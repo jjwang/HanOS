@@ -1,4 +1,8 @@
-/* HanOS graphical Minesweeper: a standard xdg-shell Wayland client. */
+/**
+ * @file minesweeper.c
+ * @brief Graphical Minesweeper client for HanOS.
+ * @details Standard xdg-shell wayland client with shm rendering and menus.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>

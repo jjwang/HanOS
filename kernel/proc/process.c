@@ -464,6 +464,7 @@ static void addrspace_destroy(addrspace_t * as)
  * period closes that window. */
 #define ADDRSPACE_ZOMBIES   128
 
+/** @brief Retired address space waiting for the cross-CPU grace period. */
 typedef struct {
     addrspace_t *as;
     uint64_t seen[CPU_MAX];

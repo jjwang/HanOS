@@ -33,11 +33,13 @@
 #include <proc/syscall/syscall_internal.h>
 
 /* Linux msghdr and iovec, filled from userspace. */
+/** @brief Linux iovec entry copied from userspace. */
 typedef struct {
     void *iov_base;
     uint64_t iov_len;
 } k_iovec_t;
 
+/** @brief Linux msghdr copied from userspace for sendmsg and recvmsg. */
 typedef struct {
     void *msg_name;
     uint32_t msg_namelen;
@@ -263,16 +265,19 @@ int64_t k_connect_unix(int64_t sock, void *usaddr, uint64_t len)
 #define ANC_BUNDLES     16
 #define ANC_FDS         4
 
+/** @brief Kernel reference to one file descriptor queued by SCM_RIGHTS. */
 typedef struct {
     int32_t svc;
     int64_t id;
 } anc_fd_t;
 
+/** @brief File descriptor bundle queued by one sendmsg call. */
 typedef struct {
     uint8_t n;
     anc_fd_t f[ANC_FDS];
 } anc_bundle_t;
 
+/** @brief Kernel control-message header matching the Linux cmsghdr layout. */
 typedef struct {
     uint64_t len;
     int32_t level;

@@ -4372,6 +4372,7 @@ static memobj_t *disp_win_mo;
 static int64_t disp_x, disp_y, disp_w, disp_h;
 
 #define DISP_PANEL_MAX 4
+/** @brief Display compositor panel rectangle received from userspace. */
 struct disp_panel {
     int x0, y0, x1, y1, rad;
 };
@@ -4401,6 +4402,7 @@ static int disp_panel_inside(const struct disp_panel *p, int x, int y)
     return dx * dx + dy * dy <= r * r;
 }
 
+/** @brief Downsampled blur working set for one display panel. */
 struct disp_pblur {
     struct disp_panel p;
     int dw, dh;

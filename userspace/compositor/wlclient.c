@@ -1,3 +1,7 @@
+/**
+ * @file wlclient.c
+ * @brief Wayland test client that maps a colored moving window.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>

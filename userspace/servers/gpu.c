@@ -100,6 +100,7 @@ static bool console_bg_transparent = true;
 /* Panel rectangles sent by the compositor: the background under them is
  * downsampled, box-blurred and composited beneath the translucent panel. */
 #define GPU_PANEL_MAX 4
+/** @brief Blurred panel rectangle sent by the compositor. */
 struct gpu_panel {
     int x0, y0, x1, y1, rad;
 };
@@ -449,6 +450,7 @@ static bool desktop_prepared;
  * a change reaches a buffer whatever turn it holds in the triple-buffer
  * rotation. Over-damage only costs time; it never leaves a stale pixel. */
 #define DMG_MAX 12
+/** @brief One damage rectangle in scanout pixel coordinates. */
 struct dmg_rect {
     int16_t x0, y0, x1, y1;
 };

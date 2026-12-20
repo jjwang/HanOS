@@ -1,7 +1,9 @@
-/* wlsub: exercise wl_subcompositor. Create a parent window and a small red
- * subsurface at an offset; the box must draw above the parent. Prints a
- * marker on the serial console when the subsurface is created, so the
- * end-to-end harness can check it without the display. */
+/**
+ * @file wlsub.c
+ * @brief Wayland client that exercises wl_subcompositor.
+ * @details Creates a parent window and a red subsurface at an offset, then
+ * prints a serial marker when the subsurface is created.
+ */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
