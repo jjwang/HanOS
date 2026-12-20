@@ -1569,9 +1569,13 @@ int main(void)
     gpu_primary.stride = disp_pitch;
 
     if (skl_cursor_init(&gpu_pci, &gpu_mgr, &gpu_gtt,
-                        gpu_primary.width, gpu_primary.height))
+                        gpu_primary.width, gpu_primary.height)) {
         skl_cursor_set((int32_t)gpu_primary.width / 2,
                        (int32_t)gpu_primary.height / 2);
+        /* Firmware leaves CURACNTR disabled on Haswell/Broadwell. The cursor
+         * must be enabled at boot, not on the first pointer report. */
+        skl_cursor_show();
+    }
 
     (void)gpu_desktop_commit();
 
