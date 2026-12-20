@@ -19,6 +19,8 @@
 - VFS 挂载 initrd ramfs、只读 FAT32 与数据分区上的 ext2，块服务读 AHCI 与 USB 存储。
 - 用户态 shell 提供 `ls`、`cat`、`wc`、`pwd`、`rm`、`echo`、`edit`、`dmesg`、`usb`、`lspci`。
 - shell 可运行终端游戏 `tetris`、`2048`、`snake`。
+- 运行 Wayland 合成器。支持图形登录与 Dock 应用。
+- Terminal 使用 libvterm 连接系统 tty。扫雷为 Wayland 客户端。
 - 用户态链接 musl，内核保留一个精简的 freestanding C 库。
 
 ## 构建
@@ -88,6 +90,12 @@ include/    内核与用户态共享的线协议头
 
 musl 的构建说明见 `3rdparty/musl/README.md`。
 
+## 测试
+
+`make stress` 构建带 ports 的 `release/hdd.img`，运行标准压测。它在客户机运行 `ls`、`free`、`cmp`、Python 与 C++ 构建，遇到客户机失败或内核、加载器错误时失败。`scripts/stress-test.sh <image>` 对已有镜像运行同一测试。
+
+`scripts/wl-test.sh <image>` 测试 Wayland 合成器与客户端交互。`scripts/desktop-stress.sh <image>` 测试图形登录与 Terminal、扫雷的窗口操作和稳定帧。
+
 ## 程序
 
 程序放在 initrd 与 ext2 数据分区。shell 先查 `/bin`，再查 `/data/bin`。程序名可在任意目录运行。live U 盘与 `make run-hdd` 用同一布局。
@@ -143,15 +151,16 @@ QEMU 覆盖 BIOS 与 UEFI 启动、AHCI 盘、EHCI/xHCI USB 存储。
 
 ## 开发
 
-- 开发团队：HanOS Development Team
+- 开发团队：HanOS Dev Team
 - 主程序员：Beifang Dadonghua（北方大冬瓜）
+- 启动时间：2021 年 10 月
 
 ## 路线图
 
 - 2021：完成初始提交，建立物理与虚拟内存管理。
 - 2022：加入调度、文件系统、ELF 加载与初始图形。
-- 2023：加入用户态、Shell、管道与部分 coreutils。
-- 2024：支持真实硬件、UEFI、多核与内存管理。
+- 2023：加入用户态、Shell 与部分 coreutils。
+- 2024：支持真实硬件、UEFI、多核、管道与内存管理。
 - 2025：优化调度、管道、锁与性能。
 - 2026：加入 USB、Wayland、共享内存与桌面合成。
 - 2027：加入图形桌面、自托管与网络（计划中）。

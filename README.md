@@ -19,6 +19,7 @@ Current features:
 - Mount a VFS over an initrd ramfs, a read-only FAT32 server and an ext2 server on the data partition, and read AHCI and USB storage through the block server.
 - Run a userspace shell with `ls`, `cat`, `wc`, `pwd`, `rm`, `echo`, `edit`, `dmesg`, `usb`, and `lspci`.
 - Run the terminal games `tetris`, `2048`, and `snake` from the shell.
+- Run a Wayland compositor with graphical login, Dock apps, a libvterm Terminal, and Minesweeper.
 - Link userspace against musl; keep the kernel on a small freestanding C library.
 
 ## Building
@@ -106,6 +107,8 @@ See `3rdparty/musl/README.md` for the musl build.
 
 `make stress` builds `release/hdd.img` with the ports and runs the standard stress test. It boots the image, runs `ls`, `free`, `cmp`, Python and a C++ build in the guest, then fails on a guest failure or a kernel or loader error. `scripts/stress-test.sh <image>` runs the same test against an existing image.
 
+`scripts/wl-test.sh <image>` tests Wayland compositor and client interaction. `scripts/desktop-stress.sh <image>` tests graphical login and Terminal/Minesweeper window operations with frame-stability checks.
+
 ## Programs
 
 Programs live in the initrd and on the ext2 data partition. The shell looks in `/bin` and then `/data/bin`, so a name runs from any directory. The live USB image and `make run-hdd` use the same layout.
@@ -161,15 +164,16 @@ Hosted runners have no `/dev/kvm`, so the boot test uses TCG. Local `make run` u
 
 ## Development
 
-- Team: HanOS Development Team
+- Team: HanOS Dev Team
 - Lead developer: Beifang Dadonghua
+- Started: October 2021
 
 ## Roadmap
 
 - 2021: initial commit; physical and virtual memory management.
 - 2022: add scheduling, file system, ELF loading, and initial graphics.
-- 2023: add user space, shell, pipes, and some coreutils.
-- 2024: support real hardware, UEFI, multicore, and memory management.
+- 2023: add user space, shell, and some coreutils.
+- 2024: support real hardware, UEFI, multicore, pipes, and memory management.
 - 2025: improve scheduling, pipes, locks, and performance.
 - 2026: add USB, Wayland, shared memory, and desktop compositing.
 - 2027: add a graphical desktop, self-hosting, and networking (planned).
