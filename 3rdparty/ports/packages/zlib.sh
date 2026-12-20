@@ -5,7 +5,7 @@ set -e
 . "$(dirname "$0")/../common.sh"
 
 NAME=zlib-1.3.1
-URL=https://zlib.net/fossils/zlib-1.3.1.tar.gz
+URL=https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.1
 
 fetch_extract "$NAME" "$URL" zlib-1.3.1.tar.gz
 cd "$SRC/$NAME"
