@@ -469,9 +469,9 @@ for i in range(iters):
     click_at(296, 46)  # Minesweeper yellow button at 260,60
     require(wait_count("compositor: minimize=1", ms_min0 + i, 20),
             "minesweeper minimize cycle %d" % i)
-    im = poll_shot(lambda im: shot_count(im, MS_RECT, MS_CELL) < 50,
+    im = poll_shot(lambda im: shot_count(im, MS_RECT, MS_CELL, tol=2) < 50,
                    "ms-min")
-    hidden = shot_count(im, MS_RECT, MS_CELL)
+    hidden = shot_count(im, MS_RECT, MS_CELL, tol=2)
     require(hidden < 50, "minesweeper hidden frame cycle %d (%d)" % (i, hidden))
     min_rest0 = count("compositor: minimize=0")
     click_at(296, 46)

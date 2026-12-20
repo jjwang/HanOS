@@ -37,9 +37,11 @@
 #include <router/router.h>
 #include <srv/gpu_srv.h>
 #include <srv/svc_monitor.h>
+#include <fs/initrd.h>
 
 #define GPU_MMIO_VADDR      0x30000000UL
 #define GPU_APERTURE_VADDR  0x40000000UL
+#define GPU_WP_VADDR        0x32000000UL
 
 vec_extern(pci_device_t, pci_devices);
 
@@ -116,6 +118,16 @@ static void gpu_spawn_attach(process_t *tc)
     vmm_map(tc->addrspace, GPU_APERTURE_VADDR, (uint64_t) bar.u.address,
             NUM_PAGES(bar.size), VMM_FLAGS_MMIO | VMM_FLAG_USER);
 
+    fb_info_t *fb = fb_get();
+    uint8_t *wp_buf = NULL;
+    uint64_t wp_len = 0;
+
+    if (fb != NULL
+        && initrd_load_wallpaper(fb->width, fb->height, &wp_buf, &wp_len) == 0) {
+        vmm_map(tc->addrspace, GPU_WP_VADDR, VIRT_TO_PHYS((uint64_t) wp_buf),
+                NUM_PAGES(wp_len), VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
+    }
+
     handle_t h = handle_alloc(&tc->handles, endpoint_object(gpu_ep),
                               HANDLE_RIGHT_RECV);
     if (h == HANDLE_INVALID)
@@ -147,10 +159,11 @@ static void gpu_spawn_attach(process_t *tc)
     bi->gpu_gtt_offset = bi->gpu_pte64 ? 8 * 1024 * 1024 : 2 * 1024 * 1024;
     bi->gpu_gtt_size = bi->gpu_pte64 ? 8 * 1024 * 1024 : 2 * 1024 * 1024;
 
-    fb_info_t *fb = fb_get();
     bi->gpu_boot_fb_width = fb->width;
     bi->gpu_boot_fb_height = fb->height;
     bi->gpu_boot_fb_pitch = fb->pitch;
+    bi->wp_vaddr = (wp_buf != NULL) ? GPU_WP_VADDR : 0;
+    bi->wp_size = wp_len;
     gpu_fill_mode(bi);
 
     tc->bootinfo = bi;

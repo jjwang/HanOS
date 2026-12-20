@@ -156,4 +156,9 @@ typedef struct {
     /* Terminal font (JetBrains Mono) extracted from the initrd and mapped. */
     uint64_t mono_vaddr;        /**< Mapped monospace font bytes. */
     uint64_t mono_size;         /**< Monospace font size in bytes. */
+
+    /* Pre-scaled ARGB desktop wallpaper matching the framebuffer geometry. */
+    uint64_t wp_vaddr;          /**< Mapped wallpaper pixels. */
+    uint64_t wp_size;           /**< Wallpaper byte size. */
+    uint64_t ports_image;       /**< Initrd carries /etc/ports-image. */
 } bootinfo_t;

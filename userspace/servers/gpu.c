@@ -96,6 +96,9 @@ static int32_t window_x, window_y, window_w, window_h;
 static gfx_fb_t console_bg;
 static bool desktop_dirty;
 static bool console_bg_transparent = true;
+static const uint8_t *g_wp;
+static uint64_t g_wp_sz;
+static bool g_wp_ready;
 
 /* Panel rectangles sent by the compositor: the background under them is
  * downsampled, box-blurred and composited beneath the translucent panel. */
@@ -602,7 +605,19 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
  * shows through until the console paints its first frame. */
 static void seed_console_surface(gfx_fb_t *fb)
 {
-    memset((void *) fb->obj.cpu_addr, 0, (size_t) fb->stride * fb->height);
+    if (g_wp_ready && fb->width == gpu_primary.width
+        && fb->height == gpu_primary.height) {
+        const uint32_t *wp = (const uint32_t *) g_wp;
+
+        for (uint32_t y = 0; y < fb->height; y++)
+            memcpy((uint8_t *) fb->obj.cpu_addr + (uint64_t) y * fb->stride,
+                   wp + (uint64_t) y * fb->width, (size_t) fb->width * 4);
+    } else {
+        memset((void *) fb->obj.cpu_addr, 0,
+               (size_t) fb->stride * fb->height);
+    }
+    gpu_flush((const void *) fb->obj.cpu_addr,
+              (uint64_t) fb->stride * fb->height);
 }
 
 static bool gpu_desktop_commit(void)
@@ -1562,6 +1577,10 @@ int main(void)
     uint32_t disp_h = (uint32_t)bi.gpu_boot_fb_height;
     uint32_t disp_pitch = (uint32_t)bi.gpu_boot_fb_pitch;
 
+    g_wp = (const uint8_t *) (uintptr_t) bi.wp_vaddr;
+    g_wp_sz = bi.wp_size;
+    g_wp_ready = (g_wp != NULL
+                  && g_wp_sz == (uint64_t) disp_w * (uint64_t) disp_h * 4);
     (void)gpu_desktop_prepare(disp_w, disp_h);
 
     gpu_primary.width = disp_w;

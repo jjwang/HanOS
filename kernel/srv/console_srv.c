@@ -27,6 +27,7 @@
 #include <mm/mm.h>
 #include <bootinfo.h>
 #include <fs/initrd.h>
+#include <printf.h>
 
 static endpoint_t *console_in_ep = NULL;
 static bool console_active = false;
@@ -34,6 +35,7 @@ static pid_t console_spawner = PID_MAX;
 static uint64_t console_fb_size = 0;
 #define CONSOLE_FB_VADDR    0x20000000UL
 #define CONSOLE_MONO_VADDR  0x31000000UL
+#define CONSOLE_WP_VADDR    0x32000000UL
 
 /* Output from kprintf() is buffered here and forwarded by a kernel thread.
  * A syscall runs with interrupts disabled, so kprintf() must never wait for
@@ -109,6 +111,15 @@ static void console_spawn_attach(process_t * tc)
               mono_len, (unsigned) NUM_PAGES(mono_len), holes, first);
     }
 
+    uint8_t *wp_buf = NULL;
+    uint64_t wp_len = 0;
+
+    if (initrd_load_wallpaper(fb->width, fb->height, &wp_buf, &wp_len) == 0) {
+        vmm_map(tc->addrspace, CONSOLE_WP_VADDR, VIRT_TO_PHYS((uint64_t) wp_buf),
+                NUM_PAGES(wp_len), VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
+        klogi("console: wallpaper map %lu bytes\n", wp_len);
+    }
+
     handle_t h = handle_alloc(&tc->handles, endpoint_object(console_in_ep),
                               HANDLE_RIGHT_RECV);
     if (h == HANDLE_INVALID) {
@@ -141,6 +152,14 @@ static void console_spawn_attach(process_t * tc)
     bi->desktop = 0;
     bi->mono_vaddr = (mono_buf != NULL) ? CONSOLE_MONO_VADDR : 0;
     bi->mono_size = mono_len;
+    bi->wp_vaddr = (wp_buf != NULL) ? CONSOLE_WP_VADDR : 0;
+    bi->wp_size = wp_len;
+
+    uint8_t *pi_buf = NULL;
+    uint64_t pi_len = 0;
+    int64_t pi_rc = initrd_load_data("/etc/ports-image", &pi_buf, &pi_len);
+
+    bi->ports_image = (pi_rc == 0) ? 1 : 0;
     bi->gpu_gen9 = gpu_srv_gen9() ? 1 : 0;
     bi->fgcolor = DEFAULT_FGCOLOR;
     bi->bgcolor = DEFAULT_BGCOLOR;

@@ -24,6 +24,11 @@ if [ -d "$SRC/icons" ]; then
     cp -f "$SRC/icons/"* "$STAGE/share/icons/"
 fi
 
+if [ -d "$SRC/wallpapers" ]; then
+    mkdir -p "$STAGE/share/wallpapers"
+    cp -f "$SRC/wallpapers/"* "$STAGE/share/wallpapers/"
+fi
+
 VTERM="$ROOT/3rdparty/build/libvterm"
 if [ ! -f "$VTERM/src/vterm.c" ]; then
     make -C "$ROOT/userspace" ../3rdparty/build/libvterm/.fetched

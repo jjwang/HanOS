@@ -250,6 +250,7 @@ static uint32_t g_serial = 1;
 static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
 static uint32_t *g_desk[2];
+static uint32_t *g_wallpaper;
 static int g_desk_fd[2] = { -1, -1 };
 static int g_desk_show;         /* buffer drawn and presented this frame */
 
@@ -2489,7 +2490,7 @@ static bool g_cjk_tried;
 
 /* Read a whole font file in one large read. FreeType's stdio stream issues
  * small fread calls, and each VFS read round-trip is expensive at boot. */
-static uint8_t *font_read(const char *path, uint64_t *out_len)
+static uint8_t *read_file(const char *path, uint64_t *out_len)
 {
     int fd = open(path, 0);
 
@@ -2531,7 +2532,7 @@ static void cjk_load(void)
         return;
     g_cjk_tried = true;
     uint64_t n = 0;
-    uint8_t *b = font_read("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+    uint8_t *b = read_file("/data/usr/share/fonts/NotoSansSC.ttf", &n);
 
     if (b != NULL
         && FT_New_Memory_Face(g_ft, b, (FT_Long) n, 0, &g_cjk) != 0)
@@ -2551,7 +2552,7 @@ static void chrome_init(void)
         return;
     }
     uint64_t n = 0;
-    uint8_t *b = font_read("/usr/share/fonts/Inter.ttf", &n);
+    uint8_t *b = read_file("/usr/share/fonts/Inter.ttf", &n);
 
     if (b != NULL
         && FT_New_Memory_Face(g_ft, b, (FT_Long) n, 0, &g_ui) != 0)
@@ -3051,6 +3052,29 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
                 float cov = (float) r + 0.5f - d;
                 uint32_t *pp = &desk[(size_t) py * rw + px];
 
+                if (g_wallpaper != NULL && px < g_desk_w && py < g_desk_h) {
+                    uint32_t bg = g_wallpaper[(size_t) py * g_desk_w + px];
+
+                    if (cov <= 0.0f) {
+                        *pp = bg;
+                        continue;
+                    }
+                    if (cov >= 1.0f)
+                        continue;
+                    uint32_t c = (uint32_t) (cov * 255.0f + 0.5f);
+                    uint32_t v = *pp;
+                    uint32_t va = ((v >> 24) * c) / 255;
+                    uint32_t ia = 255 - va;
+                    uint32_t r = ((((v >> 16) & 0xff) * c) / 255)
+                        + ((((bg >> 16) & 0xff) * ia) / 255);
+                    uint32_t g = ((((v >> 8) & 0xff) * c) / 255)
+                        + ((((bg >> 8) & 0xff) * ia) / 255);
+                    uint32_t b = (((v & 0xff) * c) / 255)
+                        + (((bg & 0xff) * ia) / 255);
+
+                    *pp = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    continue;
+                }
                 if (cov <= 0.0f) {
                     *pp = 0;
                     continue;
@@ -3788,6 +3812,177 @@ static struct dock_icon *icon_get(const char *id)
     }
     g_nicons++;
     return ic;
+}
+
+/* Memory source for the PNG wallpaper. */
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} png_mem_t;
+
+static void png_mem_read(png_structp ps, png_bytep out, png_size_t n)
+{
+    png_mem_t *r = (png_mem_t *) png_get_io_ptr(ps);
+
+    if (r->pos + n > r->len)
+        png_error(ps, "short read");
+    memcpy(out, r->data + r->pos, n);
+    r->pos += n;
+}
+
+static uint32_t *wallpaper_scale(const uint32_t *src, int sw, int sh,
+                                 int dw, int dh)
+{
+    uint32_t *dst = malloc((size_t) dw * (size_t) dh * 4);
+
+    if (dst == NULL)
+        return NULL;
+    for (int dy = 0; dy < dh; dy++) {
+        int sy0 = dy * sh / dh;
+        int sy1 = (dy + 1) * sh / dh;
+
+        if (sy1 <= sy0)
+            sy1 = sy0 + 1;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx0 = dx * sw / dw;
+            int sx1 = (dx + 1) * sw / dw;
+
+            if (sx1 <= sx0)
+                sx1 = sx0 + 1;
+            uint64_t r = 0, g = 0, b = 0;
+            int cnt = 0;
+
+            for (int sy = sy0; sy < sy1 && sy < sh; sy++)
+                for (int sx = sx0; sx < sx1 && sx < sw; sx++) {
+                    uint32_t v = src[(size_t) sy * sw + sx];
+
+                    r += (v >> 16) & 0xff;
+                    g += (v >> 8) & 0xff;
+                    b += v & 0xff;
+                    cnt++;
+                }
+            if (cnt == 0)
+                cnt = 1;
+            dst[(size_t) dy * dw + dx] = 0xFF000000u
+                | ((uint32_t) (r / cnt) << 16)
+                | ((uint32_t) (g / cnt) << 8) | (uint32_t) (b / cnt);
+        }
+    }
+    return dst;
+}
+
+static uint32_t *wallpaper_decode(const char *path)
+{
+    uint64_t flen = 0;
+    uint8_t *file = read_file(path, &flen);
+
+    if (file == NULL || flen == 0)
+        return NULL;
+    png_structp ps = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL,
+                                            NULL);
+    png_infop pi = ps != NULL ? png_create_info_struct(ps) : NULL;
+
+    if (ps == NULL || pi == NULL) {
+        if (ps != NULL)
+            png_destroy_read_struct(&ps, NULL, NULL);
+        free(file);
+        return NULL;
+    }
+    uint32_t *src = NULL;
+    uint32_t *scaled = NULL;
+    png_bytep row = NULL;
+
+    if (setjmp(png_jmpbuf(ps)))
+        goto done;
+    png_mem_t mem = { file, (size_t) flen, 0 };
+
+    png_set_read_fn(ps, &mem, png_mem_read);
+    png_read_info(ps, pi);
+    int w = (int) png_get_image_width(ps, pi);
+    int h = (int) png_get_image_height(ps, pi);
+    png_byte ct = png_get_color_type(ps, pi);
+    png_byte bd = png_get_bit_depth(ps, pi);
+
+    if (w <= 0 || h <= 0)
+        goto done;
+    if (bd == 16)
+        png_set_strip_16(ps);
+    if (ct == PNG_COLOR_TYPE_PALETTE)
+        png_set_palette_to_rgb(ps);
+    if (ct == PNG_COLOR_TYPE_GRAY && bd < 8)
+        png_set_expand_gray_1_2_4_to_8(ps);
+    if (png_get_valid(ps, pi, PNG_INFO_tRNS))
+        png_set_tRNS_to_alpha(ps);
+    if (ct == PNG_COLOR_TYPE_GRAY || ct == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(ps);
+    if (!(ct & PNG_COLOR_MASK_ALPHA))
+        png_set_filler(ps, 0xFF, PNG_FILLER_AFTER);
+    png_read_update_info(ps, pi);
+    size_t rb = png_get_rowbytes(ps, pi);
+
+    src = malloc((size_t) w * (size_t) h * 4);
+    row = malloc(rb);
+    if (src == NULL || row == NULL)
+        goto done;
+    for (int y = 0; y < h; y++) {
+        png_read_row(ps, row, NULL);
+        for (int x = 0; x < w; x++) {
+            uint8_t *q = row + x * 4;
+
+            src[(size_t) y * w + x] = 0xFF000000u | ((uint32_t) q[0] << 16)
+                | ((uint32_t) q[1] << 8) | q[2];
+        }
+    }
+    png_read_end(ps, NULL);
+    scaled = wallpaper_scale(src, w, h, g_desk_w, g_desk_h);
+
+  done:
+    free(row);
+    free(src);
+    png_destroy_read_struct(&ps, &pi, NULL);
+    free(file);
+    return scaled;
+}
+
+static uint32_t *wallpaper_raw(const char *dir)
+{
+    char path[128];
+    uint64_t len = 0;
+
+    snprintf(path, sizeof(path), "%swallpaper-galaxy-%ux%u.argb", dir,
+             (unsigned) g_desk_w, (unsigned) g_desk_h);
+    uint8_t *data = read_file(path, &len);
+
+    if (data == NULL)
+        return NULL;
+    if (len != (uint64_t) g_desk_w * (uint64_t) g_desk_h * 4) {
+        free(data);
+        return NULL;
+    }
+    return (uint32_t *) data;
+}
+
+static void wallpaper_load(void)
+{
+    const char *dirs[] = {
+        "/usr/share/wallpapers/",
+        "/data/usr/share/wallpapers/"
+    };
+
+    for (int i = 0; i < 2 && g_wallpaper == NULL; i++)
+        g_wallpaper = wallpaper_raw(dirs[i]);
+    if (g_wallpaper == NULL) {
+        const char *paths[] = {
+            "/usr/share/wallpapers/wallpaper-galaxy.png",
+            "/data/usr/share/wallpapers/wallpaper-galaxy.png"
+        };
+
+        for (int i = 0; i < 2 && g_wallpaper == NULL; i++)
+            g_wallpaper = wallpaper_decode(paths[i]);
+    }
+    if (g_wallpaper != NULL)
+        comp_log("compositor: wallpaper %dx%d\n", g_desk_w, g_desk_h);
 }
 
 static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
@@ -4558,8 +4753,6 @@ static void draw_login(uint32_t * desk, int rw)
     int x0 = (g_desk_w - cw) / 2, y0 = (g_desk_h - ch) / 2;
     int cx = g_desk_w / 2;
 
-    chrome_round_rect(desk, rw, x0 - 12, y0 + 8, cw + 24, ch + 18, 26,
-                      0x40000000);
     chrome_round_rect(desk, rw, x0 - 1, y0 - 1, cw + 2, ch + 2, 23,
                       0x38FFFFFF);
     chrome_round_rect(desk, rw, x0, y0, cw, ch, 22, 0xC41B202B);
@@ -5521,18 +5714,31 @@ static void render(void)
     if (desk == NULL)
         return;
 
-    /* Transparent background: the overlay paths skip alpha 0, so the console
-     * (terminal and rain) stays visible behind the windows. */
-    for (size_t i = 0; i < (size_t) rw * g_desk_h; i++)
-        desk[i] = 0x00000000;
+    /* Use the galaxy wallpaper when present; otherwise stay transparent so
+     * the console/GPU rain remains visible behind the windows. */
+    if (g_wallpaper != NULL) {
+        for (int y = 0; y < g_desk_h; y++) {
+            memcpy(desk + (size_t) y * rw,
+                   g_wallpaper + (size_t) y * g_desk_w,
+                   (size_t) g_desk_w * 4);
+            if (rw > g_desk_w)
+                memset(desk + (size_t) y * rw + g_desk_w, 0,
+                       (size_t) (rw - g_desk_w) * 4);
+        }
+    } else {
+        for (size_t i = 0; i < (size_t) rw * g_desk_h; i++)
+            desk[i] = 0x00000000;
+    }
 
     if (!g_logged_in) {
-        draw_login(desk, rw);
         struct panel_rect lp = {
             (g_desk_w - LOGIN_CARD_W) / 2, (g_desk_h - LOGIN_CARD_H) / 2,
             LOGIN_CARD_W, LOGIN_CARD_H, 22
         };
 
+        if (g_wallpaper != NULL)
+            blur_panels(desk, rw, &lp, 1);
+        draw_login(desk, rw);
         publish_panels(&lp, 1);
         if (!g_win_active)
             draw_cursor(desk, rw);
@@ -5671,6 +5877,7 @@ int main(int argc, char **argv)
     query_display_size();
     setup_gpu_window();
     chrome_init();
+    wallpaper_load();
     icon_get("terminal");
     icon_get("minesweeper");
     avatar_icon_get();

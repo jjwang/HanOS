@@ -48,6 +48,9 @@ static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
 static const uint8_t *g_mono;    /* kernel-mapped JetBrains Mono bytes */
 static uint64_t g_mono_sz;
+static const uint8_t *g_wp;      /* kernel-mapped ARGB wallpaper pixels */
+static uint64_t g_wp_sz;
+static bool g_wp_ready;
 static uint8_t *cjk_buf;
 static uint64_t cjk_buf_sz;
 static bool cft_ok;
@@ -1104,6 +1107,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     }
     g_mono = (const uint8_t *) (uintptr_t) bi.mono_vaddr;
     g_mono_sz = bi.mono_size;
+    g_wp = (const uint8_t *) (uintptr_t) bi.wp_vaddr;
+    g_wp_sz = bi.wp_size;
 
 #ifdef CONSOLE_FT
     /* Fonts load lazily once the VFS is up; see ft_ensure(). */
@@ -1116,8 +1121,10 @@ static bool gpu_console_surface(const bootinfo_t *bi)
         fb_pitch = bi.fb_pitch;
         console_desktop = bi.desktop != 0;
     }
+    g_wp_ready = (g_wp != NULL
+                  && g_wp_sz == (uint64_t) fb_w * (uint64_t) fb_h * 4);
     gen9 = bi.gpu_gen9 != 0;
-    gui_desktop = ports_image_present();
+    gui_desktop = bi.ports_image != 0;
     if (!gui_desktop) {
         struct timespec gd = { 0, 10 * 1000 * 1000 };
 
@@ -1162,7 +1169,13 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     if (!console_desktop)
         rain_init();
     if (gui_desktop) {
-        if (!console_desktop || !gen9) {
+        if (g_wp_ready) {
+            const uint32_t *wp = (const uint32_t *) g_wp;
+
+            for (uint64_t y = 0; y < fb_h; y++)
+                memcpy(back + y * fb_pitch, wp + y * fb_w,
+                       (size_t) fb_w * 4);
+        } else if (!console_desktop || !gen9) {
             uint32_t *bp = (uint32_t *) back;
 
             for (uint64_t i = 0; i < (uint64_t) fb_w * fb_h; i++)
@@ -1259,7 +1272,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
             }
         } else {
             if (gui_desktop) {
-                if ((!console_desktop || !gen9) && (rain_div++ & 1) == 0) {
+                if (!g_wp_ready && (!console_desktop || !gen9)
+                    && (rain_div++ & 1) == 0) {
                     rain_tick();
                     flush();
                 }

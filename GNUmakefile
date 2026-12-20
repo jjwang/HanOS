@@ -99,6 +99,8 @@ $(PORTS_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	cp -f $(PORTS_STAGE)/share/fonts/Inter.ttf $(PORTS_STAGE)/share/fonts/JetBrainsMono.ttf initrd-ports/usr/share/fonts/ 2>/dev/null || true
 	mkdir -p initrd-ports/usr/share/icons
 	cp -f $(PORTS_STAGE)/share/icons/* initrd-ports/usr/share/icons/ 2>/dev/null || true
+	mkdir -p initrd-ports/usr/share/wallpapers
+	cp -f $(PORTS_STAGE)/share/wallpapers/* initrd-ports/usr/share/wallpapers/ 2>/dev/null || true
 	tar -cpf $@ -C initrd-ports bin assets etc usr root data lib sbin
 	rm -rf initrd-ports
 
@@ -181,6 +183,8 @@ $(INITRD_TAR): initrd
 	cp -f $(PORTS_STAGE)/share/fonts/Inter.ttf $(PORTS_STAGE)/share/fonts/JetBrainsMono.ttf initrd/usr/share/fonts/ 2>/dev/null || true
 	mkdir -p initrd/usr/share/icons
 	cp -f $(PORTS_STAGE)/share/icons/* initrd/usr/share/icons/ 2>/dev/null || true
+	mkdir -p initrd/usr/share/wallpapers
+	cp -f $(PORTS_STAGE)/share/wallpapers/* initrd/usr/share/wallpapers/ 2>/dev/null || true
 	tar --dereference --hard-dereference -cvpf $(INITRD_TAR) -C $(TARGET_ROOT) bin assets etc usr root data lib include sbin
 
 $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
@@ -200,6 +204,8 @@ $(PORTS_HDD_INITRD): $(INITRD_TAR) $(PORTS_STAMP)
 	cp -f $(PORTS_STAGE)/share/fonts/Inter.ttf $(PORTS_STAGE)/share/fonts/JetBrainsMono.ttf initrd-ports-hdd/usr/share/fonts/ 2>/dev/null || true
 	mkdir -p initrd-ports-hdd/usr/share/icons
 	cp -f $(PORTS_STAGE)/share/icons/* initrd-ports-hdd/usr/share/icons/ 2>/dev/null || true
+	mkdir -p initrd-ports-hdd/usr/share/wallpapers
+	cp -f $(PORTS_STAGE)/share/wallpapers/* initrd-ports-hdd/usr/share/wallpapers/ 2>/dev/null || true
 	tar -cpf $@ -C initrd-ports-hdd bin assets etc usr root data lib sbin
 	rm -rf initrd-ports-hdd
 
