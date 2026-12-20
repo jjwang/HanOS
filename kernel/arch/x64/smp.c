@@ -330,18 +330,18 @@ void smp_init()
         *((uint64_t *) PHYS_TO_VIRT(SMP_TRAMPOLINE_ARG_CPUINFO)) =
             (uint64_t) & (smp_info->cpus[coreid]);
 
-        /* send the init ipi */
+        /* send the init ipi; xAPIC INIT needs a 10 ms delivery window */
         apic_send_ipi(lapics[i]->apic_id, 0, APIC_IPI_TYPE_INIT);
-        hpet_sleep(100);
+        hpet_sleep(10);
 
         bool success = false;
-        for (uint64_t k = 0; k < 2; k++) {      /* send startup ipi 2 times */
+        for (uint64_t k = 0; k < 2 && !success; k++) {  /* send SIPI twice */
             apic_send_ipi(lapics[i]->apic_id,
                           SMP_TRAMPOLINE_BLOB_ADDR / PAGE_SIZE,
                           APIC_IPI_TYPE_STARTUP);
-            hpet_sleep(100);
-            /* check if cpu has started */
-            for (uint64_t j = 0; j < 1000; j++) {
+            /* Wait for the trampoline to snapshot its mailbox arguments. Once
+             * the counter changes the next AP may reuse the mailbox. */
+            for (uint64_t j = 0; j < 500; j++) {
                 int32_t counter_curr = *ap_boot_counter;
                 if (counter_curr != counter_prev) {
                     success = true;
@@ -349,8 +349,6 @@ void smp_init()
                 }
                 hpet_sleep(1);
             }
-            if (success)
-                break;
         }
 
         if (!success) {
@@ -366,8 +364,6 @@ void smp_init()
         klogi("SMP: core %ld initialization successed\n", coreid);
         smp_info->cpus[coreid].is_bsp = false;
         smp_info->num_cpus++;
-        /* Must sleep here to make sure CPU is initialized one by one */
-        hpet_sleep(250);
     }
 
     /* Wait for the started APs to initialize their scheduler, but never spin

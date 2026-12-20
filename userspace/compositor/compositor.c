@@ -2483,7 +2483,66 @@ static void setup_gpu_window(void)
 
 static FT_Library g_ft;
 static FT_Face g_ui, g_cjk, g_emoji;
+static uint8_t *g_ui_buf, *g_cjk_buf;
 static bool g_ft_ok;
+static bool g_cjk_tried;
+
+/* Read a whole font file in one large read. FreeType's stdio stream issues
+ * small fread calls, and each VFS read round-trip is expensive at boot. */
+static uint8_t *font_read(const char *path, uint64_t *out_len)
+{
+    int fd = open(path, 0);
+
+    if (fd < 0)
+        return NULL;
+    long n = (long) lseek(fd, 0, SEEK_END);
+
+    if (n <= 0) {
+        close(fd);
+        return NULL;
+    }
+    lseek(fd, 0, SEEK_SET);
+    uint8_t *buf = malloc((size_t) n);
+    long got = 0;
+
+    if (buf == NULL) {
+        close(fd);
+        return NULL;
+    }
+    while (got < n) {
+        long r = read(fd, buf + got, (size_t) (n - got));
+
+        if (r <= 0)
+            break;
+        got += r;
+    }
+    close(fd);
+    if (got != n) {
+        free(buf);
+        return NULL;
+    }
+    *out_len = (uint64_t) n;
+    return buf;
+}
+
+static void cjk_load(void)
+{
+    if (g_cjk_tried || g_ft == NULL)
+        return;
+    g_cjk_tried = true;
+    uint64_t n = 0;
+    uint8_t *b = font_read("/data/usr/share/fonts/NotoSansSC.ttf", &n);
+
+    if (b != NULL
+        && FT_New_Memory_Face(g_ft, b, (FT_Long) n, 0, &g_cjk) != 0)
+        g_cjk = NULL;
+    if (g_cjk != NULL) {
+        g_cjk_buf = b;
+        g_ft_ok = true;
+    } else if (b != NULL) {
+        free(b);
+    }
+}
 
 static void chrome_init(void)
 {
@@ -2491,14 +2550,22 @@ static void chrome_init(void)
         comp_log("compositor: freetype init failed\n");
         return;
     }
-    if (FT_New_Face(g_ft, "/usr/share/fonts/Inter.ttf", 0, &g_ui) != 0)
+    uint64_t n = 0;
+    uint8_t *b = font_read("/usr/share/fonts/Inter.ttf", &n);
+
+    if (b != NULL
+        && FT_New_Memory_Face(g_ft, b, (FT_Long) n, 0, &g_ui) != 0)
         g_ui = NULL;
-    if (FT_New_Face(g_ft, "/data/usr/share/fonts/NotoSansSC.ttf", 0,
-                    &g_cjk) != 0)
-        g_cjk = NULL;
-    g_ft_ok = (g_ui != NULL || g_cjk != NULL || g_emoji != NULL);
-    comp_log("compositor: fonts ui=%d cjk=%d emoji=%d\n", g_ui != NULL,
-             g_cjk != NULL, g_emoji != NULL);
+    if (g_ui != NULL)
+        g_ui_buf = b;
+    else if (b != NULL)
+        free(b);
+    /* The CJK face lives on the data partition and is large. Defer it until a
+     * title or menu actually requests a CJK glyph. */
+    g_cjk = NULL;
+    g_ft_ok = (g_ui != NULL || g_emoji != NULL);
+    comp_log("compositor: fonts ui=%d cjk=lazy emoji=%d\n", g_ui != NULL,
+             g_emoji != NULL);
 }
 
 static void chrome_px(uint32_t * desk, int rw, int x, int y, uint32_t c)
@@ -2665,10 +2732,13 @@ static FT_Face face_for(uint32_t cp)
         && ((cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF)
             || (cp >= 0x1F1E6 && cp <= 0x1F1FF)))
         return g_emoji;
-    if (g_cjk != NULL
-        && ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
-            || (cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0xFF00 && cp <= 0xFFEF)))
-        return g_cjk;
+    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0xFF00 && cp <= 0xFFEF)) {
+        if (g_cjk == NULL && !g_cjk_tried)
+            cjk_load();
+        if (g_cjk != NULL)
+            return g_cjk;
+    }
     return (g_ui != NULL) ? g_ui : g_cjk;
 }
 

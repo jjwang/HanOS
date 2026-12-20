@@ -1024,12 +1024,17 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     /* The display server can crash and get restarted, which registers a new
      * endpoint and clears the old one. Re-resolve the service every attempt
      * and keep asking until the GPU hands over the console sprite. */
+    bool have_gpu = bi->gpu_ep != 0;
+
     for (int attempt = 0; attempt < 12; attempt++) {
         int64_t ep = sys_service_endpoint(9);
 
         if (ep <= 0)
             ep = (int64_t) bi->gpu_ep;
-        if (ep > 0) {
+        if (ep <= 0) {
+            if (!have_gpu)
+                break;
+        } else {
             int64_t rep = sys_ep_create();
 
             if (rep < 0)
@@ -1083,7 +1088,7 @@ static bool gpu_console_surface(const bootinfo_t *bi)
             }
         }
         {
-            struct timespec ts = { 0, 250 * 1000 * 1000 };
+            struct timespec ts = { 0, 50 * 1000 * 1000 };
 
             nanosleep(&ts, NULL);
         }

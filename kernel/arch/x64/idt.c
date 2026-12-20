@@ -31,7 +31,7 @@
 static idt_entry_t idt[IDT_ENTRIES];
 
 /* Vector 0x80 is reserved for system calls */
-static uint8_t available_vector = 0x81;
+static uint32_t available_vector = 0x81;
 
 static idt_entry_t idt_make_entry(uint64_t offset)
 {
@@ -52,11 +52,12 @@ void idt_set_handler(uint8_t vector, void *handler)
 
 uint8_t idt_get_available_vector(void)
 {
-    available_vector++;
-    if (available_vector == 0)
+    uint32_t next = __atomic_add_fetch(&available_vector, 1, __ATOMIC_RELAXED);
+
+    if (next > 0xff)
         kpanic("IRQ vector is not available.\n");
 
-    return available_vector;
+    return (uint8_t) next;
 }
 
 static void pic_mask(uint8_t line, bool masked)

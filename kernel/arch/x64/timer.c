@@ -32,13 +32,21 @@
 #include <arch/x64/apic.h>
 #include <arch/x64/idt.h>
 #include <arch/x64/pit.h>
+#include <arch/x64/smp.h>
 #include <lib/klog.h>
 #include <lib/time.h>
 
-static uint64_t base_freq = 0;
-static uint8_t divisor = 0;
-static uint8_t vector = 0;
-static uint32_t timer_count = 0;
+static uint64_t base_freq[CPU_MAX];
+static uint8_t divisor[CPU_MAX];
+static uint8_t vector[CPU_MAX];
+static uint32_t timer_count[CPU_MAX];
+
+static uint16_t timer_current_cpu(void)
+{
+    uint16_t id = smp_get_current_cpu_id();
+
+    return id < CPU_MAX ? id : 0;
+}
 
 [[gnu::interrupt]]
 void apic_timer_handler(void *v);
@@ -51,25 +59,29 @@ void apic_timer_stop(void)
 
 void apic_timer_start(void)
 {
+    uint16_t id = timer_current_cpu();
     uint32_t val = apic_read_reg(APIC_REG_TIMER_LVT);
+
     apic_write_reg(APIC_REG_TIMER_LVT, val & ~(APIC_TIMER_FLAG_MASKED));
 
     /* Reload the initial count after the mask is cleared. Loading it while the
      * timer was masked leaves the periodic reload unarmed on some platforms,
      * so the timer would deliver a single interrupt and then stop.
      */
-    apic_write_reg(APIC_REG_TIMER_ICR, timer_count);
+    apic_write_reg(APIC_REG_TIMER_ICR, timer_count[id]);
 }
 
 void apic_timer_set_handler(void (*h)(void *))
 {
-    idt_set_handler(vector, h);
+    idt_set_handler(vector[timer_current_cpu()], h);
 }
 
 void apic_timer_set_frequency(uint64_t freq)
 {
-    timer_count = base_freq / (freq * divisor);
-    apic_write_reg(APIC_REG_TIMER_ICR, timer_count);
+    uint16_t id = timer_current_cpu();
+
+    timer_count[id] = base_freq[id] / (freq * divisor[id]);
+    apic_write_reg(APIC_REG_TIMER_ICR, timer_count[id]);
 }
 
 void apic_timer_set_period(time_t tv)
@@ -81,7 +93,7 @@ void apic_timer_set_period(time_t tv)
 
 uint8_t apic_timer_get_vector(void)
 {
-    return vector;
+    return vector[timer_current_cpu()];
 }
 
 void apic_timer_set_mode(apic_timer_mode_t mode)
@@ -97,21 +109,26 @@ void apic_timer_set_mode(apic_timer_mode_t mode)
 
 void apic_timer_enable(void)
 {
-    apic_write_reg(APIC_REG_TIMER_LVT, APIC_TIMER_FLAG_MASKED | vector);
+    uint16_t id = timer_current_cpu();
+
+    apic_write_reg(APIC_REG_TIMER_LVT, APIC_TIMER_FLAG_MASKED | vector[id]);
     apic_write_reg(APIC_REG_TIMER_ICR, UINT32_MAX);
     apic_write_reg(APIC_REG_TIMER_DCR, 0x1);
 }
 
 uint8_t apic_timer_init(uint64_t cpu_id)
 {
-    vector = idt_get_available_vector();
+    uint16_t id = cpu_id < CPU_MAX ? (uint16_t) cpu_id : 0;
+    uint8_t v = idt_get_available_vector();
+
+    vector[id] = v;
 
     /* The caller installs the real handler once its per-CPU state is ready.
      * The timer stays masked until apic_timer_start(), so the vector does not
      * need a handler while it is being calibrated. */
-    apic_write_reg(APIC_REG_TIMER_LVT, APIC_TIMER_FLAG_MASKED | vector);
+    apic_write_reg(APIC_REG_TIMER_LVT, APIC_TIMER_FLAG_MASKED | v);
     apic_write_reg(APIC_REG_TIMER_DCR, 0x1);
-    divisor = 4;
+    divisor[id] = 4;
 
     apic_write_reg(APIC_REG_TIMER_ICR, UINT32_MAX);
 
@@ -120,11 +137,11 @@ uint8_t apic_timer_init(uint64_t cpu_id)
      */
     hpet_sleep(100);
 
-    base_freq =
-        ((UINT32_MAX - apic_read_reg(APIC_REG_TIMER_CCR)) * 2) * divisor;
+    base_freq[id] =
+        ((UINT32_MAX - apic_read_reg(APIC_REG_TIMER_CCR)) * 2) * divisor[id];
 
     klogi("CPU %ld: APIC timer base frequency: %ld Hz. Divisor: 4. IRQ %ld.\n",
-          cpu_id, base_freq, vector);
+          cpu_id, base_freq[id], v);
 
-    return vector;
+    return v;
 }

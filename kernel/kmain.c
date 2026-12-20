@@ -426,25 +426,6 @@ void kmain(void)
      * and must never block the rest of the boot. */
     usb_hid_start();
 
-    /* Measure pure CPU computation speed by running a simple busy loop of
-     * 100 million no-op operations.
-     */
-    uint64_t start, end;
-
-    /* This is used to verify that CPU and memory performance are normal on
-     * the hardware.
-     *
-     * K29 QEMU    : 93363090 nano seconds
-     * NEC VersaPro: 83394533 nano seconds
-     */
-    start = hpet_get_nanos();
-    for (int64_t ii = 0; ii < 100000000; ++ii) asm volatile("" ::: "memory");
-    end = hpet_get_nanos();
-    klogi("Empty loop cost      : %ld nano seconds\n", end - start);
-
-    /* Framebuffer write benchmark removed: aperture is uncached MMIO on real
-     * hardware, so 100M writes take ~7.6s and stall the scheduler. */
-
     klogi("Init INITRD...\n");
     fb_splash_progress(fb_get(), 75);
     struct limine_module_response *module_response =

@@ -1193,8 +1193,12 @@ static int64_t store_ext_open(const char *path, uint64_t *size)
 {
     sys_ipc_msg_t rep;
 
-    if (store_ext_call(EXT2_OPEN, 0, 0, path, NULL, 0, &rep, NULL, 0) != 0)
-        return -1;
+    memset(&rep, 0, sizeof(rep));
+    if (store_ext_call(EXT2_OPEN, 0, 0, path, NULL, 0, &rep, NULL, 0) != 0) {
+        int64_t err = (int64_t) rep.words[0];
+
+        return err < 0 ? err : -1;
+    }
     if (size != NULL)
         *size = rep.words[2];
     return (int64_t) rep.words[1];
@@ -1264,6 +1268,8 @@ static void store_load(void)
 
     for (int32_t i = 0; i < 20 && fd < 0; i++) {
         fd = store_ext_open(VFS_STORE_PATH, &size);
+        if (fd == -2)
+            break;              /* absent store: nothing to load */
         if (fd < 0) {
             struct timespec ts = { 0, 50000000L };
 

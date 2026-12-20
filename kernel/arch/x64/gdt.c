@@ -57,8 +57,10 @@ static void gdt_make_entry(gdt_entry_t * gate,
 
 void gdt_init(cpu_t * cpuinfo)
 {
-    /* GDT table should be allocated for each CPU separately */
-    gdt_table_t *gdt = (gdt_table_t *) & gdt_list[gdt_num++];
+    /* GDT table should be allocated for each CPU separately. APs initialize
+     * in parallel, so reserve the slot atomically. */
+    uint64_t slot = __atomic_fetch_add(&gdt_num, 1, __ATOMIC_RELAXED);
+    gdt_table_t *gdt = (gdt_table_t *) & gdt_list[slot];
     memset(gdt, 0, sizeof(gdt_table_t));
 
     gdt_make_entry(&(gdt->null), 0, 0, 0);

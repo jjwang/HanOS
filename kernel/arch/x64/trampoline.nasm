@@ -84,8 +84,12 @@ lmode_entry:
     ; pass cpu information to kernel code
     mov rdi, [ARG_CPUINFO]
 
+    ; Snapshot the entrypoint before announcing the AP. The BSP may reuse
+    ; these mailbox slots for the next AP as soon as the counter changes.
+    mov rax, [ARG_ENTRYPOINT]
+
     ; increment counter to indicate successful boot
     lock add word [AP_BOOT_COUNTER], 1
-    
+
     ; jump to kernel code
-    call [ARG_ENTRYPOINT]
+    call rax

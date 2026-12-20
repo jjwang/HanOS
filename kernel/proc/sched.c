@@ -57,6 +57,7 @@ static uint64_t tick_count[CPU_MAX] = { 0 };
  * after this has advanced on every CPU, so no CR3 can still point at it. */
 static volatile uint64_t cpu_switch_seq[CPU_MAX] = { 0 };
 static spinlock_t run_queue_lock[CPU_MAX] = {0};
+static spinlock_t sched_init_lock = {0};
 
 /* Vector used to notify a core that new work was queued on it. */
 static uint8_t sched_ipi_vector = 0;
@@ -836,12 +837,14 @@ void sched_init(const char *name, uint16_t cpu_id)
     /* A core waiting in its idle loop relies on its own timer to notice a process
      * queued by another core. Reserving a separate vector lets a dispatcher
      * kick the target core directly instead. */
+    spinlock_acquire(&sched_init_lock);
     if (sched_ipi_vector == 0) {
         sched_ipi_vector = idt_get_available_vector();
         idt_set_handler(sched_ipi_vector, enter_context_switch);
     }
+    spinlock_release(&sched_init_lock);
 
-    cpu_num++;
+    __atomic_add_fetch(&cpu_num, 1, __ATOMIC_RELEASE);
 
     klogi
         ("SCHED: initialization finished for CPU %ld with idle process %s:%ld\n",
@@ -850,7 +853,7 @@ void sched_init(const char *name, uint16_t cpu_id)
 
 uint16_t sched_get_cpu_num()
 {
-    return cpu_num;
+    return __atomic_load_n(&cpu_num, __ATOMIC_ACQUIRE);
 }
 
 process_t *sched_new(const char *name, void (*entry)(pid_t),
