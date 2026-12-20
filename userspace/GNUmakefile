@@ -84,8 +84,12 @@ CELF      := $(SERVERS) $(BINS)
 
 # The console server links libvterm, so it builds through its own rule.
 BASEFONTS := ../3rdparty/build/ports/base-fonts
+BASEFONTS_LIB := $(BASEFONTS)/lib/libfreetype.a
 LC_FLAGS += -DCONSOLE_FT -I$(BASEFONTS)/include -I$(BASEFONTS)/include/freetype2
 CONSOLE_FT_LIBS := $(BASEFONTS)/lib/libfreetype.a $(BASEFONTS)/lib/libpng.a $(BASEFONTS)/lib/libz.a
+
+$(BASEFONTS_LIB): ../3rdparty/ports/build-fonts-large.sh | $(MUSL_LIB)/libc.a
+	../3rdparty/ports/build-fonts-large.sh
 
 CONSOLE   := servers/console
 
@@ -130,7 +134,7 @@ _help.o: _help.c
 
 -include $(C_DEPS)
 $(C_OBJS) $(RUNTIME_OBJS) $(VTERM_OBJS) _help.o: | $(MUSL_LIB)/libc.a
-servers/console.o: | $(VTERM_STAMP)
+servers/console.o: | $(VTERM_STAMP) $(BASEFONTS_LIB)
 $(C_OBJS): %.o: %.c
 	@echo Compiling $^ ...
 	$(CC) -MM $(LC_FLAGS) -MT $@ -MF $(patsubst %.o, %.d, $@) $<
@@ -204,7 +208,7 @@ servers/gpu: servers/gpu.o servers/gpu_cursor.o $(HONOS_RT) _help.o $(MUSL_CRT1)
 	$(STRIP) --strip-unneeded $@
 
 # The console server renders through libvterm, so it links those objects too.
-servers/console: servers/console.o $(VTERM_OBJS) $(HONOS_RT) _help.o $(MUSL_CRT1)
+servers/console: servers/console.o $(VTERM_OBJS) $(HONOS_RT) _help.o $(MUSL_CRT1) | $(BASEFONTS_LIB)
 	$(LD) $(LD_FLAGS) \
 		$(MUSL_CRT1) $(MUSL_CRTI) $< $(VTERM_OBJS) $(HONOS_RT) _help.o \
 		$(CONSOLE_FT_LIBS) \

@@ -33,7 +33,7 @@ mkdir -p "$OUT/png"
   [ -f pnglibconf.h ] || cp scripts/pnglibconf.h.prebuilt pnglibconf.h
   for f in png pngerror pngget pngmem pngread pngrio pngrtran pngrutil \
            pngset pngtrans pngwio pngwrite pngwtran pngwutil; do
-      "$PORTS/cc" -c -O2 -I. -I"$STAGE/include" "$f.c" -o "$OUT/png/$f.o"
+      "$PORTS/cc" -c -O2 -I. -I"$OUT/include" -I"$STAGE/include" "$f.c" -o "$OUT/png/$f.o"
   done
   x86_64-elf-ar rcs "$OUT/lib/libpng.a" "$OUT"/png/*.o
   x86_64-elf-ranlib "$OUT/lib/libpng.a"
@@ -53,6 +53,8 @@ GINC=$(x86_64-elf-gcc -print-file-name=include)
   [ -f builds/unix/configure ] || ./autogen.sh >/dev/null 2>&1
   export CPPFLAGS="-I$OUT/include -I$STAGE/include -isystem $GINC"
   export LDFLAGS="-L$OUT/lib"
+  export LIBPNG_CFLAGS="-I$OUT/include"
+  export LIBPNG_LIBS="-L$OUT/lib -lpng -lz"
   export PKG_CONFIG_PATH="$STAGE/lib/pkgconfig"
   CC="$PORTS/cc" ./configure --host=x86_64-elf --build=x86_64-pc-linux-gnu \
       --prefix=/usr --with-zlib=yes --with-png=yes --with-brotli=no \
