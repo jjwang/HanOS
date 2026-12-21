@@ -99,6 +99,9 @@ static bool console_bg_transparent = true;
 static const uint8_t *g_wp;
 static uint64_t g_wp_sz;
 static bool g_wp_ready;
+static bool hw_rain_mode;
+static bool cursor_abs_driven;
+static gfx_fb_t desktop_wall;
 
 /* Panel rectangles sent by the compositor: the background under them is
  * downsampled, box-blurred and composited beneath the translucent panel. */
@@ -380,20 +383,29 @@ static void layer_glyph(gfx_fb_t *fb, int32_t x, int32_t y, uint8_t ch,
     }
 }
 
+static uint32_t layer_premul(uint32_t rgb, uint32_t a)
+{
+    uint32_t r = ((rgb >> 16) & 0xff) * a / 255;
+    uint32_t g = ((rgb >> 8) & 0xff) * a / 255;
+    uint32_t b = (rgb & 0xff) * a / 255;
+
+    return (a << 24) | (r << 16) | (g << 8) | b;
+}
+
 static uint32_t layer_rain_color(int32_t d, int32_t len)
 {
     uint32_t lvl;
 
     if (d <= 0)
-        return 0xddffdd;
+        return layer_premul(0xddffdd, 0xe6);
     lvl = (uint32_t)(len - d) * 255u / (uint32_t)len;
     if (lvl > 150)
-        return 0x55ff88;
+        return layer_premul(0x55ff88, 0xd0);
     if (lvl > 90)
-        return 0x22cc55;
+        return layer_premul(0x22cc55, 0xb0);
     if (lvl > 40)
-        return 0x00aa33;
-    return 0x004411;
+        return layer_premul(0x00aa33, 0x90);
+    return layer_premul(0x004411, 0x70);
 }
 
 static void layer_tex_build(gfx_fb_t *tex, uint32_t period_rows,
@@ -556,6 +568,22 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     }
     layer_tex_build(&desktop_tex, desktop_period_rows, screen_rows);
 
+    if (hw_rain_mode) {
+        if (!gpu_fb_alloc(width, height, &desktop_wall)) {
+            kloge("gpu: wallpaper primary allocation failed\n");
+            hw_rain_mode = false;
+        } else {
+            const uint32_t *wp = (const uint32_t *) g_wp;
+
+            for (uint32_t y = 0; y < height; y++)
+                memcpy((uint8_t *) desktop_wall.obj.cpu_addr
+                       + (uint64_t) y * desktop_wall.stride,
+                       wp + (uint64_t) y * width, (size_t) width * 4);
+            gpu_flush((const void *) desktop_wall.obj.cpu_addr,
+                      (uint64_t) desktop_wall.stride * desktop_wall.height);
+        }
+    }
+
     /* Full-width desktop on every generation: the chrome scan-out sprite
      * covers the whole screen and the rain primary shows through the bars and
      * the terminal's translucent background on Gen9. */
@@ -605,7 +633,7 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
  * shows through until the console paints its first frame. */
 static void seed_console_surface(gfx_fb_t *fb)
 {
-    if (g_wp_ready && fb->width == gpu_primary.width
+    if (!hw_rain_mode && g_wp_ready && fb->width == gpu_primary.width
         && fb->height == gpu_primary.height) {
         const uint32_t *wp = (const uint32_t *) g_wp;
 
@@ -641,12 +669,25 @@ static bool gpu_desktop_commit(void)
         return false;
 
     if (gpu_pci.gen9) {
-        gfx_outd(&gpu_pci, PLANE_BUF_CFG_1A,
-                 PLANE_BUF_END(445) | PLANE_BUF_START(0));
-        gfx_outd(&gpu_pci, CUR_BUF_CFG,
-                 PLANE_BUF_END(477) | PLANE_BUF_START(446));
-        gfx_outd(&gpu_pci, PLANE_BUF_CFG_2A,
-                 PLANE_BUF_END(511) | PLANE_BUF_START(478));
+        if (hw_rain_mode) {
+            /* Plane 3 shares hardware with the legacy cursor on Skylake. Keep
+             * the cursor disabled and draw it in the compositor so all three
+             * planes carry wallpaper, rain and UI. */
+            gfx_outd(&gpu_pci, CURACNTR, 0);
+            gfx_outd(&gpu_pci, PLANE_BUF_CFG_1A,
+                     PLANE_BUF_END(445) | PLANE_BUF_START(0));
+            gfx_outd(&gpu_pci, PLANE_BUF_CFG_2A,
+                     PLANE_BUF_END(478) | PLANE_BUF_START(446));
+            gfx_outd(&gpu_pci, PLANE_BUF_CFG_3A,
+                     PLANE_BUF_END(511) | PLANE_BUF_START(479));
+        } else {
+            gfx_outd(&gpu_pci, PLANE_BUF_CFG_1A,
+                     PLANE_BUF_END(445) | PLANE_BUF_START(0));
+            gfx_outd(&gpu_pci, CUR_BUF_CFG,
+                     PLANE_BUF_END(477) | PLANE_BUF_START(446));
+            gfx_outd(&gpu_pci, PLANE_BUF_CFG_2A,
+                     PLANE_BUF_END(511) | PLANE_BUF_START(478));
+        }
     } else {
         uint32_t wm = HSW_WM0_PRIMARY(0) | HSW_WM0_SPRITE(0x3f)
             | HSW_WM0_CURSOR(0x3f);
@@ -677,47 +718,111 @@ static bool gpu_desktop_commit(void)
     gfx_outd(&gpu_pci, primary_ctl, 0);
     desktop_scroll = desktop_period_rows * GPU_FONT_H;
     desktop_period = desktop_scroll;
-    gfx_outd(&gpu_pci, primary_pos, 0);
-    gfx_outd(&gpu_pci, primary_size,
-             (desktop_height - 1) << 16 | (desktop_width - 1));
-    gfx_outd(&gpu_pci, primary_stride,
-             gpu_pci.gen9 ? desktop_tex.stride / 64 : desktop_tex.stride);
-    gfx_outd(&gpu_pci, primary_offset, desktop_scroll << 16);
-    if (gpu_pci.gen9) {
-        gfx_outd(&gpu_pci, primary_ctl,
-                 PLANE_CTL_ENABLE | plane_format | PLANE_CTL_TILED_LINEAR);
-        gfx_outd(&gpu_pci, primary_surf, (uint32_t)desktop_tex.obj.gfx_addr);
-    } else {
-        gfx_outd(&gpu_pci, primary_ctl, 0);
-        (void) primary_surf;
-        (void) plane_format;
-    }
+    if (hw_rain_mode) {
+        /* Plane 1: static wallpaper. Plane 2: hardware-scrolled rain overlay
+         * with alpha. Plane 3: UI composite with alpha. */
+        for (uint32_t lvl = 0; lvl < 8; lvl++)
+            gfx_outd(&gpu_pci, PLANE_WM_1A(lvl),
+                     PLANE_WM_EN | PLANE_WM_IGNORE_LINES
+                     | PLANE_WM_BLOCKS(32));
+        gfx_outd(&gpu_pci, PLANE_WM_TRANS_1A,
+                 PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(32));
+        gfx_outd(&gpu_pci, PLANE_POS_1_A, 0);
+        gfx_outd(&gpu_pci, PLANE_SIZE_1_A,
+                 (desktop_height - 1) << 16 | (desktop_width - 1));
+        gfx_outd(&gpu_pci, PLANE_STRIDE_1_A, desktop_wall.stride / 64);
+        gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, 0);
+        gfx_outd(&gpu_pci, PLANE_CTL_1_A,
+                 PLANE_CTL_ENABLE | PLANE_CTL_FORMAT_XRGB
+                 | PLANE_CTL_TILED_LINEAR);
+        gfx_outd(&gpu_pci, PLANE_SURF_1_A,
+                 (uint32_t) desktop_wall.obj.gfx_addr);
 
-    gfx_outd(&gpu_pci, sprite_ctl, 0);
-    if (gpu_pci.gen9)
+        gfx_outd(&gpu_pci, PLANE_CTL_2_A, 0);
         gfx_outd(&gpu_pci, PS_CTRL_2A, 0);
-    gfx_outd(&gpu_pci, sprite_offset, 0);
-    gfx_outd(&gpu_pci, sprite_pos, (desktop_pos_y << 16) | desktop_pos_x);
-    gfx_outd(&gpu_pci, sprite_size,
-             (desktop_sprite.height - 1) << 16 | (desktop_sprite.width - 1));
-    gfx_outd(&gpu_pci, sprite_stride,
-             gpu_pci.gen9 ? desktop_sprite.stride / 64
-             : desktop_sprite.stride);
-    if (gpu_pci.gen9) {
+        gfx_outd(&gpu_pci, PLANE_OFFSET_2_A, desktop_scroll << 16);
+        gfx_outd(&gpu_pci, PLANE_POS_2_A, 0);
+        gfx_outd(&gpu_pci, PLANE_SIZE_2_A,
+                 (desktop_height - 1) << 16 | (desktop_width - 1));
+        gfx_outd(&gpu_pci, PLANE_STRIDE_2_A, desktop_tex.stride / 64);
         for (uint32_t lvl = 0; lvl < 8; lvl++)
             gfx_outd(&gpu_pci, PLANE_WM_2A(lvl),
                      PLANE_WM_EN | PLANE_WM_IGNORE_LINES
                      | PLANE_WM_BLOCKS(16));
         gfx_outd(&gpu_pci, PLANE_WM_TRANS_2A,
                  PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(16));
+        gfx_outd(&gpu_pci, PLANE_CTL_2_A,
+                 PLANE_CTL_ENABLE | plane_format
+                 | PLANE_CTL_ALPHA_SW_PREMULTIPLY
+                 | PLANE_CTL_TILED_LINEAR);
+        gfx_outd(&gpu_pci, PLANE_SURF_2_A,
+                 (uint32_t) desktop_tex.obj.gfx_addr);
+
+        gfx_outd(&gpu_pci, PLANE_CTL_3_A, 0);
+        gfx_outd(&gpu_pci, PS_CTRL_3A, 0);
+        gfx_outd(&gpu_pci, PLANE_OFFSET_3_A, 0);
+        gfx_outd(&gpu_pci, PLANE_POS_3_A, 0);
+        gfx_outd(&gpu_pci, PLANE_SIZE_3_A,
+                 (desktop_sprite.height - 1) << 16
+                 | (desktop_sprite.width - 1));
+        gfx_outd(&gpu_pci, PLANE_STRIDE_3_A, desktop_sprite.stride / 64);
+        for (uint32_t lvl = 0; lvl < 8; lvl++)
+            gfx_outd(&gpu_pci, PLANE_WM_3A(lvl),
+                     PLANE_WM_EN | PLANE_WM_IGNORE_LINES
+                     | PLANE_WM_BLOCKS(16));
+        gfx_outd(&gpu_pci, PLANE_WM_TRANS_3A,
+                 PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(16));
+        gfx_outd(&gpu_pci, PLANE_CTL_3_A,
+                 PLANE_CTL_ENABLE | sprite_format
+                 | PLANE_CTL_ALPHA_SW_PREMULTIPLY
+                 | PLANE_CTL_TILED_LINEAR);
+        spr_wr = 0;
+        gfx_outd(&gpu_pci, PLANE_SURF_3_A,
+                 (uint32_t) spr_buf[0].obj.gfx_addr);
+        (void) gfx_ind(&gpu_pci, PLANE_SURF_3_A);
+    } else {
+        gfx_outd(&gpu_pci, primary_pos, 0);
+        gfx_outd(&gpu_pci, primary_size,
+                 (desktop_height - 1) << 16 | (desktop_width - 1));
+        gfx_outd(&gpu_pci, primary_stride,
+                 gpu_pci.gen9 ? desktop_tex.stride / 64 : desktop_tex.stride);
+        gfx_outd(&gpu_pci, primary_offset, desktop_scroll << 16);
+        if (gpu_pci.gen9) {
+            gfx_outd(&gpu_pci, primary_ctl,
+                     PLANE_CTL_ENABLE | plane_format | PLANE_CTL_TILED_LINEAR);
+            gfx_outd(&gpu_pci, primary_surf, (uint32_t)desktop_tex.obj.gfx_addr);
+        } else {
+            gfx_outd(&gpu_pci, primary_ctl, 0);
+            (void) primary_surf;
+            (void) plane_format;
+        }
+
+        gfx_outd(&gpu_pci, sprite_ctl, 0);
+        if (gpu_pci.gen9)
+            gfx_outd(&gpu_pci, PS_CTRL_2A, 0);
+        gfx_outd(&gpu_pci, sprite_offset, 0);
+        gfx_outd(&gpu_pci, sprite_pos, (desktop_pos_y << 16) | desktop_pos_x);
+        gfx_outd(&gpu_pci, sprite_size,
+                 (desktop_sprite.height - 1) << 16 | (desktop_sprite.width - 1));
+        gfx_outd(&gpu_pci, sprite_stride,
+                 gpu_pci.gen9 ? desktop_sprite.stride / 64
+                 : desktop_sprite.stride);
+        if (gpu_pci.gen9) {
+            for (uint32_t lvl = 0; lvl < 8; lvl++)
+                gfx_outd(&gpu_pci, PLANE_WM_2A(lvl),
+                         PLANE_WM_EN | PLANE_WM_IGNORE_LINES
+                         | PLANE_WM_BLOCKS(16));
+            gfx_outd(&gpu_pci, PLANE_WM_TRANS_2A,
+                     PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(16));
+        }
+        gfx_outd(&gpu_pci, sprite_ctl,
+                 PLANE_CTL_ENABLE | sprite_format
+                 | (gpu_pci.gen9 ? PLANE_CTL_ALPHA_SW_PREMULTIPLY : 0)
+                 | PLANE_CTL_TILED_LINEAR);
+        spr_wr = 0;
+        gfx_outd(&gpu_pci, sprite_surf, (uint32_t)spr_buf[0].obj.gfx_addr);
+        (void)gfx_ind(&gpu_pci, sprite_surf);
     }
-    gfx_outd(&gpu_pci, sprite_ctl,
-             PLANE_CTL_ENABLE | sprite_format
-             | (gpu_pci.gen9 ? PLANE_CTL_ALPHA_SW_PREMULTIPLY : 0)
-             | PLANE_CTL_TILED_LINEAR);
-    spr_wr = 0;
-    gfx_outd(&gpu_pci, sprite_surf, (uint32_t)spr_buf[0].obj.gfx_addr);
-    (void)gfx_ind(&gpu_pci, sprite_surf);
 
     desktop_active = true;
 
@@ -735,7 +840,9 @@ static bool gpu_desktop_commit(void)
 
     cursor_desk_x = (int32_t) desktop_spr_w / 2;
     cursor_desk_y = (int32_t) desktop_spr_h / 2;
-    skl_cursor_set(desktop_pos_x + cursor_desk_x, desktop_pos_y + cursor_desk_y);
+    if (!hw_rain_mode)
+        skl_cursor_set(desktop_pos_x + cursor_desk_x,
+                       desktop_pos_y + cursor_desk_y);
 
     klogi("gpu: desktop %ux%u period %u, console %ux%u at %u,%u\n",
           desktop_width, desktop_height, desktop_period, desktop_spr_w,
@@ -775,9 +882,15 @@ static void rain_advance(uint64_t now)
 
                 desktop_scroll = (uint32_t) (s % desktop_period);
             }
-            gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
-            gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
-                     (uint32_t) desktop_tex.obj.gfx_addr);
+            if (hw_rain_mode) {
+                gfx_outd(&gpu_pci, PLANE_OFFSET_2_A, desktop_scroll << 16);
+                gfx_outd(&gpu_pci, PLANE_SURF_2_A,
+                         (uint32_t) desktop_tex.obj.gfx_addr);
+            } else {
+                gfx_outd(&gpu_pci, PLANE_OFFSET_1_A, desktop_scroll << 16);
+                gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_1_A : DSP_SURF(0),
+                         (uint32_t) desktop_tex.obj.gfx_addr);
+            }
         }
     }
     rain_last_ns = now;
@@ -878,6 +991,10 @@ static int panel_inside(const struct gpu_panel *p, int x, int y)
 
 static uint32_t gpu_bg_pixel(int x, int y)
 {
+    if (hw_rain_mode && g_wp_ready && x >= 0 && y >= 0
+        && (uint32_t) x < desktop_spr_w && (uint32_t) y < desktop_spr_h)
+        return ((const uint32_t *) g_wp)[(size_t) y * desktop_spr_w + x]
+            | 0xFF000000u;
     uint32_t rain = 0xFF000000u;
 
     if (gpu_pci.gen9 && desktop_tex.mem_handle > 0 && desktop_period > 0) {
@@ -1290,7 +1407,9 @@ static void gpu_compose_desktop(void)
     /* The buffer is composed and flushed. Arm the plane to it; the display
      * latches the surface at the next vertical blank, and the buffer is three
      * frames old, so no flip ever tears. */
-    gfx_outd(&gpu_pci, gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A,
+    gfx_outd(&gpu_pci,
+             hw_rain_mode ? PLANE_SURF_3_A
+             : (gpu_pci.gen9 ? PLANE_SURF_2_A : HSW_SPR_SURF_A),
              (uint32_t) dst_fb->obj.gfx_addr);
     spr_wr = (spr_wr + 1) % 3;
 }
@@ -1426,11 +1545,44 @@ static void gpu_serve(sys_ipc_msg_t *m)
         desktop_dirty = true;
         return;
     }
+    if (m->tag == GPU_CURSOR_POS) {
+        if (hw_rain_mode)
+            return;
+        int32_t x = (int32_t) (int64_t) m->words[0];
+        int32_t y = (int32_t) (int64_t) m->words[1];
+        int32_t mw = desktop_active ? (int32_t) desktop_spr_w
+            : (int32_t) gpu_primary.width;
+        int32_t mh = desktop_active ? (int32_t) desktop_spr_h
+            : (int32_t) gpu_primary.height;
+
+        if (x < 0)
+            x = 0;
+        if (x > mw - 1)
+            x = mw - 1;
+        if (y < 0)
+            y = 0;
+        if (y > mh - 1)
+            y = mh - 1;
+        cursor_abs_driven = true;
+        cursor_desk_x = x;
+        cursor_desk_y = y;
+        skl_cursor_show();
+        if (desktop_active)
+            skl_cursor_set((int32_t) desktop_pos_x + x,
+                           (int32_t) desktop_pos_y + y);
+        else
+            skl_cursor_set(x, y);
+        return;
+    }
     if (m->tag == GPU_CURSOR_MOVE) {
+        if (hw_rain_mode)
+            return;
         int32_t dx = (int32_t) (int64_t) m->words[0];
         int32_t dy = (int32_t) (int64_t) m->words[1];
 
         skl_cursor_show();
+        if (cursor_abs_driven)
+            return;
         if (desktop_active) {
             cursor_desk_x += dx;
             cursor_desk_y += dy;
@@ -1450,6 +1602,8 @@ static void gpu_serve(sys_ipc_msg_t *m)
         return;
     }
     if (m->tag == GPU_CURSOR_SHAPE) {
+        if (hw_rain_mode)
+            return;
         skl_cursor_set_shape((int) (int64_t) m->words[0]);
         return;
     }
@@ -1537,6 +1691,7 @@ static void gpu_serve(sys_ipc_msg_t *m)
         rep.words[0] = 0;
         rep.words[1] = iw;
         rep.words[2] = ih;
+        rep.words[3] = hw_rain_mode ? 1 : 0;
         if (m->xfer[0] != 0) {
             sys_ipc_send((int64_t) m->xfer[0], &rep);
             sys_handle_close((int64_t) m->xfer[0]);
@@ -1581,14 +1736,16 @@ int main(void)
     g_wp_sz = bi.wp_size;
     g_wp_ready = (g_wp != NULL
                   && g_wp_sz == (uint64_t) disp_w * (uint64_t) disp_h * 4);
+    hw_rain_mode = gpu_pci.gen9 && g_wp_ready;
     (void)gpu_desktop_prepare(disp_w, disp_h);
 
     gpu_primary.width = disp_w;
     gpu_primary.height = disp_h;
     gpu_primary.stride = disp_pitch;
 
-    if (skl_cursor_init(&gpu_pci, &gpu_mgr, &gpu_gtt,
-                        gpu_primary.width, gpu_primary.height)) {
+    if (!hw_rain_mode
+        && skl_cursor_init(&gpu_pci, &gpu_mgr, &gpu_gtt,
+                           gpu_primary.width, gpu_primary.height)) {
         skl_cursor_set((int32_t)gpu_primary.width / 2,
                        (int32_t)gpu_primary.height / 2);
         /* Firmware leaves CURACNTR disabled on Haswell/Broadwell. The cursor

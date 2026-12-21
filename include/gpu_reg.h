@@ -554,6 +554,15 @@
 #define PLANE_WM_2A(level)              (0x70340 + (level) * 4)
 #define PLANE_WM_TRANS_2A               0x70368
 #define PLANE_BUF_CFG_2A                0x7037C
+#define PLANE_CTL_3_A                   0x70380
+#define PLANE_STRIDE_3_A                0x70388
+#define PLANE_POS_3_A                   0x7038C
+#define PLANE_SIZE_3_A                  0x70390
+#define PLANE_SURF_3_A                  0x7039C
+#define PLANE_OFFSET_3_A                0x703A4
+#define PLANE_WM_3A(level)              (0x70440 + (level) * 4)
+#define PLANE_WM_TRANS_3A               0x70468
+#define PLANE_BUF_CFG_3A                0x7047C
 
 /* Plane surface registers relative to DSPxCNTR (stride is 0x1000). DSPxSURF
  * is the surface address; DSPxLINOFF (0x04) is not the surface address. */
@@ -626,6 +635,7 @@
 #define PS_VPHASE_1A                    0x68188
 #define PS_HPHASE_1A                    0x68194
 #define PS_CTRL_2A                      0x68280
+#define PS_CTRL_3A                      0x68380
 #define PS_WIN_POS_2A                   0x68270
 #define PS_WIN_SZ_2A                    0x68274
 #define PS_SCALER_EN                    (1u << 31)

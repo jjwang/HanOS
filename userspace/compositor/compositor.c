@@ -251,6 +251,7 @@ static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
 static uint32_t *g_desk[2];
 static uint32_t *g_wallpaper;
+static bool g_hw_rain;
 static int g_desk_fd[2] = { -1, -1 };
 static int g_desk_show;         /* buffer drawn and presented this frame */
 
@@ -281,6 +282,7 @@ static void login_submit(void);
 static bool login_button_hit(int32_t x, int32_t y);
 static void tty_key_route(bool on);
 static void update_cursor_shape(void);
+static void gpu_cursor_pos(int32_t x, int32_t y);
 /** @brief Panel rectangle sent to the GPU for background blur. */
 struct panel_rect {
     int x, y, w, h, rad;
@@ -2103,12 +2105,27 @@ static void win_maximize(struct surface *s)
     g_dirty = true;
 }
 
+static void gpu_cursor_pos(int32_t x, int32_t y)
+{
+    if (!g_win_active || g_gpu_ep <= 0)
+        return;
+    sys_ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = GPU_CURSOR_POS;
+    m.words[0] = (uint64_t) (int64_t) x;
+    m.words[1] = (uint64_t) (int64_t) y;
+    sys_ipc_send(g_gpu_ep, &m);
+}
+
 static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
     g_ptr_y = clamp_i(g_ptr_y + dy, 0, g_desk_h - 1);
-    /* Only the framebuffer path redraws the software cursor per move. */
-    if (!g_win_active)
+    gpu_cursor_pos(g_ptr_x, g_ptr_y);
+    /* The framebuffer path and the hardware-rain path draw a software
+     * cursor: Skylake plane 3 is exclusive with the legacy cursor. */
+    if (!g_win_active || g_hw_rain)
         g_dirty = true;
     if (!g_logged_in) {
         uint32_t pressed = buttons & ~g_ptr_buttons;
@@ -2307,10 +2324,6 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                 if (!handled && ex * ex + ey * ey <= 49) {
                     win_maximize(s);
                     comp_log("compositor: maximize=%d\n", (int)s->maximized);
-                    handled = true;
-                }
-                if (!handled && s->maximized) {
-                    win_maximize(s);    /* clicking the title restores */
                     handled = true;
                 }
             }
@@ -3052,7 +3065,8 @@ static void window_round_mask(uint32_t * desk, int rw, struct surface *s)
                 float cov = (float) r + 0.5f - d;
                 uint32_t *pp = &desk[(size_t) py * rw + px];
 
-                if (g_wallpaper != NULL && px < g_desk_w && py < g_desk_h) {
+                if (g_wallpaper != NULL && !g_hw_rain
+                    && px < g_desk_w && py < g_desk_h) {
                     uint32_t bg = g_wallpaper[(size_t) py * g_desk_w + px];
 
                     if (cov <= 0.0f) {
@@ -5115,7 +5129,7 @@ static void update_cursor_shape(void)
     if (shape == g_cursor_shape)
         return;
     g_cursor_shape = shape;
-    if (g_win_active && g_gpu_ep > 0) {
+    if (g_win_active && !g_hw_rain && g_gpu_ep > 0) {
         sys_ipc_msg_t m;
 
         memset(&m, 0, sizeof(m));
@@ -5219,6 +5233,12 @@ static void pack_damage(void)
 
             cur_add(ax, ay, ax + 356, ay + 196);
         }
+    }
+    if (g_mouse_ready && (!g_win_active || g_hw_rain)) {
+        const struct cursor_bitmap *bm = &cursor_bitmaps[g_cursor_shape];
+        int ox = g_ptr_x - bm->hot_x, oy = g_ptr_y - bm->hot_y;
+
+        cur_add(ox, oy, ox + bm->w, oy + bm->h);
     }
 
     bool merged = true;
@@ -5426,8 +5446,38 @@ static void draw_expose(uint32_t * desk, int rw)
             tbh = h / 3;
         if (tbh < 3)
             tbh = 3;
+        bool active = (s == g_focus);
+
         chrome_round_rect(desk, rw, x, y, w, tbh, 6,
-                          (s == g_focus) ? 0xFF3B3B3D : 0xFF2A2A2C);
+                          active ? 0xFF3B3B3D : 0xFF2A2A2C);
+        if (tbh >= 14 && w >= 72) {
+            int r = tbh >= 20 ? 5 : 3;
+            int ly = y + tbh / 2;
+            uint32_t lc = active ? 0 : 0xFF75757C;
+
+            chrome_circle(desk, rw, x + 16, ly, r,
+                          active ? 0xFFFF5F57 : lc);
+            chrome_circle(desk, rw, x + 36, ly, r,
+                          active ? 0xFFFEBC2E : lc);
+            chrome_circle(desk, rw, x + 56, ly, r,
+                          active ? 0xFF28C840 : lc);
+        }
+        const char *tile_title = s->title[0] ? s->title
+            : (s->app_id[0] ? s->app_id : NULL);
+
+        if (tile_title != NULL && g_ft_ok && tbh >= 14) {
+            int tx = x + 72;
+
+            if (tx + 24 < x + w) {
+                int th = tbh - 12;
+
+                if (th < 10)
+                    th = 10;
+                chrome_text(desk, rw, tx, y + (tbh - th) / 2 - 1, th,
+                            tile_title, active ? 0xFFEDEDED : 0xFFC9C9CF,
+                            x + w - 8 - tx);
+            }
+        }
         int cy = y + tbh, ch = h - tbh;
 
         if (s->has && s->px != NULL && s->w > 0 && s->h > 0 && ch > 0)
@@ -5716,7 +5766,7 @@ static void render(void)
 
     /* Use the galaxy wallpaper when present; otherwise stay transparent so
      * the console/GPU rain remains visible behind the windows. */
-    if (g_wallpaper != NULL) {
+    if (g_wallpaper != NULL && !g_hw_rain) {
         for (int y = 0; y < g_desk_h; y++) {
             memcpy(desk + (size_t) y * rw,
                    g_wallpaper + (size_t) y * g_desk_w,
@@ -5740,7 +5790,7 @@ static void render(void)
             blur_panels(desk, rw, &lp, 1);
         draw_login(desk, rw);
         publish_panels(&lp, 1);
-        if (!g_win_active)
+        if (!g_win_active || g_hw_rain)
             draw_cursor(desk, rw);
         pack_damage();
         if (g_win_active) {
@@ -5784,7 +5834,7 @@ static void render(void)
     draw_switcher(desk, rw);
     draw_about(desk, rw);
     publish_panels(panels, np);
-    if (!g_win_active)
+    if (!g_win_active || g_hw_rain)
         draw_cursor(desk, rw);
     pack_damage();
     if (g_win_active) {
@@ -5833,7 +5883,11 @@ static void query_display_size(void)
                 if (w >= 64 && h >= 64) {
                     g_desk_w = (int) w;
                     g_desk_h = (int) h;
-                    comp_log("compositor: desk %ux%u\n", w, h);
+                    g_hw_rain = ((uint32_t) r.words[3] & 1u) != 0;
+                    if (g_hw_rain)
+                        g_mouse_ready = true;
+                    comp_log("compositor: desk %ux%u%s\n", w, h,
+                             g_hw_rain ? " hw-rain" : "");
                     sys_handle_close(rep);
                     return;
                 }
@@ -5883,6 +5937,7 @@ int main(int argc, char **argv)
     avatar_icon_get();
     g_ptr_x = g_desk_w / 2;
     g_ptr_y = g_desk_h / 2;
+    gpu_cursor_pos(g_ptr_x, g_ptr_y);
 
     /* Two buffers: the compositor draws into one while the console's
      * display_commit reads the last presented (fully drawn) one, so it never

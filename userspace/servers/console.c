@@ -1169,7 +1169,10 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     if (!console_desktop)
         rain_init();
     if (gui_desktop) {
-        if (g_wp_ready) {
+        if (console_desktop && gen9) {
+            /* Gen9 GPU owns wallpaper and rain on hardware planes. */
+            memset(back, 0, (uint64_t) fb_pitch * fb_h);
+        } else if (g_wp_ready) {
             const uint32_t *wp = (const uint32_t *) g_wp;
 
             for (uint64_t y = 0; y < fb_h; y++)
@@ -1272,8 +1275,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
             }
         } else {
             if (gui_desktop) {
-                if (!g_wp_ready && (!console_desktop || !gen9)
-                    && (rain_div++ & 1) == 0) {
+                if (!(console_desktop && gen9) && !g_wp_ready
+                    && (!console_desktop || !gen9) && (rain_div++ & 1) == 0) {
                     rain_tick();
                     flush();
                 }

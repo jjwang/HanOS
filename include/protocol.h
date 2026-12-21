@@ -144,6 +144,7 @@
 #define GPU_WINDOW_FRAME    0xC7   /* words[0]=layer index; reply after compose */
 #define GPU_PANELS          0xC8   /* words[0]=n; words[1..4]=packed panel rects */
 #define GPU_CURSOR_SHAPE    0xC9   /* words[0]=cursor_shape */
+#define GPU_CURSOR_POS      0xCA   /* words[0..1]=desktop x,y (absolute) */
 
 /* MM server (SVC_MM). The allocator stays in the kernel; the server answers
  * meminfo from a read-only stats primitive. */
