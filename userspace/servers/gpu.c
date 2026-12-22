@@ -49,6 +49,7 @@
 /* Rain speed in pixels per second. This is the real knob: the scroll advances
  * by wall-clock time, so loop rate and frame pacing do not change the speed. */
 #define RAIN_PX_PER_SEC     150
+#define RAIN_PX_PER_SEC_HW   45
 #define LAYER_PERIOD_SCREENS 4
 
 #include "gpu_rain_font.h"
@@ -383,6 +384,37 @@ static void layer_glyph(gfx_fb_t *fb, int32_t x, int32_t y, uint8_t ch,
     }
 }
 
+static void layer_blend_pixel(gfx_fb_t *fb, int32_t x, int32_t y,
+                              uint32_t color)
+{
+    if (x < 0 || y < 0 || (uint32_t)x >= fb->width
+        || (uint32_t)y >= fb->height)
+        return;
+    uint32_t a = color >> 24;
+
+    if (a == 0)
+        return;
+    uint32_t *p = (uint32_t *)(fb->obj.cpu_addr + (uint64_t)y * fb->stride
+                               + (uint64_t)x * 4);
+    uint32_t d = *p;
+    uint32_t da = d >> 24;
+    uint32_t ia = 255 - a;
+    uint32_t r = ((color >> 16) & 0xff) + (((d >> 16) & 0xff) * ia) / 255;
+    uint32_t g = ((color >> 8) & 0xff) + (((d >> 8) & 0xff) * ia) / 255;
+    uint32_t b = (color & 0xff) + ((d & 0xff) * ia) / 255;
+    uint32_t oa = a + da * ia / 255;
+
+    if (r > 255)
+        r = 255;
+    if (g > 255)
+        g = 255;
+    if (b > 255)
+        b = 255;
+    if (oa > 255)
+        oa = 255;
+    *p = (oa << 24) | (r << 16) | (g << 8) | b;
+}
+
 static uint32_t layer_premul(uint32_t rgb, uint32_t a)
 {
     uint32_t r = ((rgb >> 16) & 0xff) * a / 255;
@@ -396,16 +428,80 @@ static uint32_t layer_rain_color(int32_t d, int32_t len)
 {
     uint32_t lvl;
 
+    if (!hw_rain_mode) {
+        if (d <= 0)
+            return layer_premul(0xddffdd, 0xe6);
+        lvl = (uint32_t)(len - d) * 255u / (uint32_t)len;
+        if (lvl > 150)
+            return layer_premul(0x55ff88, 0xd0);
+        if (lvl > 90)
+            return layer_premul(0x22cc55, 0xb0);
+        if (lvl > 40)
+            return layer_premul(0x00aa33, 0x90);
+        return layer_premul(0x004411, 0x70);
+    }
     if (d <= 0)
-        return layer_premul(0xddffdd, 0xe6);
+        return layer_premul(0xe6f8ff, 0x9a);
     lvl = (uint32_t)(len - d) * 255u / (uint32_t)len;
-    if (lvl > 150)
-        return layer_premul(0x55ff88, 0xd0);
-    if (lvl > 90)
-        return layer_premul(0x22cc55, 0xb0);
-    if (lvl > 40)
-        return layer_premul(0x00aa33, 0x90);
-    return layer_premul(0x004411, 0x70);
+    if (lvl > 170)
+        return layer_premul(0xb0e6ff, 0x58);
+    if (lvl > 110)
+        return layer_premul(0x7fc4ec, 0x44);
+    if (lvl > 55)
+        return layer_premul(0x4f96c8, 0x30);
+    return layer_premul(0x2c668f, 0x20);
+}
+
+static void layer_glyph_glow(gfx_fb_t *fb, int32_t x, int32_t y, uint8_t ch,
+                             uint32_t color)
+{
+    if (ch < 0x20 || ch > 0x7e)
+        ch = ' ';
+    const unsigned char *glyph = gpu_font_ascii[ch - 0x20];
+    uint8_t cov[GPU_FONT_H + 4][GPU_FONT_W + 4];
+
+    memset(cov, 0, sizeof(cov));
+    for (uint32_t i = 0; i < GPU_FONT_H; i++) {
+        uint8_t bits = glyph[i];
+
+        for (uint32_t k = 0; k < GPU_FONT_W; k++) {
+            if (!(bits & (0x80u >> k)))
+                continue;
+            for (int32_t dy = -2; dy <= 2; dy++)
+                for (int32_t dx = -2; dx <= 2; dx++) {
+                    int32_t d2 = dx * dx + dy * dy;
+                    uint32_t v;
+
+                    if (d2 == 0 || d2 > 4)
+                        continue;
+                    v = d2 == 1 ? 190u : (d2 == 2 ? 130u : 70u);
+                    int32_t ix = (int32_t)k + dx + 2;
+                    int32_t iy = (int32_t)i + dy + 2;
+
+                    if ((uint32_t) cov[iy][ix] + v > 255)
+                        cov[iy][ix] = 255;
+                    else
+                        cov[iy][ix] += (uint8_t)v;
+                }
+        }
+    }
+    for (uint32_t i = 0; i < GPU_FONT_H + 4; i++)
+        for (uint32_t k = 0; k < GPU_FONT_W + 4; k++) {
+            if (cov[i][k] == 0)
+                continue;
+            uint32_t a = (uint32_t) cov[i][k] * 0x34 / 255;
+
+            layer_blend_pixel(fb, x + (int32_t)k - 2, y + (int32_t)i - 2,
+                              layer_premul(0x8fd4ff, a));
+        }
+    for (uint32_t i = 0; i < GPU_FONT_H; i++) {
+        uint8_t bits = glyph[i];
+
+        for (uint32_t k = 0; k < GPU_FONT_W; k++)
+            if (bits & (0x80u >> k))
+                layer_blend_pixel(fb, x + (int32_t)k, y + (int32_t)i,
+                                  color);
+    }
 }
 
 static void layer_tex_build(gfx_fb_t *tex, uint32_t period_rows,
@@ -420,20 +516,31 @@ static void layer_tex_build(gfx_fb_t *tex, uint32_t period_rows,
     memset((void *)tex->obj.cpu_addr, 0, (uint64_t)tex->stride * tex->height);
 
     for (uint32_t c = 0; c < ncol; c++) {
+        if (hw_rain_mode && (layer_rand() % 100) >= 28)
+            continue;
         uint32_t seed = layer_rand() | 1;
         int32_t pos = (int32_t)(layer_rand() % period_rows);
 
         while (pos < (int32_t)period_rows) {
-            int32_t len = 3 + (int32_t)(layer_rand() % 14);
-            int32_t gap = 10 + (int32_t)(layer_rand() % 50);
+            int32_t len = hw_rain_mode
+                ? 5 + (int32_t)(layer_rand() % 18)
+                : 3 + (int32_t)(layer_rand() % 14);
+            int32_t gap = hw_rain_mode
+                ? 18 + (int32_t)(layer_rand() % 58)
+                : 10 + (int32_t)(layer_rand() % 50);
 
             for (int32_t i = 0; i < len; i++) {
                 int32_t r = (pos + i) % (int32_t)period_rows;
                 int32_t d = (len - 1) - i;
                 uint8_t ch = (uint8_t)set[layer_hash(seed, (uint32_t)r) % ns];
 
-                layer_glyph(tex, (int32_t)c * 8, r * (int32_t)fh, ch,
-                            layer_rain_color(d, len));
+                if (hw_rain_mode)
+                    layer_glyph_glow(tex, (int32_t)c * 8,
+                                     r * (int32_t)fh, ch,
+                                     layer_rain_color(d, len));
+                else
+                    layer_glyph(tex, (int32_t)c * 8, r * (int32_t)fh, ch,
+                                layer_rain_color(d, len));
             }
             pos += len + gap;
         }
@@ -575,10 +682,27 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
         } else {
             const uint32_t *wp = (const uint32_t *) g_wp;
 
-            for (uint32_t y = 0; y < height; y++)
-                memcpy((uint8_t *) desktop_wall.obj.cpu_addr
-                       + (uint64_t) y * desktop_wall.stride,
-                       wp + (uint64_t) y * width, (size_t) width * 4);
+            for (uint32_t y = 0; y < height; y++) {
+                const uint32_t *src = wp + (uint64_t) y * width;
+                uint32_t *dst = (uint32_t *)((uint8_t *) desktop_wall.obj.cpu_addr
+                                             + (uint64_t) y
+                                             * desktop_wall.stride);
+
+                for (uint32_t x = 0; x < width; x++) {
+                    uint32_t p = src[x];
+                    uint32_t r = (p >> 16) & 0xff;
+                    uint32_t g = (p >> 8) & 0xff;
+                    uint32_t b = p & 0xff;
+                    uint32_t l = (r * 77 + g * 150 + b * 29) >> 8;
+
+                    r = (r * 25 + l * 75) * 52 / 10000;
+                    g = (g * 25 + l * 75) * 52 / 10000;
+                    b = ((b * 25 + l * 75) * 52 / 10000) + 5;
+                    if (b > 255)
+                        b = 255;
+                    dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
+            }
             gpu_flush((const void *) desktop_wall.obj.cpu_addr,
                       (uint64_t) desktop_wall.stride * desktop_wall.height);
         }
@@ -868,8 +992,8 @@ static uint64_t rain_acc;
 static void rain_advance(uint64_t now)
 {
     if (rain_last_ns != 0 && now > rain_last_ns && desktop_period > 0) {
-        uint64_t num = (uint64_t) RAIN_PX_PER_SEC * (now - rain_last_ns)
-            + rain_acc;
+        uint64_t speed = hw_rain_mode ? RAIN_PX_PER_SEC_HW : RAIN_PX_PER_SEC;
+        uint64_t num = speed * (now - rain_last_ns) + rain_acc;
         uint64_t px = num / 1000000000ull;
 
         rain_acc = num % 1000000000ull;
@@ -991,10 +1115,11 @@ static int panel_inside(const struct gpu_panel *p, int x, int y)
 
 static uint32_t gpu_bg_pixel(int x, int y)
 {
-    if (hw_rain_mode && g_wp_ready && x >= 0 && y >= 0
+    if (hw_rain_mode && desktop_wall.mem_handle > 0 && x >= 0 && y >= 0
         && (uint32_t) x < desktop_spr_w && (uint32_t) y < desktop_spr_h)
-        return ((const uint32_t *) g_wp)[(size_t) y * desktop_spr_w + x]
-            | 0xFF000000u;
+        return *(const uint32_t *)((const uint8_t *) desktop_wall.obj.cpu_addr
+                                   + (uint64_t) y * desktop_wall.stride
+                                   + (uint64_t) x * 4) | 0xFF000000u;
     uint32_t rain = 0xFF000000u;
 
     if (gpu_pci.gen9 && desktop_tex.mem_handle > 0 && desktop_period > 0) {
