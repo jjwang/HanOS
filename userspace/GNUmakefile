@@ -70,7 +70,7 @@ H_FILES   := $(shell find ./ -type f,l -name '*.h')
 C_OBJS    := $(C_FILES:.c=.o)
 C_DEPS    := $(C_FILES:.c=.d)
 
-RUNTIME_FILES := runtime/sysfunc.c runtime/keycode.c runtime/block.c runtime/sha256.c runtime/passwd.c
+RUNTIME_FILES := runtime/sysfunc.c runtime/keycode.c runtime/block.c runtime/sha256.c runtime/passwd.c runtime/ustar.c
 RUNTIME_OBJS  := $(patsubst %.c, %.u.o, ${RUNTIME_FILES})
 RUNTIME_DEPS  := $(patsubst %.c, %.u.d, ${RUNTIME_FILES})
 
@@ -79,7 +79,7 @@ ASM_OBJS  := $(ASM_FILES:.asm=.o)
 
 HONOS_RT  := $(RUNTIME_OBJS)
 
-SERVERS   := servers/block servers/fat32 servers/ext2 servers/input servers/net servers/mm servers/misc servers/pipe servers/process servers/tty servers/vfs
+SERVERS   := servers/block servers/ext2 servers/epoll servers/event servers/fat32 servers/input servers/memfd servers/misc servers/mm servers/net servers/pipe servers/process servers/signalfd servers/tty servers/vfs
 BINS      := bin/cat bin/echo bin/hansh bin/help bin/init bin/ls bin/pwd bin/rm bin/wc bin/edit bin/free bin/mem bin/df bin/gcc bin/g++ bin/c++ bin/login bin/passwd
 CELF      := $(SERVERS) $(BINS)
 

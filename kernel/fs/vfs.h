@@ -216,6 +216,7 @@ int64_t vfs_chmod_path(const char *cwd, const char *path, uint32_t mode);
 int64_t vfs_chown_path(const char *cwd, const char *path, uint32_t uid,
                       uint32_t gid);
 void vfs_fd_cache_drop(int32_t svc, int64_t sfd);
+bool vfs_synth_stat(int64_t sfd, vfs_stat_t * st);
 
 /* Register a descriptor owned by the userspace VFS server. */
 vfs_fd_t vfs_open_server(int64_t server_fd, const char *path,
@@ -228,7 +229,10 @@ vfs_fd_t vfs_open_server_svc(int64_t server_fd, const char *path,
  * touching the process fd table. Used by the ELF loader, which falls back to
  * the initrd image while the userspace servers are still coming up. Returns 0
  * on success. */
-int64_t vfs_load_file(const char *path, uint8_t **out_buf, uint64_t *out_len);
+int64_t vfs_load_file_ref(const char *path, uint8_t **out_buf,
+                          uint64_t *out_len, void **out_tok);
+void vfs_file_release(void *tok, uint8_t *buf);
+void vfs_preload_file(const char *path);
 
 /* Stat an open server fd. `out` is a kernel vfs_stat_t buffer. */
 int64_t vfs_server_fstat(int64_t sfd, void *out);

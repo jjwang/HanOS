@@ -1053,10 +1053,25 @@ typedef struct {
     uint64_t dir_idx;           /* readdir cursor */
     int32_t refs;
     char path[EXT2_PATH_MAX];   /* path used to open this descriptor */
+    uint8_t *ra;                /* readahead buffer for sequential reads */
+    uint64_t ra_start;
+    uint64_t ra_len;
 } ext2_fd_t;
+
+#define EXT2_RA_SIZE (64 * 1024)
+
 
 static ext2_fd_t *fdtab;
 static int32_t fd_cap;
+static void ra_clear_all(void)
+{
+    for (int32_t i = 0; i < fd_cap; i++) {
+        if (fdtab[i].used) {
+            fdtab[i].ra_start = 0;
+            fdtab[i].ra_len = 0;
+        }
+    }
+}
 
 static void fd_table_ensure(int32_t need)
 {
@@ -1240,6 +1255,9 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             fdtab[nfd].off = 0;
             fdtab[nfd].dir_idx = 0;
             fdtab[nfd].refs = 1;
+            fdtab[nfd].ra = NULL;
+            fdtab[nfd].ra_start = 0;
+            fdtab[nfd].ra_len = 0;
             strncpy(fdtab[nfd].path, fpath, sizeof(fdtab[nfd].path) - 1);
             fdtab[nfd].path[sizeof(fdtab[nfd].path) - 1] = '\0';
             rep->words[0] = 0;
@@ -1281,6 +1299,11 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         if (fdtab[fd].refs > 1) {
             fdtab[fd].refs--;
         } else {
+            if (fdtab[fd].ra != NULL)
+                free(fdtab[fd].ra);
+            fdtab[fd].ra = NULL;
+            fdtab[fd].ra_start = 0;
+            fdtab[fd].ra_len = 0;
             fdtab[fd].used = false;
         }
         rep->words[0] = 0;
@@ -1341,10 +1364,53 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 rep->words[0] = (uint64_t) (int64_t) -5;
                 break;
             }
-            uint64_t n = file_read(inode, fdtab[fd].off, len,
-                                   buf + EXT2_DATA_OFF);
+            uint64_t off = fdtab[fd].off;
+            uint64_t size = fdtab[fd].size;
+            uint64_t n = 0;
 
-            fdtab[fd].off += n;
+            if (len > 0) {
+                if (fdtab[fd].ra == NULL)
+                    fdtab[fd].ra = malloc(EXT2_RA_SIZE);
+                if (fdtab[fd].ra == NULL) {
+                    n = file_read(inode, off, len, buf + EXT2_DATA_OFF);
+                } else {
+                    while (n < len) {
+                        uint64_t pos = off + n;
+
+                        if (pos >= size)
+                            break;
+                        if (pos < fdtab[fd].ra_start
+                            || pos >= fdtab[fd].ra_start + fdtab[fd].ra_len) {
+                            uint64_t start = pos - (pos % blk_size);
+                            uint64_t l = size > start ? size - start : 0;
+
+                            if (l > EXT2_RA_SIZE)
+                                l = EXT2_RA_SIZE;
+                            if (l == 0)
+                                break;
+                            uint64_t got = file_read(inode, start, l,
+                                                     fdtab[fd].ra);
+                            if (got == 0)
+                                break;
+                            fdtab[fd].ra_start = start;
+                            fdtab[fd].ra_len = got;
+                        }
+                        uint64_t avail = fdtab[fd].ra_start + fdtab[fd].ra_len
+                            - pos;
+                        uint64_t take = len - n;
+
+                        if (avail == 0)
+                            break;
+                        if (take > avail)
+                            take = avail;
+                        memcpy(buf + EXT2_DATA_OFF + n,
+                               fdtab[fd].ra + (pos - fdtab[fd].ra_start),
+                               take);
+                        n += take;
+                    }
+                }
+            }
+            fdtab[fd].off = off + n;
             rep->words[0] = 0;
             rep->words[1] = n;
             rep->words[2] = fdtab[fd].size;
@@ -1455,6 +1521,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 }
                 ino = nino;
                 path_cache_clear();
+                ra_clear_all();
             }
             free(path);
 
@@ -1483,6 +1550,9 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             fdtab[nfd].off = 0;
             fdtab[nfd].dir_idx = 0;
             fdtab[nfd].refs = 1;
+            fdtab[nfd].ra = NULL;
+            fdtab[nfd].ra_start = 0;
+            fdtab[nfd].ra_len = 0;
             strncpy(fdtab[nfd].path, fpath, sizeof(fdtab[nfd].path) - 1);
             fdtab[nfd].path[sizeof(fdtab[nfd].path) - 1] = '\0';
             rep->words[0] = 0;
@@ -1573,6 +1643,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             }
             uint64_t n = file_write(inode, fdtab[fd].ino, fdtab[fd].off,
                                     buf + EXT2_DATA_OFF, len);
+            ra_clear_all();
 
             fdtab[fd].off += n;
             fdtab[fd].size = rd32(inode + 4);
@@ -1601,6 +1672,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 wr32(inode + 4, (uint32_t) newlen);
             }
             inode_write(fdtab[fd].ino, inode);
+            ra_clear_all();
             fdtab[fd].size = rd32(inode + 4);
             if (fdtab[fd].off > fdtab[fd].size)
                 fdtab[fd].off = fdtab[fd].size;
@@ -1654,6 +1726,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 free_inode(ino);
             }
             path_cache_clear();
+            ra_clear_all();
             rep->words[0] = 0;
             break;
         }

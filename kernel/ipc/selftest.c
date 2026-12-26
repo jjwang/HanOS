@@ -238,6 +238,7 @@ _Noreturn void mk_selftest_process(pid_t pid)
         klogi("MK: selftest fail: %s\n", failed);
     klogi("MK: selftest %s\n", ok ? "PASS" : "FAIL");
 
+    sched_park_forever();
     for (;;)
         asm volatile ("hlt");
 }

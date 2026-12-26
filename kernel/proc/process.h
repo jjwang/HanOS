@@ -286,6 +286,13 @@ typedef struct process {
     uint64_t fd_cache_size;
     uint64_t fd_cache_seek;
 
+    /* Cached watched-fd list for one epoll instance. Regenerated whenever a
+     * ctl/create/close updates the epoll generation. */
+    int64_t epoll_cache_sid;
+    uint32_t epoll_cache_gen;
+    int32_t epoll_cache_n;
+    uint8_t epoll_cache[32 * 16];
+
     signal_state_t signals;
 } process_t;
 

@@ -61,6 +61,7 @@ process_t *sched_get_current_process(void);
 uint16_t sched_get_cpu_num(void);
 uint64_t sched_get_ticks(void);
 uint64_t sched_cpu_switch_seq(uint16_t cpu);
+_Noreturn void sched_park_forever(void);
 pid_t sched_get_pid(void);
 
 process_t *sched_execve(const char *path, const char *argv[],

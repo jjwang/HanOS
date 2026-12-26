@@ -111,39 +111,6 @@ static uint64_t *next_table(addrspace_t * as, uint64_t * entry, uint64_t * flags
     return (uint64_t *) PHYS_TO_VIRT(phys);
 }
 
-static void map_page(addrspace_t * addrspace, uint64_t vaddr,
-                     uint64_t paddr, uint64_t flags)
-{
-    addrspace_t *as = (addrspace == NULL ? &kaddrspace : addrspace);
-
-    uint16_t pte = (vaddr >> 12) & 0x1ff;
-    uint16_t pde = (vaddr >> 21) & 0x1ff;
-    uint16_t pdpe = (vaddr >> 30) & 0x1ff;
-    uint16_t pml4e = (vaddr >> 39) & 0x1ff;
-
-    uint64_t *pml4 = as->PML4;
-    uint64_t f;
-
-    uint64_t *pdpt = next_table(as, &pml4[pml4e], &f);
-    pml4[pml4e] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pdpt), f);
-
-    uint64_t *pd = next_table(as, &pdpt[pdpe], &f);
-    pdpt[pdpe] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pd), f);
-
-    uint64_t *pt = next_table(as, &pd[pde], &f);
-    pd[pde] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pt), f);
-
-    pt[pte] = MAKE_TABLE_ENTRY(paddr & ~(0xfff), flags);
-
-    if (!as->initialized)
-        return;
-
-    uint64_t cr3val;
-    read_cr("cr3", &cr3val);
-    if (cr3val == (uint64_t) (VIRT_TO_PHYS(as->PML4)))
-        asm volatile ("invlpg (%0)"::"r" (vaddr));
-}
-
 static void unmap_page(addrspace_t * addrspace, uint64_t vaddr)
 {
     addrspace_t *as = (addrspace == NULL ? &kaddrspace : addrspace);
@@ -337,8 +304,44 @@ void vmm_map(addrspace_t * addrspace, uint64_t vaddr, uint64_t paddr,
         spinlock_release(&global_mmap_lock);
     }
 
-    for (uint64_t i = 0; i < np * PAGE_SIZE; i += PAGE_SIZE) {
-        map_page(addrspace, vaddr + i, paddr + i, flags);
+    addrspace_t *as = (addrspace == NULL ? &kaddrspace : addrspace);
+    bool current = false;
+
+    if (as->initialized) {
+        uint64_t cr3val;
+        read_cr("cr3", &cr3val);
+        current = (cr3val == (uint64_t) (VIRT_TO_PHYS(as->PML4)));
+    }
+
+    uint64_t done = 0;
+
+    while (done < np) {
+        uint64_t va = vaddr + done * PAGE_SIZE;
+        uint16_t pml4e = (va >> 39) & 0x1ff;
+        uint16_t pdpe = (va >> 30) & 0x1ff;
+        uint16_t pde = (va >> 21) & 0x1ff;
+        uint16_t pte = (va >> 12) & 0x1ff;
+        uint64_t f;
+
+        uint64_t *pml4 = as->PML4;
+        uint64_t *pdpt = next_table(as, &pml4[pml4e], &f);
+        pml4[pml4e] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pdpt), f);
+        uint64_t *pd = next_table(as, &pdpt[pdpe], &f);
+        pdpt[pdpe] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pd), f);
+        uint64_t *pt = next_table(as, &pd[pde], &f);
+        pd[pde] = MAKE_TABLE_ENTRY(VIRT_TO_PHYS(pt), f);
+
+        uint64_t chunk = 512 - pte;
+
+        if (chunk > np - done)
+            chunk = np - done;
+        for (uint64_t i = 0; i < chunk; i++) {
+            pt[pte + i] = MAKE_TABLE_ENTRY((paddr + (done + i) * PAGE_SIZE)
+                                           & ~(0xfff), flags);
+            if (current)
+                asm volatile ("invlpg (%0)"::"r" (va + i * PAGE_SIZE));
+        }
+        done += chunk;
     }
 
     if (debug_info) {
@@ -431,7 +434,7 @@ addrspace_t *create_addrspace(void)
 
     /* Share the kernel half of the top-level table. Kernel mappings live in
      * PML4 entries 256..511; copying those entries shares the kernel page
-     * tables instead of rebuilding them for every process. map_page() clones
+     * tables instead of rebuilding them for every process. vmm_map() clones
      * a branch when the process maps into one. */
     for (uint64_t i = 256; i < 512; i++)
         as->PML4[i] = kaddrspace.PML4[i];

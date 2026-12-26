@@ -60,33 +60,10 @@ extern int64_t syscall_handler();
 int32_t k_getclock(void *_ignored, int64_t which, vfs_timespec_t * out);
 typedef int64_t(*syscall_ptr_t) (void);
 
-/* Kernel-managed descriptors: eventfd and epoll objects. */
+/* Eventfd, epoll, signalfd and memfd objects live in their userspace
+ * servers; the kernel keeps no per-object state for them. */
 #define EFD_SEMAPHORE       1
 #define EFD_NONBLOCK        0x800
-#define EVENTFD_MAX         16
-
-/** @brief One eventfd object */
-typedef struct {
-    bool used;
-    int32_t refs;
-    uint64_t counter;
-    bool semaphore;
-    void *wait_key;             /* poll wake key */
-    int32_t wait_events;        /* poll event bits the waiter asked for */
-} eventfd_obj_t;
-
-static eventfd_obj_t eventfds[EVENTFD_MAX];
-
-#define SIGNALFD_MAX        16
-
-/** @brief One signalfd object */
-typedef struct {
-    bool used;
-    int32_t refs;
-    uint64_t mask;              /* signals the descriptor reports */
-} signalfd_obj_t;
-
-static signalfd_obj_t signal_fds[SIGNALFD_MAX];
 
 /** @brief Linux signalfd_siginfo, 128 bytes */
 typedef struct[[gnu::packed]] {
@@ -118,140 +95,131 @@ static int64_t k_signalfd4(int64_t fd, const void *umask, uint64_t sizemask,
                            int32_t flags);
 static int64_t signalfd_read(int64_t id, void *buf, uint64_t count);
 
-#define EPOLL_MAX           16
-#define EPOLL_FD_MAX        32
-
-/** @brief One watched descriptor in an epoll object */
-typedef struct {
-    int32_t fd;
-    uint32_t events;
-    uint64_t data;
-} epoll_item_t;
-
-/** @brief One epoll object */
-typedef struct {
-    bool used;
-    int32_t refs;
-    int32_t count;
-    epoll_item_t items[EPOLL_FD_MAX];
-} epoll_obj_t;
-
-static epoll_obj_t epolls[EPOLL_MAX];
-
-#define MEMFD_MAX           64
-
-/** @brief One memfd object: a shareable page set with a size */
-typedef struct {
-    bool used;
-    int32_t refs;
-    memobj_t *mo;
-    uint64_t size;
-} memfd_obj_t;
-
-static memfd_obj_t memfds[MEMFD_MAX];
-
-static memfd_obj_t *memfd_get(int64_t id)
+static bool event_rpc(uint64_t tag, uint64_t w0, uint64_t w1, uint64_t w2,
+                      ipc_msg_t * rep)
 {
-    if (id < 1 || id > MEMFD_MAX || !memfds[id - 1].used)
+    ipc_msg_t req;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = tag;
+    req.words[0] = w0;
+    req.words[1] = w1;
+    req.words[2] = w2;
+    return router_forward(SVC_EVENT, &req, rep);
+}
+
+static bool signalfd_rpc(uint64_t tag, uint64_t w0, uint64_t w1,
+                         ipc_msg_t * rep)
+{
+    ipc_msg_t req;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = tag;
+    req.words[0] = w0;
+    req.words[1] = w1;
+    return router_forward(SVC_SIGNALFD, &req, rep);
+}
+
+static uint32_t epoll_generation = 1;
+
+static void epoll_bump_generation(void)
+{
+    __atomic_fetch_add(&epoll_generation, 1, __ATOMIC_RELEASE);
+}
+
+static bool epoll_rpc(uint64_t tag, uint64_t w0, uint64_t w1, uint64_t w2,
+                      uint64_t w3, uint64_t w4, ipc_msg_t * rep)
+{
+    ipc_msg_t req;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = tag;
+    req.words[0] = w0;
+    req.words[1] = w1;
+    req.words[2] = w2;
+    req.words[3] = w3;
+    req.words[4] = w4;
+    return router_forward(SVC_EPOLL, &req, rep);
+}
+
+static bool memfd_rpc(uint64_t tag, uint64_t w0, uint64_t w1,
+                      ipc_msg_t * rep)
+{
+    ipc_msg_t req;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = tag;
+    req.words[0] = w0;
+    req.words[1] = w1;
+    return router_forward(SVC_MEMFD, &req, rep);
+}
+
+/* Ask the memfd server for a duplicate of the backing memory object. The
+ * returned object reference belongs to the caller. */
+static kernel_object_t *memfd_get_obj(int64_t id, uint64_t * size)
+{
+    ipc_msg_t req;
+    ipc_msg_t rep;
+    kernel_object_t *obj = NULL;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = MEMFD_GET_MEM;
+    req.words[0] = (uint64_t) id;
+    if (!router_forward_obj(SVC_MEMFD, &req, &rep, &obj)
+        || (int64_t) rep.words[0] < 0 || obj == NULL
+        || obj->type != OBJ_MEMORY) {
+        if (obj != NULL)
+            object_unref(obj);
         return NULL;
-    return &memfds[id - 1];
-}
-
-static uint32_t kobj_lock;
-
-static void kobj_lock_acquire(void)
-{
-    while (__atomic_exchange_n(&kobj_lock, 1, __ATOMIC_ACQUIRE))
-        ;
-}
-
-static void kobj_lock_release(void)
-{
-    __atomic_store_n(&kobj_lock, 0, __ATOMIC_RELEASE);
-}
-
-/* A kernel object (eventfd/epoll/signalfd) is shared by every fd that refers
- * to it. Fork and dup add a reference; close, exec and exit drop one. The slot
- * is freed when the last reference goes away. */
-static int32_t *kobj_refs(int32_t svc, int64_t id)
-{
-    int64_t slot = id - 1;
-
-    if (id < 1)
-        return NULL;
-    switch (svc) {
-    case SVC_EVENT:
-        if (slot < EVENTFD_MAX && eventfds[slot].used)
-            return &eventfds[slot].refs;
-        break;
-    case SVC_EPOLL:
-        if (slot < EPOLL_MAX && epolls[slot].used)
-            return &epolls[slot].refs;
-        break;
-    case SVC_SIGNALFD:
-        if (slot < SIGNALFD_MAX && signal_fds[slot].used)
-            return &signal_fds[slot].refs;
-        break;
-    case SVC_MEMFD:
-        if (slot < MEMFD_MAX && memfds[slot].used)
-            return &memfds[slot].refs;
-        break;
     }
-    return NULL;
-}
-
-static void kobj_free_slot(int32_t svc, int64_t id)
-{
-    int64_t slot = id - 1;
-
-    switch (svc) {
-    case SVC_EVENT:
-        eventfds[slot].used = false;
-        break;
-    case SVC_EPOLL:
-        epolls[slot].used = false;
-        break;
-    case SVC_SIGNALFD:
-        signal_fds[slot].used = false;
-        break;
-    case SVC_MEMFD:
-        if (memfds[slot].mo != NULL) {
-            memobj_unref(memfds[slot].mo);
-            memfds[slot].mo = NULL;
-        }
-        memfds[slot].used = false;
-        break;
-    }
+    if (size != NULL)
+        *size = rep.words[1];
+    return obj;
 }
 
 int64_t k_kobj_ref(int64_t svc, int64_t id)
 {
-    kobj_lock_acquire();
-    int32_t *refs = kobj_refs((int32_t) svc, id);
+    ipc_msg_t rep;
 
-    if (refs != NULL)
-        (*refs)++;
-    kobj_lock_release();
-    return refs != NULL ? 0 : -1;
+    if (svc == SVC_EVENT)
+        return event_rpc(EVENT_REF, (uint64_t) id, 0, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    if (svc == SVC_SIGNALFD)
+        return signalfd_rpc(SIGNALFD_REF, (uint64_t) id, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    if (svc == SVC_EPOLL)
+        return epoll_rpc(EPOLL_REF, (uint64_t) id, 0, 0, 0, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    if (svc == SVC_MEMFD)
+        return memfd_rpc(MEMFD_REF, (uint64_t) id, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    return -1;
 }
 
 int64_t k_kobj_unref(int64_t svc, int64_t id)
 {
-    kobj_lock_acquire();
-    int32_t *refs = kobj_refs((int32_t) svc, id);
-    int64_t ret = -1;
+    ipc_msg_t rep;
 
-    if (refs != NULL) {
-        ret = 0;
-        if (--(*refs) <= 0)
-            kobj_free_slot((int32_t) svc, id);
+    if (svc == SVC_EVENT)
+        return event_rpc(EVENT_CLOSE, (uint64_t) id, 0, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    if (svc == SVC_SIGNALFD)
+        return signalfd_rpc(SIGNALFD_CLOSE, (uint64_t) id, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    if (svc == SVC_EPOLL) {
+        epoll_bump_generation();
+        return epoll_rpc(EPOLL_CLOSE, (uint64_t) id, 0, 0, 0, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
     }
-    kobj_lock_release();
-    return ret;
+    if (svc == SVC_MEMFD)
+        return memfd_rpc(MEMFD_CLOSE, (uint64_t) id, 0, &rep)
+            && (int64_t) rep.words[0] == 0 ? 0 : -1;
+    return -1;
 }
 
 static int64_t eventfd_read(int64_t id, void *buf, uint64_t count);
 static int64_t eventfd_write(int64_t id, const void *buf, uint64_t count);
+int64_t k_eventfd2(uint32_t initval, int32_t flags);
 
 static bool debug_info = false;
 
@@ -619,18 +587,19 @@ uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
 
     /* A memfd maps the shared page set itself, not a private copy of a file. */
     if (!anonymous && fsvc == SVC_MEMFD) {
-        memfd_obj_t *mf = memfd_get(fsfd);
+        kernel_object_t *obj = memfd_get_obj(fsfd, NULL);
 
-        if (mf == NULL || mf->mo == NULL) {
+        if (obj == NULL) {
             cpu_set_errno(EINVAL);
             goto err_exit;
         }
-
-        uint64_t osize = memobj_size(mf->mo);
+        memobj_t *mo = (memobj_t *) obj->impl;
+        uint64_t osize = memobj_size(mo);
         uint64_t mnp = NUM_PAGES(osize);
         uint64_t mptr = (uint64_t) hint;
 
         if ((flags & MAP_FIXED) && mptr < PAGE_SIZE) {
+            object_unref(obj);
             cpu_set_errno(EINVAL);
             goto err_exit;
         }
@@ -643,14 +612,16 @@ uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
             as->anon_next += mnp * PAGE_SIZE;
         }
 
-        if (memobj_map(mf->mo, as, mptr, (uint32_t) prot) != 0) {
+        if (memobj_map(mo, as, mptr, (uint32_t) prot) != 0) {
+            object_unref(obj);
             cpu_set_errno(EINVAL);
             goto err_exit;
         }
         /* The VMA records the first page. A fork copies a private mapping, not
          * this shared one, so a child that needs sharing maps the fd again. */
         (void) vma_add(&t->addrspace->vmas, mptr, mptr + mnp * PAGE_SIZE,
-                       memobj_page(mf->mo, 0), VMM_FLAGS_USERMODE);
+                       memobj_page(mo, 0), VMM_FLAGS_USERMODE);
+        object_unref(obj);
         return mptr;
     }
 
@@ -1537,8 +1508,7 @@ int64_t k_close(int64_t fd)
     int64_t sfd = 0;
 
     if (process_fd_get((int32_t) fd, &kind, &svc, &sfd, NULL, NULL) == 0
-        && (svc == SVC_EVENT || svc == SVC_EPOLL || svc == SVC_SIGNALFD
-            || svc == SVC_MEMFD)) {
+        && svc == SVC_MEMFD) {
         process_fd_close((int32_t) fd, NULL, NULL, NULL);
         k_kobj_unref(svc, sfd);
         return 0;
@@ -1697,6 +1667,12 @@ static uint16_t tty_win_rows = 25;
 static uint16_t tty_win_cols = 80;
 static pid_t tty_pgrp;
 
+void tty_pgrp_forget(uint64_t pid)
+{
+    if (tty_pgrp == pid)
+        tty_pgrp = 0;
+}
+
 /* Bash duplicates stderr to a high descriptor. Accept every descriptor backed
  * by the tty server, not only fds 0..2. */
 static bool tty_fd(int64_t fd)
@@ -1782,13 +1758,13 @@ int64_t k_ioctl(int64_t fd, int64_t request, int64_t arg)
     }
 
     if (request == TIOCGPGRP_K) {
+        process_t *t = sched_get_current_process();
         pid_t pgrp = tty_pgrp;
 
-        if (pgrp == 0) {
-            process_t *t = sched_get_current_process();
-
+        /* Process groups are not tracked. A foreground id left by a dead
+         * shell must not make the next shell think it is in the background. */
+        if (pgrp == 0 || process_lookup(pgrp) == NULL)
             pgrp = (t != NULL) ? t->pid : 0;
-        }
         if (!tty_fd(fd) || arg == 0
             || copy_to_user((void *) arg, &pgrp, sizeof(pgrp)) != 0) {
             cpu_set_errno(ENOTTY);
@@ -1925,31 +1901,50 @@ int64_t k_fstat(int64_t fd, int64_t statbuf)
             st.st_nlink = 1;
             st.st_size = size;
         } else if (desc->svc == SVC_EXT) {
-            ext2_meta_t m;
+            if (!vfs_synth_stat(desc->server_fd, &st)) {
+                ext2_meta_t m;
 
-            if (ext2_fstat_fd(desc->server_fd, &m) < 0) {
-                cpu_set_errno(ENOENT);
-                return -1;
+                if (ext2_fstat_fd(desc->server_fd, &m) < 0) {
+                    cpu_set_errno(ENOENT);
+                    return -1;
+                }
+                st.st_dev = 2;
+                st.st_ino = (ino_t) m.ino;
+                st.st_mode = (uint16_t) m.mode;
+                st.st_nlink = m.nlink;
+                st.st_uid = m.uid;
+                st.st_gid = m.gid;
+                st.st_size = (off_t) m.size;
+                st.st_blksize = 512;
+                st.st_blocks = (blkcnt_t) m.blocks;
+                st.st_mtim.tv_sec = m.mtime;
             }
-            st.st_dev = 2;
-            st.st_ino = (ino_t) m.ino;
-            st.st_mode = (uint16_t) m.mode;
-            st.st_nlink = m.nlink;
-            st.st_uid = m.uid;
-            st.st_gid = m.gid;
-            st.st_size = (off_t) m.size;
-            st.st_blksize = 512;
-            st.st_blocks = (blkcnt_t) m.blocks;
-            st.st_mtim.tv_sec = m.mtime;
         } else if (desc->svc == SVC_NET) {
             st.st_mode = S_IFSOCK | 0600;
             st.st_nlink = 1;
-        } else if (desc->svc == SVC_MEMFD) {
-            memfd_obj_t *mf = memfd_get(desc->server_fd);
-
+        } else if (desc->svc == SVC_EVENT) {
             st.st_mode = S_IFREG | 0600;
             st.st_nlink = 1;
-            st.st_size = (off_t) (mf != NULL ? mf->size : 0);
+            st.st_size = 0;
+        } else if (desc->svc == SVC_SIGNALFD) {
+            st.st_mode = S_IFREG | 0600;
+            st.st_nlink = 1;
+            st.st_size = 0;
+        } else if (desc->svc == SVC_EPOLL) {
+            st.st_mode = S_IFREG | 0600;
+            st.st_nlink = 1;
+            st.st_size = 0;
+        } else if (desc->svc == SVC_MEMFD) {
+            ipc_msg_t mrep;
+
+            if (!memfd_rpc(MEMFD_SIZE, (uint64_t) desc->server_fd, 0,
+                           &mrep) || (int64_t) mrep.words[0] < 0) {
+                cpu_set_errno(ENOENT);
+                return -1;
+            }
+            st.st_mode = S_IFREG | 0600;
+            st.st_nlink = 1;
+            st.st_size = (off_t) mrep.words[1];
         } else if (vfs_server_fstat(desc->server_fd, &st) < 0) {
             cpu_set_errno(ENOENT);
             return -1;
@@ -2492,60 +2487,16 @@ int64_t k_truncate(char *path, int64_t len)
 
 static int64_t memfd_truncate(int64_t id, uint64_t len)
 {
-    memfd_obj_t *mf = memfd_get(id);
+    ipc_msg_t rep;
 
-    if (mf == NULL) {
-        cpu_set_errno(EBADF);
+    if (!memfd_rpc(MEMFD_TRUNCATE, (uint64_t) id, len, &rep)) {
+        cpu_set_errno(EIO);
         return -1;
     }
-
-    len = (len + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
-
-    if (len == 0) {
-        if (mf->mo != NULL) {
-            memobj_unref(mf->mo);
-            mf->mo = NULL;
-        }
-        mf->size = 0;
-        cpu_set_errno(0);
-        return 0;
-    }
-
-    if (mf->mo != NULL && memobj_size(mf->mo) == len) {
-        mf->size = len;
-        cpu_set_errno(0);
-        return 0;
-    }
-
-    memobj_t *nw = memobj_create(len);
-
-    if (nw == NULL) {
-        cpu_set_errno(ENOMEM);
+    if ((int64_t) rep.words[0] < 0) {
+        cpu_set_errno((int32_t) (-(int64_t) rep.words[0]));
         return -1;
     }
-
-    if (mf->mo != NULL) {
-        uint64_t old = memobj_size(mf->mo);
-        uint64_t n = old < len ? old : len;
-        uint8_t *tmp = kmalloc(PAGE_SIZE);
-
-        if (tmp == NULL) {
-            memobj_unref(nw);
-            cpu_set_errno(ENOMEM);
-            return -1;
-        }
-        for (uint64_t off = 0; off < n; off += PAGE_SIZE) {
-            uint64_t chunk = (n - off < PAGE_SIZE) ? n - off : PAGE_SIZE;
-
-            memobj_copy_out(mf->mo, tmp, chunk, off);
-            memobj_copy_in(nw, tmp, chunk, off);
-        }
-        kmfree(tmp);
-        memobj_unref(mf->mo);
-    }
-
-    mf->mo = nw;
-    mf->size = len;
     cpu_set_errno(0);
     return 0;
 }
@@ -2606,28 +2557,6 @@ int64_t k_klog(char *ubuf, uint64_t len)
 #define POLLIN      0x001
 #define POLLOUT     0x004
 #define POLLNVAL    0x020
-
-static signalfd_obj_t *signalfd_get(int64_t id)
-{
-    if (id < 1 || id > SIGNALFD_MAX)
-        return NULL;
-
-    return &signal_fds[id - 1];
-}
-
-static eventfd_obj_t *eventfd_get(int64_t id)
-{
-    if (id < 1 || id > EVENTFD_MAX || !eventfds[id - 1].used)
-        return NULL;
-    return &eventfds[id - 1];
-}
-
-static epoll_obj_t *epoll_get(int64_t id)
-{
-    if (id < 1 || id > EPOLL_MAX || !epolls[id - 1].used)
-        return NULL;
-    return &epolls[id - 1];
-}
 
 static bool fd_is_valid(int32_t fd)
 {
@@ -2715,33 +2644,30 @@ static int16_t fd_poll_revents(int32_t fd, int16_t events, bool *want_tty)
     }
 
     if (svc == SVC_EVENT) {
-        eventfd_obj_t *e = eventfd_get(sfd);
-        uint64_t c;
+        ipc_msg_t rep;
 
-        if (e == NULL)
+        if (!event_rpc(EVENT_POLL, (uint64_t) sfd,
+                       (uint64_t) (uint16_t) events, 0, &rep))
+            return 0;
+        if ((int64_t) rep.words[0] < 0)
             return POLLNVAL;
-
-        kobj_lock_acquire();
-        c = e->counter;
-        kobj_lock_release();
-
-        if ((events & POLLIN) && c > 0)
-            rev |= POLLIN;
-        if ((events & POLLOUT) && c != ~0ULL)
-            rev |= POLLOUT;
-        return rev;
+        return (int16_t) rep.words[1];
     }
 
     if (svc == SVC_SIGNALFD) {
-        signalfd_obj_t *sf = signalfd_get(sfd);
+        ipc_msg_t rep;
         process_t *cur = sched_get_current_process();
 
-        if (sf == NULL || cur == NULL)
+        if (cur == NULL
+            || !signalfd_rpc(SIGNALFD_GET_MASK, (uint64_t) sfd, 0, &rep)
+            || (int64_t) rep.words[0] < 0)
             return POLLNVAL;
+
+        uint64_t mask = rep.words[1];
 
         if (events & POLLIN) {
             spinlock_acquire(&cur->signals.lock);
-            uint64_t ready = cur->signals.pending.sig & sf->mask
+            uint64_t ready = cur->signals.pending.sig & mask
                 & cur->signals.mask.sig;
             spinlock_release(&cur->signals.lock);
             if (ready)
@@ -2807,14 +2733,10 @@ static void poll_register_one(int32_t fd, void *key, int32_t events)
     } else if (svc == SVC_NET) {
         net_poll_register(fd, key, events);
     } else if (svc == SVC_EVENT) {
-        kobj_lock_acquire();
-        eventfd_obj_t *e = eventfd_get(sfd);
+        ipc_msg_t rep;
 
-        if (e != NULL) {
-            e->wait_key = key;
-            e->wait_events = events;
-        }
-        kobj_lock_release();
+        (void) event_rpc(EVENT_POLL_WAIT, (uint64_t) sfd,
+                         (uint64_t) key, (uint64_t) events, &rep);
     }
 }
 
@@ -2835,6 +2757,14 @@ static void poll_register(void *fds, uint64_t nfds, void *key)
     }
 }
 
+static bool syscall_signal_pending(void)
+{
+    process_t *t = sched_get_current_process();
+
+    return t != NULL
+        && __atomic_load_n(&t->signals.pending.sig, __ATOMIC_RELAXED) != 0;
+}
+
 int64_t k_poll(void *fds, uint64_t nfds, int32_t timeout)
 {
     int64_t start_ms = (int64_t) (hpet_get_nanos() / 1000000);
@@ -2850,6 +2780,10 @@ int64_t k_poll(void *fds, uint64_t nfds, int32_t timeout)
 
     for (;;) {
         bool want_tty = false;
+        if (syscall_signal_pending()) {
+            cpu_set_errno(EINTR);
+            return -1;
+        }
         int32_t ready = poll_check(fds, nfds, &want_tty);
 
         if (ready < 0) {
@@ -2934,6 +2868,10 @@ static int64_t select_common(int32_t nfds, uint8_t * rfds, uint8_t * wfds,
         int32_t ready = 0;
         bool want_tty = false;
 
+        if (syscall_signal_pending()) {
+            cpu_set_errno(EINTR);
+            return -1;
+        }
         memset(out, 0, sizeof(out));
 
         for (int32_t fd = 0; fd < nfds; fd++) {
@@ -3475,8 +3413,10 @@ static int32_t exec_via_server(process_t * t, const char *kpath,
 
     uint8_t *elf = NULL;
     uint64_t elf_len = 0;
+    void *elf_tok = NULL;
 
-    if (vfs_load_file(kpath, &elf, &elf_len) != 0 || elf == NULL) {
+    if (vfs_load_file_ref(kpath, &elf, &elf_len, &elf_tok) != 0
+        || elf == NULL) {
         kloge("k_execve: cannot read \"%s\"\n", kpath);
         return -1;
     }
@@ -3500,7 +3440,7 @@ static int32_t exec_via_server(process_t * t, const char *kpath,
     uint8_t *buf = kmalloc(total);
 
     if (buf == NULL) {
-        kmfree_pages(elf, __func__, __LINE__);
+        vfs_file_release(elf_tok, elf);
         return -1;
     }
 
@@ -3535,7 +3475,7 @@ static int32_t exec_via_server(process_t * t, const char *kpath,
         p += n;
     }
     memcpy(buf + off_elf, elf, elf_len);
-    kmfree_pages(elf, __func__, __LINE__);
+    vfs_file_release(elf_tok, elf);
 
     handle_t bh = 0;
 
@@ -3606,6 +3546,12 @@ int64_t k_execve(const char *path, const char *argv[], const char *envp[])
         int32_t r = sched_execve_inplace(kpath, kargv_p, kenvp_p, cwd);
 
         if (r == 0) {
+            const char *base = kpath;
+            for (const char *p = kpath; *p != '\0'; p++)
+                if (*p == '/')
+                    base = p + 1;
+            strncpy(t->name, base, sizeof(t->name) - 1);
+            t->name[sizeof(t->name) - 1] = '\0';
             process_fd_close_cloexec();
             klogi("k_execve: inplace \"%s\" in process %ld\n", kpath, t->pid);
             free_exec_argv(kargv);
@@ -3827,31 +3773,21 @@ static int64_t k_signalfd4(int64_t fd, const void *umask, uint64_t sizemask,
     }
 
     if (fd == -1) {
-        int32_t slot = -1;
+        ipc_msg_t rep;
 
-        kobj_lock_acquire();
-        for (int32_t i = 0; i < SIGNALFD_MAX; i++) {
-            if (!signal_fds[i].used) {
-                signal_fds[i].used = true;
-                signal_fds[i].refs = 1;
-                signal_fds[i].mask = mask;
-                slot = i;
-                break;
-            }
-        }
-        kobj_lock_release();
-
-        if (slot < 0) {
+        if (!signalfd_rpc(SIGNALFD_CREATE, mask, 0, &rep)
+            || (int64_t) rep.words[0] < 0) {
             cpu_set_errno(EMFILE);
             return -1;
         }
 
-        int64_t nfd = kobj_register(SVC_SIGNALFD, slot + 1);
+        int64_t id = (int64_t) rep.words[1];
+        int64_t nfd = kobj_register(SVC_SIGNALFD, id);
 
         if (nfd < 0) {
-            kobj_lock_acquire();
-            signal_fds[slot].used = false;
-            kobj_lock_release();
+            ipc_msg_t crep;
+
+            (void) signalfd_rpc(SIGNALFD_CLOSE, (uint64_t) id, 0, &crep);
             cpu_set_errno(EMFILE);
             return -1;
         }
@@ -3867,35 +3803,46 @@ static int64_t k_signalfd4(int64_t fd, const void *umask, uint64_t sizemask,
         return -1;
     }
 
-    signalfd_obj_t *sf = signalfd_get(sfd);
+    ipc_msg_t rep;
 
-    if (sf == NULL) {
+    if (!signalfd_rpc(SIGNALFD_SET_MASK, (uint64_t) sfd, mask, &rep)
+        || (int64_t) rep.words[0] < 0) {
         cpu_set_errno(EBADF);
         return -1;
     }
-
-    sf->mask = mask;
     return fd;
 }
 
 static int64_t signalfd_read(int64_t id, void *buf, uint64_t count)
 {
     process_t *t = sched_get_current_process();
-    signalfd_obj_t *sf = signalfd_get(id);
 
     if (count < sizeof(signalfd_siginfo_t) || buf == NULL) {
         cpu_set_errno(EINVAL);
         return -1;
     }
 
-    if (sf == NULL || t == NULL) {
+    if (t == NULL) {
         cpu_set_errno(EINVAL);
         return -1;
     }
 
+    ipc_msg_t rep;
+
+    if (!signalfd_rpc(SIGNALFD_GET_MASK, (uint64_t) id, 0, &rep)) {
+        cpu_set_errno(EINVAL);
+        return -1;
+    }
+    if ((int64_t) rep.words[0] < 0) {
+        cpu_set_errno(EBADF);
+        return -1;
+    }
+
+    uint64_t mask = rep.words[1];
+
     spinlock_acquire(&t->signals.lock);
 
-    uint64_t ready = t->signals.pending.sig & sf->mask & t->signals.mask.sig;
+    uint64_t ready = t->signals.pending.sig & mask & t->signals.mask.sig;
 
     if (ready == 0) {
         spinlock_release(&t->signals.lock);
@@ -3988,36 +3935,61 @@ bool signalfd_selftest(void)
     return ok;
 }
 
-int64_t k_eventfd2(uint32_t initval, int32_t flags)
+bool eventfd_selftest(void)
 {
-    int32_t slot = -1;
+    bool ok = true;
+    uint64_t v = 5, rv = 0;
+    int64_t fd = -1;
 
-    cpu_set_errno(0);
+    if (router_lookup(SVC_EVENT) == NULL)
+        ok = false;
+    else {
+        fd = k_eventfd2(0, EFD_NONBLOCK);
+        if (fd < 0) {
+            ok = false;
+        } else {
+            int32_t kind = 0, svc = 0;
+            int64_t sfd = 0;
 
-    kobj_lock_acquire();
-    for (int32_t i = 0; i < EVENTFD_MAX; i++) {
-        if (!eventfds[i].used) {
-            eventfds[i].used = true;
-            eventfds[i].refs = 1;
-            eventfds[i].counter = initval;
-            eventfds[i].semaphore = (flags & EFD_SEMAPHORE) != 0;
-            slot = i;
-            break;
+            if (process_fd_get((int32_t) fd, &kind, &svc, &sfd,
+                               NULL, NULL) != 0 || svc != SVC_EVENT)
+                ok = false;
+            if (eventfd_write(sfd, &v, sizeof(v)) != (int64_t) sizeof(v))
+                ok = false;
+            struct pollfd_k pfd = {.fd = (int32_t) fd, .events = POLLIN };
+
+            if (k_poll(&pfd, 1, 0) != 1 || !(pfd.revents & POLLIN))
+                ok = false;
+            if (eventfd_read(sfd, &rv, sizeof(rv)) != (int64_t) sizeof(rv)
+                || rv != v)
+                ok = false;
+            k_close(fd);
         }
     }
-    kobj_lock_release();
 
-    if (slot < 0) {
+    klogi("MK: event %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int64_t k_eventfd2(uint32_t initval, int32_t flags)
+{
+    ipc_msg_t rep;
+
+    cpu_set_errno(0);
+    if (!event_rpc(EVENT_CREATE, initval,
+                   (flags & EFD_SEMAPHORE) != 0, 0, &rep)
+        || (int64_t) rep.words[0] < 0) {
         cpu_set_errno(EMFILE);
         return -1;
     }
 
-    int64_t fd = kobj_register(SVC_EVENT, slot + 1);
+    int64_t id = (int64_t) rep.words[1];
+    int64_t fd = kobj_register(SVC_EVENT, id);
 
     if (fd < 0) {
-        kobj_lock_acquire();
-        eventfds[slot].used = false;
-        kobj_lock_release();
+        ipc_msg_t crep;
+
+        (void) event_rpc(EVENT_CLOSE, (uint64_t) id, 0, 0, &crep);
         cpu_set_errno(EMFILE);
         return -1;
     }
@@ -4026,36 +3998,24 @@ int64_t k_eventfd2(uint32_t initval, int32_t flags)
 
 int64_t k_memfd_create(const char *name, uint64_t flags)
 {
-    int32_t slot = -1;
+    ipc_msg_t rep;
 
     (void) name;
     (void) flags;
     cpu_set_errno(0);
-
-    kobj_lock_acquire();
-    for (int32_t i = 0; i < MEMFD_MAX; i++) {
-        if (!memfds[i].used) {
-            memfds[i].used = true;
-            memfds[i].refs = 1;
-            memfds[i].mo = NULL;
-            memfds[i].size = 0;
-            slot = i;
-            break;
-        }
-    }
-    kobj_lock_release();
-
-    if (slot < 0) {
+    if (!memfd_rpc(MEMFD_CREATE, 0, 0, &rep)
+        || (int64_t) rep.words[0] < 0) {
         cpu_set_errno(EMFILE);
         return -1;
     }
 
-    int64_t fd = kobj_register(SVC_MEMFD, slot + 1);
+    int64_t id = (int64_t) rep.words[1];
+    int64_t fd = kobj_register(SVC_MEMFD, id);
 
     if (fd < 0) {
-        kobj_lock_acquire();
-        memfds[slot].used = false;
-        kobj_lock_release();
+        ipc_msg_t crep;
+
+        (void) memfd_rpc(MEMFD_CLOSE, (uint64_t) id, 0, &crep);
         cpu_set_errno(EMFILE);
         return -1;
     }
@@ -4064,41 +4024,22 @@ int64_t k_memfd_create(const char *name, uint64_t flags)
 
 static int64_t eventfd_read(int64_t id, void *buf, uint64_t count)
 {
-    eventfd_obj_t *e = eventfd_get(id);
+    ipc_msg_t rep;
+    uint64_t v;
 
     if (count < sizeof(uint64_t) || buf == NULL) {
         cpu_set_errno(EINVAL);
         return -1;
     }
-    if (e == NULL) {
-        cpu_set_errno(EINVAL);
+    if (!event_rpc(EVENT_READ, (uint64_t) id, 0, 0, &rep)) {
+        cpu_set_errno(EIO);
         return -1;
     }
-
-    uint64_t v;
-
-    kobj_lock_acquire();
-    if (e->counter == 0) {
-        kobj_lock_release();
-        cpu_set_errno(EAGAIN);
+    if ((int64_t) rep.words[0] < 0) {
+        cpu_set_errno((int32_t) (-(int64_t) rep.words[0]));
         return -1;
     }
-    if (e->semaphore) {
-        v = 1;
-        e->counter--;
-    } else {
-        v = e->counter;
-        e->counter = 0;
-    }
-    void *wk = e->wait_key;
-    int32_t wev = e->wait_events;
-
-    kobj_lock_release();
-
-    /* A drain makes the eventfd writable and a writer may be waiting. */
-    if (wk != NULL && (wev & POLLOUT))
-        sched_wake_key(wk);
-
+    v = rep.words[1];
     if (copy_to_user(buf, &v, sizeof(v)) != 0) {
         cpu_set_errno(EFAULT);
         return -1;
@@ -4108,14 +4049,10 @@ static int64_t eventfd_read(int64_t id, void *buf, uint64_t count)
 
 static int64_t eventfd_write(int64_t id, const void *buf, uint64_t count)
 {
-    eventfd_obj_t *e = eventfd_get(id);
+    ipc_msg_t rep;
     uint64_t v;
 
     if (count < sizeof(uint64_t) || buf == NULL) {
-        cpu_set_errno(EINVAL);
-        return -1;
-    }
-    if (e == NULL) {
         cpu_set_errno(EINVAL);
         return -1;
     }
@@ -4127,56 +4064,37 @@ static int64_t eventfd_write(int64_t id, const void *buf, uint64_t count)
         cpu_set_errno(EINVAL);
         return -1;
     }
-
-    kobj_lock_acquire();
-    if (e->counter > (~0ULL - 1) - v) {
-        kobj_lock_release();
-        cpu_set_errno(EAGAIN);
+    if (!event_rpc(EVENT_WRITE, (uint64_t) id, v, 0, &rep)) {
+        cpu_set_errno(EIO);
         return -1;
     }
-    e->counter += v;
-    void *wk = e->wait_key;
-    int32_t wev = e->wait_events;
-
-    kobj_lock_release();
-
-    /* A write makes the eventfd readable. */
-    if (wk != NULL && (wev & POLLIN))
-        sched_wake_key(wk);
-
+    if ((int64_t) rep.words[0] < 0) {
+        cpu_set_errno((int32_t) (-(int64_t) rep.words[0]));
+        return -1;
+    }
     return (int64_t) sizeof(v);
 }
 
 int64_t k_epoll_create1(int32_t flags)
 {
-    int32_t slot = -1;
+    ipc_msg_t rep;
 
-    (void) flags;
     cpu_set_errno(0);
-
-    kobj_lock_acquire();
-    for (int32_t i = 0; i < EPOLL_MAX; i++) {
-        if (!epolls[i].used) {
-            memset(&epolls[i], 0, sizeof(epolls[i]));
-            epolls[i].used = true;
-            epolls[i].refs = 1;
-            slot = i;
-            break;
-        }
-    }
-    kobj_lock_release();
-
-    if (slot < 0) {
+    if (!epoll_rpc(EPOLL_CREATE, (uint64_t) (uint32_t) flags, 0, 0, 0, 0,
+                   &rep) || (int64_t) rep.words[0] < 0) {
         cpu_set_errno(EMFILE);
         return -1;
     }
 
-    int64_t fd = kobj_register(SVC_EPOLL, slot + 1);
+    int64_t id = (int64_t) rep.words[1];
+
+    epoll_bump_generation();
+    int64_t fd = kobj_register(SVC_EPOLL, id);
 
     if (fd < 0) {
-        kobj_lock_acquire();
-        epolls[slot].used = false;
-        kobj_lock_release();
+        ipc_msg_t crep;
+
+        (void) epoll_rpc(EPOLL_CLOSE, (uint64_t) id, 0, 0, 0, 0, &crep);
         cpu_set_errno(EMFILE);
         return -1;
     }
@@ -4192,13 +4110,6 @@ int64_t k_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, void *uevent)
 
     if (process_fd_get(epfd, &kind, &svc, &sid, NULL, NULL) != 0
         || svc != SVC_EPOLL) {
-        cpu_set_errno(EBADF);
-        return -1;
-    }
-
-    epoll_obj_t *eo = epoll_get(sid);
-
-    if (eo == NULL) {
         cpu_set_errno(EBADF);
         return -1;
     }
@@ -4220,44 +4131,52 @@ int64_t k_epoll_ctl(int32_t epfd, int32_t op, int32_t fd, void *uevent)
         data = ev.data;
     }
 
-    if (op == 1) {              /* EPOLL_CTL_ADD */
-        int32_t slot = -1;
+    ipc_msg_t rep;
 
-        for (int32_t i = 0; i < EPOLL_FD_MAX; i++) {
-            if (eo->items[i].fd == 0) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0) {
-            cpu_set_errno(ENOMEM);
-            return -1;
-        }
-        eo->items[slot].fd = fd + 1;
-        eo->items[slot].events = events;
-        eo->items[slot].data = data;
-        eo->count++;
-        return 0;
+    epoll_bump_generation();
+    if (!epoll_rpc(EPOLL_CTL, (uint64_t) sid, (uint64_t) (int32_t) op,
+                   (uint64_t) (int32_t) fd, events, data, &rep)) {
+        cpu_set_errno(EIO);
+        return -1;
     }
-
-    for (int32_t i = 0; i < EPOLL_FD_MAX; i++) {
-        if (eo->items[i].fd == fd + 1) {
-            if (op == 3) {      /* EPOLL_CTL_MOD */
-                eo->items[i].events = events;
-                eo->items[i].data = data;
-            } else if (op == 2) {       /* EPOLL_CTL_DEL */
-                eo->items[i].fd = 0;
-                eo->count--;
-            } else {
-                cpu_set_errno(EINVAL);
-                return -1;
-            }
-            return 0;
-        }
+    if ((int64_t) rep.words[0] < 0) {
+        cpu_set_errno((int32_t) (-(int64_t) rep.words[0]));
+        return -1;
     }
+    return 0;
+}
 
-    cpu_set_errno(ENOENT);
-    return -1;
+/* Fetch the watched descriptor list from the epoll server into a local copy.
+ * The buffer is a memory object the router moves to the server in xfer[1]. */
+static int32_t epoll_fetch_items(int64_t sid, uint8_t * out, int32_t cap)
+{
+    handle_t mh;
+    memobj_t *mo = memobj_alloc_handle(EPOLL_ITEM_MAX * EPOLL_ITEM_SIZE, &mh);
+
+    if (mo == NULL)
+        return -1;
+
+    ipc_msg_t req;
+    ipc_msg_t rep;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = EPOLL_LIST;
+    req.words[0] = (uint64_t) sid;
+    req.xfer[0] = mh;
+    req.xfer_count = 1;
+
+    int32_t count = -1;
+
+    if (router_forward(SVC_EPOLL, &req, &rep)
+        && (int64_t) rep.words[0] >= 0) {
+        count = (int32_t) rep.words[1];
+        if (count > cap)
+            count = cap;
+        if (count > 0)
+            memobj_copy_out(mo, out, (uint64_t) count * EPOLL_ITEM_SIZE, 0);
+    }
+    memobj_unref(mo);
+    return count;
 }
 
 int64_t k_epoll_wait(int32_t epfd, void *uevents, int32_t maxevents,
@@ -4278,93 +4197,106 @@ int64_t k_epoll_wait(int32_t epfd, void *uevents, int32_t maxevents,
         return -1;
     }
 
-    epoll_obj_t *eo = epoll_get(sid);
-
-    if (eo == NULL) {
-        cpu_set_errno(EBADF);
-        return -1;
-    }
-
-    int64_t start = (int64_t) (hpet_get_nanos() / 1000000);
+    process_t *t = sched_get_current_process();
+    uint8_t local[EPOLL_ITEM_MAX * EPOLL_ITEM_SIZE];
+    uint8_t *raw = (t != NULL) ? t->epoll_cache : local;
+    int32_t nitems = -1;
 
     for (;;) {
-        int32_t ready = 0;
-
-        for (int32_t i = 0; i < EPOLL_FD_MAX && ready < maxevents; i++) {
-            if (eo->items[i].fd == 0)
-                continue;
-
-            int16_t rev =
-                fd_poll_revents(eo->items[i].fd - 1,
-                                (int16_t) eo->items[i].events, NULL);
-
-            if (rev) {
-                struct {
-                    uint32_t events;
-                    uint64_t data;
-                } __attribute__((packed)) ev;
-
-                ev.events = (uint32_t) rev;
-                ev.data = eo->items[i].data;
-                if (copy_to_user((uint8_t *) uevents
-                                 + (uint64_t) ready * sizeof(ev), &ev,
-                                 sizeof(ev)) != 0) {
-                    cpu_set_errno(EFAULT);
-                    return -1;
-                }
-                ready++;
+        if (t == NULL || t->epoll_cache_sid != sid
+            || t->epoll_cache_gen != epoll_generation) {
+            nitems = epoll_fetch_items(sid, raw, EPOLL_ITEM_MAX);
+            if (nitems < 0) {
+                cpu_set_errno(EBADF);
+                return -1;
             }
+            if (t != NULL) {
+                t->epoll_cache_sid = sid;
+                t->epoll_cache_gen = epoll_generation;
+                t->epoll_cache_n = nitems;
+            }
+        } else {
+            nitems = t->epoll_cache_n;
         }
 
-        if (ready > 0)
-            return ready;
-        if (timeout == 0)
-            return 0;
+        int64_t start = (int64_t) (hpet_get_nanos() / 1000000);
 
-        int64_t elapsed = (int64_t) (hpet_get_nanos() / 1000000) - start;
+        for (;;) {
+            int32_t ready = 0;
 
-        if (timeout > 0 && elapsed >= timeout)
-            return 0;
-        int64_t rem = timeout > 0 ? timeout - elapsed : -1;
+            if (syscall_signal_pending()) {
+                cpu_set_errno(EINTR);
+                return -1;
+            }
+            for (int32_t i = 0; i < nitems && ready < maxevents; i++) {
+                uint8_t *e = raw + (uint64_t) i * EPOLL_ITEM_SIZE;
+                int32_t ifd;
+                uint32_t iev;
+                uint64_t idata;
 
-        process_t *t = sched_get_current_process();
-        void *key = t != NULL ? (void *) &t->poll_key : NULL;
+                memcpy(&ifd, e, 4);
+                memcpy(&iev, e + 4, 4);
+                memcpy(&idata, e + 8, 8);
+                int16_t rev = fd_poll_revents(ifd, (int16_t) iev, NULL);
 
-        if (key == NULL) {
-            sched_sleep(rem < 0 ? 1000 : rem);
-            continue;
+                if (rev) {
+                    struct {
+                        uint32_t events;
+                        uint64_t data;
+                    } __attribute__((packed)) ev;
+
+                    ev.events = (uint32_t) rev;
+                    ev.data = idata;
+                    if (copy_to_user((uint8_t *) uevents
+                                     + (uint64_t) ready * sizeof(ev), &ev,
+                                     sizeof(ev)) != 0) {
+                        cpu_set_errno(EFAULT);
+                        return -1;
+                    }
+                    ready++;
+                }
+            }
+
+            if (ready > 0)
+                return ready;
+            if (timeout == 0)
+                return 0;
+
+            int64_t elapsed = (int64_t) (hpet_get_nanos() / 1000000) - start;
+
+            if (timeout > 0 && elapsed >= timeout)
+                return 0;
+            int64_t rem = timeout > 0 ? timeout - elapsed : -1;
+
+            void *key = t != NULL ? (void *) &t->poll_key : NULL;
+
+            if (key == NULL) {
+                sched_sleep(rem < 0 ? 1000 : rem);
+                break;
+            }
+
+            for (int32_t i = 0; i < nitems; i++) {
+                uint8_t *e = raw + (uint64_t) i * EPOLL_ITEM_SIZE;
+                int32_t ifd;
+                uint32_t iev;
+
+                memcpy(&ifd, e, 4);
+                memcpy(&iev, e + 4, 4);
+                poll_register_one(ifd, key, (int32_t) iev);
+            }
+
+            sched_wait_key_begin(key);
+            if (rem < 0)
+                sched_wait_key_commit_infinite();
+            else
+                sched_wait_key_commit(rem);
+
+            if (t != NULL && t->epoll_cache_gen == epoll_generation)
+                continue;
+            break;
         }
-
-        /* Register before arming: registration blocks on IPC, whose reply
-         * wait reuses the process wake key. */
-        for (int32_t i = 0; i < EPOLL_FD_MAX; i++) {
-            if (eo->items[i].fd != 0)
-                poll_register_one(eo->items[i].fd - 1, key,
-                                  (int32_t) eo->items[i].events);
-        }
-
-        /* Re-check after registering; data that arrived in the window is
-         * caught here instead of being missed until the timeout. */
-        bool any = false;
-
-        for (int32_t i = 0; i < EPOLL_FD_MAX; i++) {
-            if (eo->items[i].fd != 0
-                && fd_poll_revents(eo->items[i].fd - 1,
-                                   (int16_t) eo->items[i].events, NULL))
-                any = true;
-        }
-        if (any)
-            continue;
-
-        sched_wait_key_begin(key);
-        if (rem < 0)
-            sched_wait_key_commit_infinite();
-        else
-            sched_wait_key_commit(rem);
     }
 }
-
-
 /* Present a memfd canvas to the display. With an Intel display the request
  * would go to the GPU server; with none, blit into the firmware framebuffer. */
 static kernel_object_t *disp_win_obj;
@@ -4773,28 +4705,29 @@ int64_t k_display_present(int32_t fd, int64_t x, int64_t y, int64_t w,
         return -1;
     }
 
-    memfd_obj_t *mf = memfd_get(sfd);
+    kernel_object_t *obj = memfd_get_obj(sfd, NULL);
 
-    if (mf == NULL || mf->mo == NULL || x < 0 || y < 0 || w <= 0 || h <= 0) {
+    if (obj == NULL || x < 0 || y < 0 || w <= 0 || h <= 0) {
+        if (obj != NULL)
+            object_unref(obj);
         cpu_set_errno(EINVAL);
         return -1;
     }
+    memobj_t *mo = (memobj_t *) obj->impl;
 
     if (gpu_server_active()) {
-        gpu_srv_present(mf->mo, (int32_t) x, (int32_t) y, (int32_t) w,
+        gpu_srv_present(mo, (int32_t) x, (int32_t) y, (int32_t) w,
                         (int32_t) h);
+        object_unref(obj);
         return 0;
     }
 
     /* Store the presented window and compose background + window to the real
      * framebuffer. The console draws into fb->bg so it never covers it. */
-    kernel_object_t *o = memobj_object(mf->mo);
-
-    object_ref(o);
     if (disp_win_obj != NULL)
         object_unref(disp_win_obj);
-    disp_win_obj = o;
-    disp_win_mo = mf->mo;
+    disp_win_obj = obj;
+    disp_win_mo = mo;
     disp_x = x;
     disp_y = y;
     disp_w = w;
@@ -4807,6 +4740,94 @@ int64_t k_epoll_pwait(int32_t epfd, void *uevents, int32_t maxevents,
 {
     (void) sigmask;
     return k_epoll_wait(epfd, uevents, maxevents, timeout);
+}
+
+bool epoll_selftest(void)
+{
+    bool ok = true;
+    int64_t ep = -1, ev = -1;
+
+    if (router_lookup(SVC_EPOLL) == NULL || router_lookup(SVC_EVENT) == NULL)
+        ok = false;
+    else {
+        ep = k_epoll_create1(0);
+        ev = k_eventfd2(0, EFD_NONBLOCK);
+        if (ep < 0 || ev < 0) {
+            ok = false;
+        } else {
+            struct {
+                uint32_t events;
+                uint64_t data;
+            } __attribute__((packed)) ee, out[4];
+            int32_t kind = 0, svc = 0;
+            int64_t sfd = 0;
+            uint64_t v = 1;
+
+            memset(&ee, 0, sizeof(ee));
+            ee.events = POLLIN;
+            ee.data = 123;
+            if (k_epoll_ctl((int32_t) ep, 1, (int32_t) ev, &ee) != 0)
+                ok = false;
+            if (process_fd_get((int32_t) ev, &kind, &svc, &sfd,
+                               NULL, NULL) != 0
+                || svc != SVC_EVENT
+                || eventfd_write(sfd, &v, sizeof(v)) != (int64_t) sizeof(v))
+                ok = false;
+            memset(out, 0, sizeof(out));
+            if (k_epoll_wait((int32_t) ep, out, 4, 0) != 1
+                || !(out[0].events & POLLIN) || out[0].data != 123)
+                ok = false;
+        }
+    }
+    if (ep >= 0)
+        k_close(ep);
+    if (ev >= 0)
+        k_close(ev);
+
+    klogi("MK: epoll %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool memfd_selftest(void)
+{
+    bool ok = true;
+    int64_t fd = -1;
+
+    if (router_lookup(SVC_MEMFD) == NULL)
+        ok = false;
+    else {
+        fd = k_memfd_create("selftest", 0);
+        if (fd < 0) {
+            ok = false;
+        } else {
+            int32_t kind = 0, svc = 0;
+            int64_t sfd = 0;
+            vfs_stat_t st;
+            uint64_t sz = 0;
+
+            if (k_ftruncate(fd, 8192) != 0)
+                ok = false;
+            memset(&st, 0, sizeof(st));
+            if (k_fstat(fd, (int64_t) (uintptr_t) &st) != 0 || st.st_size != 8192)
+                ok = false;
+            if (process_fd_get((int32_t) fd, &kind, &svc, &sfd,
+                               NULL, NULL) != 0 || svc != SVC_MEMFD)
+                ok = false;
+            else {
+                kernel_object_t *obj = memfd_get_obj(sfd, &sz);
+
+                if (obj == NULL || sz != 8192
+                    || memobj_size((memobj_t *) obj->impl) != 8192)
+                    ok = false;
+                if (obj != NULL)
+                    object_unref(obj);
+            }
+        }
+    }
+    if (fd >= 0)
+        k_close(fd);
+    klogi("MK: memfd %s\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 int64_t k_resolve(const char *name, uint32_t * uip)

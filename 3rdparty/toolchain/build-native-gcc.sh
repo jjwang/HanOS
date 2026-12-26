@@ -37,8 +37,8 @@ export AR="$CROSS/x86_64-hanos-ar" RANLIB="$CROSS/x86_64-hanos-ranlib"
 export AR_FOR_TARGET="$CROSS/x86_64-hanos-ar"
 export RANLIB_FOR_TARGET="$CROSS/x86_64-hanos-ranlib"
 export CC_FOR_BUILD=gcc CXX_FOR_BUILD=g++
-export CFLAGS="-O2 -g0 -mcmodel=large -mno-red-zone -fcommon"
-export CXXFLAGS="-O2 -g0 -mcmodel=large -mno-red-zone -fcommon"
+export CFLAGS="-O2 -g0 -mcmodel=small -mno-red-zone -fcommon"
+export CXXFLAGS="-O2 -g0 -mcmodel=small -mno-red-zone -fcommon"
 "$SRC/configure" \
     --build=x86_64-pc-linux-gnu --host=x86_64-hanos --target=x86_64-hanos \
     --prefix=/usr --with-build-sysroot="$SYS" \

@@ -147,7 +147,8 @@ static void signal_default_action(process_t * t, int32_t sig)
 {
     int32_t action = signal_defaultactions[sig];
 
-    if (action == SIG_ACTION_IGN || action == SIG_ACTION_CONT)
+    if (action == SIG_ACTION_IGN || action == SIG_ACTION_CONT
+        || action == SIG_ACTION_STOP)
         return;
 
     t->exit_status = (action == SIG_ACTION_CORE) ? 128 + sig : sig;
@@ -166,7 +167,8 @@ static void signal_preempt_terminate(process_t * t, int32_t sig)
 {
     int32_t action = signal_defaultactions[sig];
 
-    if (action == SIG_ACTION_IGN || action == SIG_ACTION_CONT)
+    if (action == SIG_ACTION_IGN || action == SIG_ACTION_CONT
+        || action == SIG_ACTION_STOP)
         return;
 
     sched_preempt_exit(t, (action == SIG_ACTION_CORE) ? 128 + sig : sig);

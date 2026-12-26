@@ -1727,15 +1727,20 @@ void usb_hid_init(void)
         bool addressed = false;
         uint32_t scan_sc = mmio_rd(op_base + OP_PORTSC(port));
         bool present = (scan_sc & PORTSC_CCS) != 0;
+        uint8_t scan_speed = (uint8_t) ((scan_sc >> 10) & 0x0f);
 
         if (present)
             klogi("USB: port %u scan portsc %08x\n", (uint32_t) port, scan_sc);
 
         /* A flaky USB2/USB3 device can miss the first Address Device or the
          * first descriptor read. Reset the port and run the whole handshake
-         * again once before giving up, so an intermittent miss does not drop
-         * the device (or the boot disk) for the session. */
-        for (int attempt = 0; attempt < 3 && !addressed; attempt++) {
+         * again before giving up, so an intermittent miss does not drop the
+         * device (or the boot disk) for the session. Low-speed ports are dead
+         * endpoints on laptop controllers and their descriptor timeouts would
+         * otherwise delay boot by several seconds. */
+        int max_attempts = (scan_speed >= 2) ? 3 : 1;
+
+        for (int attempt = 0; attempt < max_attempts && !addressed; attempt++) {
             if (attempt == 2 && present) {
                 /* Last resort: a soft port reset can leave a flaky stick
                  * disconnected. Power-cycle the port like a physical re-plug

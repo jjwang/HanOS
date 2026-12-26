@@ -287,9 +287,21 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
     }
 
     if (m->tag == TTY_INJECT) {
-        key_push((uint8_t) m->words[0]);
-        if (wait_reply != 0 && read_ready())
-            flush_deferred();
+        /* Deliver the injected byte directly to a waiting reader so control
+         * actions such as Clear (Ctrl-L) take effect without a newline. */
+        if (wait_reply != 0) {
+            sys_ipc_msg_t rr;
+            int64_t reply = wait_reply;
+
+            memset(&rr, 0, sizeof(rr));
+            rr.tag = TTY_READ;
+            rr.words[0] = 0;
+            rr.words[1] = 1;
+            rr.words[2] = (uint8_t) m->words[0];
+            wait_reply = 0;
+            sys_ipc_send(reply, &rr);
+            sys_handle_close(reply);
+        }
         rep->words[0] = 0;
         return;
     }

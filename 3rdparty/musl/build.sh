@@ -43,6 +43,8 @@ cp "$OVERLAY/syscall_arch.h" "$BUILD/arch/x86_64/syscall_arch.h"
 for f in connect accept accept4 sendto recvfrom sendmsg recvmsg; do
     sed -i 's/socketcall_cp(/socketcall(/' "$BUILD/src/network/$f.c"
 done
+cp -f "$OVERLAY"/opt/*.c "$OVERLAY"/opt/hanos_simd.h "$BUILD/src/string/"
+cp -f "$OVERLAY/realpath.c" "$BUILD/src/misc/realpath.c"
 cp "$OVERLAY/__set_thread_area.s" \
    "$BUILD/src/thread/x86_64/__set_thread_area.s"
 # HanOS has no separate vfork; route it through the C fork wrapper.

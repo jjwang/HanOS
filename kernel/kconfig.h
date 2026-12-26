@@ -43,6 +43,10 @@
 #define DEFAULT_NET_SVR         "/sbin/net"
 #define DEFAULT_MISC_SVR        "/sbin/misc"
 #define DEFAULT_MM_SVR          "/sbin/mm"
+#define DEFAULT_EVENT_SVR       "/sbin/event"
+#define DEFAULT_SIGNALFD_SVR    "/sbin/signalfd"
+#define DEFAULT_EPOLL_SVR       "/sbin/epoll"
+#define DEFAULT_MEMFD_SVR       "/sbin/memfd"
 
 #define DEFAULT_TZ_SEC_SHIFT    (8 * 60 * 60)
 

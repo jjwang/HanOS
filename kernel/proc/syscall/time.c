@@ -6,8 +6,9 @@
  @details
  @verbatim
 
-  Routes clock_gettime and uname through SVC_MISC and implements nanosleep and
-  clock_nanosleep with the HPET-backed scheduler clock.
+  Routes clock_gettime and uname through SVC_MISC. Nanosleep and
+  clock_nanosleep use the scheduler clock but read absolute time through the
+  misc server when needed.
 
  @endverbatim
 
@@ -34,9 +35,8 @@
 #include <fs/vfs.h>
 #include <proc/syscall/syscall_internal.h>
 
-/* Compute a clock reading from the HPET-backed scheduler clock. This mirrors
- * the former MISC server handler, but runs in the kernel so a clock read costs
- * no IPC round-trip. */
+/* Read the HPET-backed clock directly in the kernel so a clock read is a
+ * single syscall instead of an IPC round trip to the misc server. */
 static int32_t clock_now(int64_t which, vfs_timespec_t * out)
 {
     uint64_t ns = hpet_get_nanos();
@@ -59,7 +59,7 @@ static int32_t clock_now(int64_t which, vfs_timespec_t * out)
         nsec = 0;
         break;
     default:
-        return -1;
+        return -EINVAL;
     }
 
     out->tv_sec = (int64_t) sec;
@@ -79,9 +79,10 @@ int32_t k_getclock(void *_, int64_t which, vfs_timespec_t * out)
     }
 
     vfs_timespec_t ts;
+    int32_t rc = clock_now(which, &ts);
 
-    if (clock_now(which, &ts) != 0) {
-        cpu_set_errno(EINVAL);
+    if (rc != 0) {
+        cpu_set_errno(-rc);
         return -1;
     }
 
@@ -196,8 +197,12 @@ int64_t k_clock_nanosleep(int32_t clockid, int32_t flags,
     if (flags & 1) {            /* TIMER_ABSTIME */
         vfs_timespec_t now = { 0, 0 };
         int64_t ns;
+        int32_t rc = clock_now(clockid, &now);
 
-        clock_now(clockid, &now);
+        if (rc != 0) {
+            cpu_set_errno(-rc);
+            return -1;
+        }
         ns = (kreq.tv_sec - now.tv_sec) * 1000000000LL
             + (kreq.tv_nsec - now.tv_nsec);
         if (ns <= 0)

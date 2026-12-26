@@ -839,13 +839,13 @@ static void s_frame(struct wl_client *c, struct wl_resource *r, uint32_t cb)
 
 /* Send wl_callback.done to every surface waiting on a frame and drop the
  * callbacks. The main loop calls this about once per display frame. */
-static void fire_frames(void)
+static void fire_frames(uint32_t now)
 {
     for (int i = 0; i < g_nsurf; i++) {
         struct surface *s = g_surf[i];
 
         if (s->frame_cb != NULL) {
-            wl_callback_send_done(s->frame_cb, now_ms());
+            wl_callback_send_done(s->frame_cb, now);
             wl_resource_destroy(s->frame_cb);
             s->frame_cb = NULL;
         }
@@ -5222,10 +5222,18 @@ static void pack_damage(void)
         for (int i = 0; i < g_nsurf; i++) {
             struct surface *s = g_surf[i];
 
-            if (s->minimized)
+            if (s->minimized && s->anim_kind != 1)
                 continue;
             cur_add(s->x - 12, s->y - TITLE_H - 12, s->x + dest_w(s) + 12,
                     s->y + dest_h(s) + 12);
+        }
+        for (int i = 0; i < 8; i++) {
+            struct close_ghost *g = &g_ghosts[i];
+
+            if (!g->used)
+                continue;
+            cur_add(g->x - 12, g->y - 12, g->x + g->w + 12,
+                    g->y + g->h + 12);
         }
         if (g_about_open || g_prev_about) {
             int ax = (g_desk_w - 340) / 2 - 8;
@@ -5648,10 +5656,9 @@ static bool fade_step(struct menu_fade * f, bool target)
     return true;
 }
 
-static bool anim_tick(void)
+static bool anim_tick(uint32_t now)
 {
     bool active = false;
-    uint32_t now = now_ms();
 
     if (!g_logged_in) {
         static uint32_t last_blink;
@@ -5901,6 +5908,25 @@ static void query_display_size(void)
              g_desk_h);
 }
 
+static void compositor_handle_notify(const sys_ipc_msg_t * km)
+{
+    if (km->tag == TTY_KEY) {
+        if (!g_logged_in)
+            login_key((uint8_t) km->words[0]);
+        else
+            kb_send_key((uint8_t) km->words[0]);
+    } else if (km->tag == TTY_MOUSE) {
+        g_mouse_ready = true;
+        pointer_move((int32_t) (int64_t) km->words[0],
+                     (int32_t) (int64_t) km->words[1],
+                     (uint32_t) km->words[2]);
+    } else if (km->tag == TTY_GUI_KEY && g_logged_in) {
+        handle_gui_key((uint32_t) km->words[0],
+                       (uint32_t) km->words[1],
+                       (uint32_t) km->words[2]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
@@ -5987,47 +6013,32 @@ int main(int argc, char **argv)
     g_desktop_up = true;
     g_dirty = true;
     for (;;) {
+        uint32_t now = now_ms();
+
         if (g_notify_ep >= 0) {
             sys_ipc_msg_t km;
 
-            while (sys_ipc_recv_timeout(g_notify_ep, &km, 0) == 0) {
-                if (km.tag == TTY_KEY) {
-                    if (!g_logged_in)
-                        login_key((uint8_t) km.words[0]);
-                    else
-                        kb_send_key((uint8_t) km.words[0]);
-                } else if (km.tag == TTY_MOUSE) {
-                    g_mouse_ready = true;
-                    pointer_move((int32_t) (int64_t) km.words[0],
-                                 (int32_t) (int64_t) km.words[1],
-                                 (uint32_t) km.words[2]);
-                } else if (km.tag == TTY_GUI_KEY && g_logged_in) {
-                    handle_gui_key((uint32_t) km.words[0],
-                                   (uint32_t) km.words[1],
-                                   (uint32_t) km.words[2]);
-                }
-            }
+            while (sys_ipc_recv_timeout(g_notify_ep, &km, 0) == 0)
+                compositor_handle_notify(&km);
         }
         /* Repaint at least once a second when idle. A late or dropped present
          * otherwise leaves the last frame on screen, for example an app menu
          * after its client has already gone. */
         {
             static uint32_t idle_paint;
-            uint32_t t = now_ms();
 
             if (!g_win_active && !g_dirty && g_desktop_up
-                && t - idle_paint >= 1000) {
-                idle_paint = t;
+                && now - idle_paint >= 1000) {
+                idle_paint = now;
                 g_dirty = true;
             }
         }
         {
             static uint32_t last_anim;
-            uint32_t t = now_ms();
 
-            if (t - last_anim >= 16) {
-                last_anim = t;
-                if (anim_tick())
+            if (now - last_anim >= 16) {
+                last_anim = now;
+                if (anim_tick(now))
                     g_dirty = true;
             }
         }
@@ -6040,13 +6051,23 @@ int main(int argc, char **argv)
         {
             static uint32_t last_frame;
 
-            if (now_ms() - last_frame >= 16) {
-                last_frame = now_ms();
-                fire_frames();
+            if (now - last_frame >= 16) {
+                last_frame = now;
+                fire_frames(now);
             }
         }
         wl_display_flush_clients(wd);
-        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 2);
+        /* Drain pending client requests without blocking, then block on the
+         * input endpoint for one display frame. Input wakes at once; client
+         * commits arriving during the wait are served on the next frame. */
+        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 0);
+        if (g_notify_ep >= 0) {
+            sys_ipc_msg_t km;
+
+            if (sys_ipc_recv_timeout(g_notify_ep, &km, 16) == 0)
+                compositor_handle_notify(&km);
+        }
+        wl_event_loop_dispatch(wl_display_get_event_loop(wd), 0);
     }
     return 0;
 }

@@ -43,6 +43,252 @@
  * few requests instead of one per page. */
 #define VFS_SERVER_IO_MAX   (4 * 1024 * 1024)
 
+/* Read-only /data file cache. Opening a cached file creates a synthetic
+ * negative server id bound to an inode-keyed whole-file buffer; reads, seeks,
+ * fstat and close then stay in the kernel instead of round-tripping to ext2. */
+#define VFS_SYNTH_MAX_FILE  (4 * 1024 * 1024)
+#define VFS_SYNTH_SLOTS     4096
+#define VFS_SYNTH_CACHE     1024
+#define VFS_SYNTH_PATH      256
+
+typedef struct {
+    bool used;
+    char rel[VFS_SYNTH_PATH];
+    ext2_meta_t meta;
+    uint64_t pos;
+    int32_t cache;
+} vfs_synth_open_t;
+
+typedef struct {
+    bool used;
+    uint32_t ino;
+    uint64_t size;
+    int64_t mtime;
+    uint8_t *data;
+} vfs_synth_cache_t;
+
+static vfs_synth_open_t vfs_synth_open[VFS_SYNTH_SLOTS];
+static int32_t vfs_synth_next;
+static vfs_synth_cache_t vfs_synth_cache[VFS_SYNTH_CACHE];
+static spinlock_t vfs_synth_lock;
+
+static bool vfs_synth_is(int64_t sfd)
+{
+    if (sfd >= 0)
+        return false;
+    uint64_t idx = (uint64_t) (-sfd - 1);
+    return idx < VFS_SYNTH_SLOTS && vfs_synth_open[idx].used;
+}
+
+static bool vfs_synth_allowed(const char *rel)
+{
+    static const char *const roots[] = {
+        "/include/", "/lib/", "/libexec/", "/bin/", "/usr/",
+    };
+
+    for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++)
+        if (strncmp(rel, roots[i], strlen(roots[i])) == 0)
+            return true;
+    return false;
+}
+
+static int64_t vfs_synth_create(const char *rel, const ext2_meta_t *m)
+{
+    uint64_t n = strlen(rel);
+    if (n >= VFS_SYNTH_PATH)
+        return 0;
+    spinlock_acquire(&vfs_synth_lock);
+    if (vfs_synth_next >= VFS_SYNTH_SLOTS) {
+        spinlock_release(&vfs_synth_lock);
+        return 0;
+    }
+    int32_t idx = vfs_synth_next++;
+    vfs_synth_open_t *h = &vfs_synth_open[idx];
+    h->used = true;
+    memcpy(h->rel, rel, n + 1);
+    h->meta = *m;
+    h->pos = 0;
+    h->cache = -1;
+    spinlock_release(&vfs_synth_lock);
+    return -(int64_t)(idx + 1);
+}
+
+static uint8_t *vfs_synth_load(const char *rel, uint64_t want,
+                               const ext2_meta_t *meta)
+{
+    uint64_t size = 0;
+    bool is_dir = false;
+    uint32_t mode = 0;
+    int64_t fd = ext2_open_path(rel, &size, &is_dir, &mode);
+
+    if (fd < 0)
+        return NULL;
+    if (is_dir || size != want || size > VFS_SYNTH_MAX_FILE) {
+        ext2_close_fd(fd);
+        return NULL;
+    }
+    uint8_t *buf = NULL;
+    if (size > 0) {
+        buf = (uint8_t *) kmalloc_pages(size, __func__, __LINE__);
+        if (buf == NULL) {
+            ext2_close_fd(fd);
+            return NULL;
+        }
+    }
+    uint64_t done = 0;
+    while (done < size) {
+        int64_t n = ext2_read_fd(fd, size - done, buf + done);
+        if (n <= 0)
+            break;
+        done += (uint64_t) n;
+    }
+    ext2_close_fd(fd);
+    if (done != size) {
+        if (buf != NULL)
+            kmfree_pages(buf, __func__, __LINE__);
+        return NULL;
+    }
+    (void) meta;
+    return buf;
+}
+
+static int32_t vfs_synth_get_cache(const char *rel, const ext2_meta_t *meta)
+{
+    spinlock_acquire(&vfs_synth_lock);
+    for (int32_t i = 0; i < VFS_SYNTH_CACHE; i++) {
+        vfs_synth_cache_t *c = &vfs_synth_cache[i];
+        if (c->used && c->ino == meta->ino && c->size == meta->size
+            && c->mtime == meta->mtime) {
+            spinlock_release(&vfs_synth_lock);
+            return i;
+        }
+    }
+    spinlock_release(&vfs_synth_lock);
+
+    uint8_t *data = vfs_synth_load(rel, meta->size, meta);
+    if (data == NULL && meta->size != 0)
+        return -1;
+
+    spinlock_acquire(&vfs_synth_lock);
+    for (int32_t i = 0; i < VFS_SYNTH_CACHE; i++) {
+        vfs_synth_cache_t *c = &vfs_synth_cache[i];
+        if (c->used && c->ino == meta->ino && c->size == meta->size
+            && c->mtime == meta->mtime) {
+            if (data != NULL)
+                kmfree_pages(data, __func__, __LINE__);
+            spinlock_release(&vfs_synth_lock);
+            return i;
+        }
+    }
+    int32_t idx = -1;
+    for (int32_t i = 0; i < VFS_SYNTH_CACHE; i++) {
+        if (!vfs_synth_cache[i].used) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        if (data != NULL)
+            kmfree_pages(data, __func__, __LINE__);
+        spinlock_release(&vfs_synth_lock);
+        return -1;
+    }
+    vfs_synth_cache_t *c = &vfs_synth_cache[idx];
+    c->used = true;
+    c->ino = meta->ino;
+    c->size = meta->size;
+    c->mtime = meta->mtime;
+    c->data = data;
+    spinlock_release(&vfs_synth_lock);
+    return idx;
+}
+
+static int64_t vfs_synth_read(int64_t sfd, uint64_t len, void *buff)
+{
+    uint64_t idx = (uint64_t) (-sfd - 1);
+    vfs_synth_open_t *h = &vfs_synth_open[idx];
+    uint64_t pos = h->pos;
+    uint64_t size = h->meta.size;
+    if (pos >= size || len == 0)
+        return 0;
+    int32_t ci = h->cache;
+    if (ci < 0) {
+        ci = vfs_synth_get_cache(h->rel, &h->meta);
+        if (ci < 0)
+            return -1;
+        spinlock_acquire(&vfs_synth_lock);
+        h->cache = ci;
+        spinlock_release(&vfs_synth_lock);
+    }
+    uint64_t n = size - pos;
+    if (n > len)
+        n = len;
+    if (n > 0 && vfs_synth_cache[ci].data != NULL)
+        memcpy(buff, vfs_synth_cache[ci].data + pos, n);
+    spinlock_acquire(&vfs_synth_lock);
+    h->pos = pos + n;
+    spinlock_release(&vfs_synth_lock);
+    return (int64_t) n;
+}
+
+static int64_t vfs_synth_seek(int64_t sfd, uint64_t off, int64_t whence)
+{
+    uint64_t idx = (uint64_t) (-sfd - 1);
+    vfs_synth_open_t *h = &vfs_synth_open[idx];
+    int64_t base, target;
+    spinlock_acquire(&vfs_synth_lock);
+    if (whence == 0)
+        base = 0;
+    else if (whence == 1)
+        base = (int64_t) h->pos;
+    else if (whence == 2)
+        base = (int64_t) h->meta.size;
+    else {
+        spinlock_release(&vfs_synth_lock);
+        return -1;
+    }
+    target = base + (int64_t) off;
+    if (target < 0) {
+        spinlock_release(&vfs_synth_lock);
+        return -1;
+    }
+    h->pos = (uint64_t) target;
+    spinlock_release(&vfs_synth_lock);
+    return target;
+}
+
+bool vfs_synth_stat(int64_t sfd, vfs_stat_t *st)
+{
+    if (!vfs_synth_is(sfd))
+        return false;
+    uint64_t idx = (uint64_t) (-sfd - 1);
+    const ext2_meta_t *m = &vfs_synth_open[idx].meta;
+    memset(st, 0, sizeof(*st));
+    st->st_dev = 2;
+    st->st_ino = (ino_t) m->ino;
+    st->st_mode = (uint16_t) m->mode;
+    st->st_nlink = m->nlink;
+    st->st_uid = m->uid;
+    st->st_gid = m->gid;
+    st->st_size = (off_t) m->size;
+    st->st_blksize = 512;
+    st->st_blocks = (blkcnt_t) m->blocks;
+    st->st_mtim.tv_sec = m->mtime;
+    return true;
+}
+
+static int64_t vfs_synth_path(int64_t sfd, char *out, uint64_t outsz)
+{
+    if (!vfs_synth_is(sfd))
+        return -1;
+    uint64_t idx = (uint64_t) (-sfd - 1);
+    uint64_t n = strlen(vfs_synth_open[idx].rel) + 1;
+    if (n > outsz)
+        return -1;
+    memcpy(out, vfs_synth_open[idx].rel, n);
+    return (int64_t) n;
+}
+
 /* The pipe buffer is 4 KiB, so a larger transfer only wastes a mapping. */
 #define VFS_PIPE_IO_MAX     4096
 
@@ -164,6 +410,14 @@ static int64_t vfs_server_close(int32_t svc, int64_t sfd)
         req.tag = PIPE_CLOSE;
     else if (svc == SVC_NET)
         req.tag = NET_CLOSE;
+    else if (svc == SVC_EVENT)
+        req.tag = EVENT_CLOSE;
+    else if (svc == SVC_SIGNALFD)
+        req.tag = SIGNALFD_CLOSE;
+    else if (svc == SVC_EPOLL)
+        req.tag = EPOLL_CLOSE;
+    else if (svc == SVC_MEMFD)
+        req.tag = MEMFD_CLOSE;
     else
         req.tag = VFS_CLOSE;
     req.words[0] = (uint64_t) sfd;
@@ -779,6 +1033,18 @@ int64_t vfs_rename_path(const char *cwd, const char *oldp, const char *newp)
 int64_t vfs_readlink_path(const char *cwd, const char *path, char *out,
                           uint64_t outsz)
 {
+    char relbuf[VFS_MAX_PATH_LEN];
+    const char *rel = vfs_ext_rel(cwd, path, relbuf, sizeof(relbuf));
+
+    if (rel != NULL) {
+        ext2_meta_t m;
+
+        if (ext2_stat_path(rel, &m) < 0)
+            return -2;          /* -ENOENT */
+        if ((m.mode & 0xF000) != 0xA000)
+            return -22;         /* -EINVAL: not a symlink */
+    }
+
     handle_t mh;
     memobj_t *mo = memobj_alloc_handle(VFS_IO_BUF_SIZE, &mh);
 
@@ -885,6 +1151,34 @@ vfs_fd_t vfs_open_path(const char *cwd, const char *path, int32_t flags,
     rel = vfs_ext_rel(cwd, path, relbuf, sizeof(relbuf));
 
     if (rel != NULL) {
+        if (((flags & O_ACCMODE) == O_RDONLY) && !(flags & (O_CREAT | O_TRUNC))) {
+            ext2_meta_t sm;
+
+            if (vfs_synth_allowed(rel)
+                && ext2_stat_path(rel, &sm) == 0
+                && (sm.mode & 0xF000) == 0x8000
+                && sm.size <= VFS_SYNTH_MAX_FILE) {
+                process_t *cp = sched_get_current_process();
+                bool allowed = true;
+
+                if (cp != NULL && cp->uid != 0) {
+                    uint32_t bits = (sm.uid == cp->uid) ? ((sm.mode >> 6) & 7u)
+                        : (sm.gid == cp->gid) ? ((sm.mode >> 3) & 7u)
+                        : (sm.mode & 7u);
+                    if ((4u & bits) != 4u)
+                        allowed = false;
+                }
+                if (allowed) {
+                    int64_t sfd = vfs_synth_create(rel, &sm);
+                    if (sfd != 0) {
+                        if (svc != NULL)
+                            *svc = SVC_EXT;
+                        return vfs_open_server_svc(sfd, rel, VFS_MODE_READ,
+                                                   sm.size, SVC_EXT);
+                    }
+                }
+            }
+        }
         uint64_t size = 0;
         bool is_dir = false;
         uint32_t mode = 0;
@@ -1123,7 +1417,9 @@ int64_t vfs_fd_path(int32_t fd, char *out, uint64_t outsz)
 
     if (svc == SVC_EXT) {
         char rel[EXT2_PATH_MAX];
-        int64_t n = ext2_fd_path(sfd, rel, sizeof(rel));
+        int64_t n = vfs_synth_is(sfd)
+            ? vfs_synth_path(sfd, rel, sizeof(rel))
+            : ext2_fd_path(sfd, rel, sizeof(rel));
 
         if (n <= 0)
             return -1;
@@ -1455,6 +1751,8 @@ int64_t vfs_read(vfs_fd_t fd, uint64_t len, void *buff)
         return fat32_read_fd(desc->server_fd, len, buff);
     }
     if (desc->svc == SVC_EXT) {
+        if (vfs_synth_is(desc->server_fd))
+            return vfs_synth_read(desc->server_fd, len, buff);
         /* The ext2 server keeps its own offset. */
         return ext2_read_fd(desc->server_fd, len, buff);
     }
@@ -1684,8 +1982,11 @@ int64_t vfs_seek(vfs_fd_t fd, uint64_t pos, int64_t whence)
         return -1;              /* pipes are not seekable */
     if (desc->svc == SVC_FAT)
         return fat32_seek_fd(desc->server_fd, pos, whence);
-    if (desc->svc == SVC_EXT)
+    if (desc->svc == SVC_EXT) {
+        if (vfs_synth_is(desc->server_fd))
+            return vfs_synth_seek(desc->server_fd, pos, whence);
         return ext2_seek_fd(desc->server_fd, pos, whence);
+    }
 
     vfs_write_cache_flush(desc->server_fd);
 
@@ -1827,10 +2128,54 @@ vfs_fd_t vfs_open_server(int64_t server_fd, const char *path,
     return vfs_open_server_svc(server_fd, path, mode, size, SVC_FS);
 }
 
-/* Load a whole file from the ext2 server into a fresh kernel buffer. */
-static int64_t ext2_load_file(const char *rel, uint8_t **out_buf,
-                              uint64_t *out_len)
+/* Cache executable images loaded from /data. Compilers and linkers are large
+ * and invoked repeatedly; keeping the bytes in RAM avoids a USB read through
+ * the ext2/block IPC chain on every exec. Entries are validated by inode,
+ * size and mtime so writes to temporary files do not evict the toolchain. */
+#define VFS_EXEC_CACHE_SLOTS 8
+#define VFS_EXEC_CACHE_MIN   (256 * 1024)
+#define VFS_EXEC_CACHE_PATH  256
+
+typedef struct {
+    bool used;
+    char path[VFS_EXEC_CACHE_PATH];
+    uint32_t ino;
+    uint64_t size;
+    int64_t mtime;
+    int32_t refs;
+    uint8_t *data;
+} vfs_exec_cache_t;
+
+static vfs_exec_cache_t vfs_exec_cache[VFS_EXEC_CACHE_SLOTS];
+static spinlock_t vfs_exec_cache_lock;
+
+static int64_t ext2_load_file_ref(const char *rel, uint8_t **out_buf,
+                                  uint64_t *out_len, void **out_tok)
 {
+    uint64_t plen = strlen(rel);
+    bool cacheable = plen < VFS_EXEC_CACHE_PATH;
+    ext2_meta_t before;
+
+    *out_tok = NULL;
+    if (cacheable && ext2_stat_path(rel, &before) == 0) {
+        spinlock_acquire(&vfs_exec_cache_lock);
+        for (int i = 0; i < VFS_EXEC_CACHE_SLOTS; i++) {
+            vfs_exec_cache_t *e = &vfs_exec_cache[i];
+
+            if (e->used && e->ino == before.ino && e->size == before.size
+                && e->mtime == before.mtime && e->size >= VFS_EXEC_CACHE_MIN
+                && strcmp(e->path, rel) == 0) {
+                e->refs++;
+                *out_buf = e->data;
+                *out_len = e->size;
+                *out_tok = e;
+                spinlock_release(&vfs_exec_cache_lock);
+                return 0;
+            }
+        }
+        spinlock_release(&vfs_exec_cache_lock);
+    }
+
     uint64_t size = 0;
     bool is_dir = false;
     uint32_t mode = 0;
@@ -1871,14 +2216,70 @@ static int64_t ext2_load_file(const char *rel, uint8_t **out_buf,
         return -1;
     }
 
+    if (cacheable && size >= VFS_EXEC_CACHE_MIN) {
+        ext2_meta_t after;
+
+        if (ext2_stat_path(rel, &after) == 0 && after.ino == before.ino
+            && after.size == before.size && after.mtime == before.mtime) {
+            spinlock_acquire(&vfs_exec_cache_lock);
+            int slot = -1;
+            int victim = -1;
+
+            for (int i = 0; i < VFS_EXEC_CACHE_SLOTS; i++) {
+                if (!vfs_exec_cache[i].used) {
+                    slot = i;
+                    break;
+                }
+                if (vfs_exec_cache[i].refs == 0
+                    && (victim < 0
+                        || vfs_exec_cache[i].size
+                           > vfs_exec_cache[victim].size))
+                    victim = i;
+            }
+            if (slot < 0)
+                slot = victim;
+            if (slot >= 0) {
+                vfs_exec_cache_t *e = &vfs_exec_cache[slot];
+
+                if (e->used && e->data != NULL)
+                    kmfree(e->data);
+                e->used = true;
+                memcpy(e->path, rel, plen + 1);
+                e->ino = after.ino;
+                e->size = size;
+                e->mtime = after.mtime;
+                e->refs = 1;
+                e->data = buf;
+                *out_buf = buf;
+                *out_len = size;
+                *out_tok = e;
+                spinlock_release(&vfs_exec_cache_lock);
+                return 0;
+            }
+            spinlock_release(&vfs_exec_cache_lock);
+        }
+    }
+
     *out_buf = buf;
     *out_len = size;
     return 0;
 }
 
-static int64_t vfs_load_via_server(const char *path, uint8_t **out_buf,
-                                   uint64_t *out_len)
+void vfs_file_release(void *tok, uint8_t *buf)
 {
+    if (tok != NULL) {
+        spinlock_acquire(&vfs_exec_cache_lock);
+        ((vfs_exec_cache_t *) tok)->refs--;
+        spinlock_release(&vfs_exec_cache_lock);
+    } else if (buf != NULL) {
+        kmfree_pages(buf, __func__, __LINE__);
+    }
+}
+
+static int64_t vfs_load_via_server(const char *path, uint8_t **out_buf,
+                                   uint64_t *out_len, void **out_tok)
+{
+    *out_tok = NULL;
     /* Pack an empty cwd before the path, so the VFS server resolves it as a
      * path and normalizes "." and "..". */
     handle_t ph;
@@ -1917,7 +2318,7 @@ static int64_t vfs_load_via_server(const char *path, uint8_t **out_buf,
             rel += 5;
         if (rel[0] == '\0')
             rel = "/";
-        return ext2_load_file(rel, out_buf, out_len);
+        return ext2_load_file_ref(rel, out_buf, out_len, out_tok);
     }
 
     int64_t sfd = (int64_t) rep.words[1];
@@ -1961,10 +2362,22 @@ static int64_t vfs_load_via_server(const char *path, uint8_t **out_buf,
     return 0;
 }
 
-int64_t vfs_load_file(const char *path, uint8_t **out_buf, uint64_t *out_len)
+void vfs_preload_file(const char *path)
+{
+    uint8_t *buf = NULL;
+    uint64_t len = 0;
+    void *tok = NULL;
+
+    if (vfs_load_file_ref(path, &buf, &len, &tok) == 0 && buf != NULL)
+        vfs_file_release(tok, buf);
+}
+
+int64_t vfs_load_file_ref(const char *path, uint8_t **out_buf,
+                          uint64_t *out_len, void **out_tok)
 {
     *out_buf = NULL;
     *out_len = 0;
+    *out_tok = NULL;
 
     char abspath[VFS_MAX_PATH_LEN];
     const char *use = path;
@@ -1989,13 +2402,14 @@ int64_t vfs_load_file(const char *path, uint8_t **out_buf, uint64_t *out_len)
         use = abspath;
     }
 
-    /* Read initrd files straight from the image. The VFS server only serves
-     * paths the initrd does not carry, such as the ext2 volume. */
+    /* The boot initrd carries the system binaries; read it directly to keep
+     * process startup fast. Paths outside the initrd go through the VFS
+     * server after it registers. */
     if (initrd_load(use, out_buf, out_len) == 0)
         return 0;
 
     if (router_lookup(SVC_FS) != NULL)
-        return vfs_load_via_server(use, out_buf, out_len);
+        return vfs_load_via_server(use, out_buf, out_len, out_tok);
 
     return -1;
 }
@@ -2035,8 +2449,11 @@ int64_t vfs_close(vfs_fd_t fd)
         return 0;
     if (svc == SVC_FAT)
         return fat32_close_fd(sfd);
-    if (svc == SVC_EXT)
+    if (svc == SVC_EXT) {
+        if (vfs_synth_is(sfd))
+            return 0;
         return ext2_close_fd(sfd);
+    }
     if (svc == SVC_FS) {
         vfs_write_cache_flush(sfd);
         vfs_file_cache_drop(sfd);

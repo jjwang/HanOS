@@ -58,6 +58,7 @@ int64_t ext2_mkfifo_path(const char *path);
 int64_t ext2_link_path(const char *oldp, const char *newp);
 int64_t ext2_write_fd(int64_t fd, uint64_t len, const void *buf);
 int64_t ext2_trunc_fd(int64_t fd, uint64_t newsize);
+uint32_t ext2_fs_generation(void);
 
 /* Read a short file through the server at boot to verify the mount. */
 void ext2_server_probe(void);

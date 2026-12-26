@@ -180,7 +180,8 @@ void vma_destroy(struct addrspace *as, vma_map_t * map)
         vma_t *v = &map->tab[i];
 
         vmm_unmap(as, v->start, (v->end - v->start) / VMA_PAGE_SIZE);
-        kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__, __LINE__);
+        if (v->owns_alloc)
+            kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__, __LINE__);
     }
 
     if (map->tab != NULL)

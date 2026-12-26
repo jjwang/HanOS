@@ -31,6 +31,7 @@
 
 #include <gpu/gfx.h>
 #include <gpu_reg.h>
+#include <ustar.h>
 #include <gpu/gpu_log.h>
 #include <gpu/gpu_cursor.h>
 
@@ -1020,19 +1021,14 @@ static void rain_advance(uint64_t now)
     rain_last_ns = now;
 }
 
-/* Fallback path, used only until the rain thread is up. */
+/* Fallback path, used only until the rain thread is up. The receive timeout
+ * already paces the idle loop, so do not poll the frame counter here. */
 static void gpu_desktop_tick(void)
 {
-    if (!desktop_active) {
-        gfx_wait_vblank_frame();
+    if (!desktop_active)
         return;
-    }
     if (!rain_started)
         rain_advance(mono_ns());
-
-    /* Pace to about one display frame with a sleeping poll, so the console
-     * service still runs. */
-    gfx_wait_vblank_frame();
 }
 
 /* Decoupled rain scroll: wall-clock pixels/second, independent of compose, so
@@ -1042,7 +1038,7 @@ static void *rain_scroll_thread(void *arg)
     (void) arg;
 
     for (;;) {
-        usleep(5000);
+        usleep(16000);
         if (desktop_active)
             rain_advance(mono_ns());
     }
@@ -1857,8 +1853,20 @@ int main(void)
     uint32_t disp_h = (uint32_t)bi.gpu_boot_fb_height;
     uint32_t disp_pitch = (uint32_t)bi.gpu_boot_fb_pitch;
 
-    g_wp = (const uint8_t *) (uintptr_t) bi.wp_vaddr;
-    g_wp_sz = bi.wp_size;
+    if (bi.initrd_vaddr != 0) {
+        const uint8_t *id = NULL;
+        uint64_t il = 0;
+        char wp_path[96];
+
+        snprintf(wp_path, sizeof(wp_path),
+                 "/usr/share/wallpapers/wallpaper-galaxy-%ux%u.argb",
+                 (unsigned) disp_w, (unsigned) disp_h);
+        if (ustar_find((const void *) (uintptr_t) bi.initrd_vaddr,
+                       bi.initrd_size, wp_path, &id, &il)) {
+            g_wp = id;
+            g_wp_sz = il;
+        }
+    }
     g_wp_ready = (g_wp != NULL
                   && g_wp_sz == (uint64_t) disp_w * (uint64_t) disp_h * 4);
     hw_rain_mode = gpu_pci.gen9 && g_wp_ready;
@@ -1887,7 +1895,7 @@ int main(void)
          * burst of pointer moves and presents is handled before the single
          * compose below, so the cursor does not wait behind one compose per
          * message. */
-        if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 8) == 0) {
+        if (sys_ipc_recv_timeout((int64_t)bi.service_ep, &m, 16) == 0) {
             int n = 0;
 
             do {

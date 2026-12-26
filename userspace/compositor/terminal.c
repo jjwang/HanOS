@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sysfunc.h>
@@ -83,6 +84,25 @@ struct glyph {
 #define GLYPH_N 1024
 static struct glyph g_gc[GLYPH_N];
 static int g_gc_next;
+
+static void reset_tty_defaults(void)
+{
+    struct termios t;
+
+    memset(&t, 0, sizeof(t));
+    t.c_iflag = ICRNL | IXON;
+    t.c_oflag = OPOST | ONLCR;
+    t.c_cflag = 0x00bf;
+    t.c_lflag = ICANON | ECHO | ISIG;
+    t.c_cc[VINTR] = 3;
+    t.c_cc[VQUIT] = 28;
+    t.c_cc[VERASE] = 127;
+    t.c_cc[VKILL] = 21;
+    t.c_cc[VEOF] = 4;
+    t.c_cc[VTIME] = 0;
+    t.c_cc[VMIN] = 1;
+    tcsetattr(0, TCSANOW, &t);
+}
 
 static void slog(const char *s)
 {
@@ -444,6 +464,11 @@ static void menu_activated(void *d, struct hanos_menu_v1 *m, uint32_t id)
     if (id == 11 || id == 30) {
         closed = 1;
     } else if (id == 20) {
+        if (vt != NULL && vs != NULL) {
+            vterm_input_write(vt, "\x1b[2J\x1b[H", 7);
+            vterm_screen_flush_damage(vs);
+            dirty = 1;
+        }
         tty_send(TTY_INJECT, 0x0c, 0);
     }
 }
@@ -595,10 +620,38 @@ static void commit_frame(void)
     wl_display_flush(dpy);
 }
 
+static uint8_t tty_prev = '\n';
+
+static void tty_handle_msg(const sys_ipc_msg_t * m)
+{
+    if (m->tag != TTY_OUT_DATA)
+        return;
+    uint64_t n = m->words[5];
+    uint8_t raw[40], out[80];
+    int o = 0;
+
+    if (n > 40)
+        n = 40;
+    for (uint64_t i = 0; i < n; i++)
+        raw[i] = (uint8_t) (m->words[i / 8] >> ((i % 8) * 8));
+    sys_serial_write((const char *) raw, n);
+    for (uint64_t i = 0; i < n; i++) {
+        uint8_t c = raw[i];
+
+        if (c == '\n' && tty_prev != '\r')
+            out[o++] = '\r';
+        out[o++] = c;
+        tty_prev = c;
+    }
+    if (o > 0 && vt != NULL) {
+        vterm_input_write(vt, (const char *) out, (size_t) o);
+        vterm_screen_flush_damage(vs);
+        dirty = 1;
+    }
+}
+
 static void tty_drain(void)
 {
-    static uint8_t prev = '\n';
-
     if (tty_out < 0)
         return;
     for (int budget = 64; budget > 0; budget--) {
@@ -606,30 +659,7 @@ static void tty_drain(void)
 
         if (sys_ipc_recv_timeout(tty_out, &m, 0) != 0)
             break;
-        if (m.tag != TTY_OUT_DATA)
-            continue;
-        uint64_t n = m.words[5];
-        uint8_t raw[40], out[80];
-        int o = 0;
-
-        if (n > 40)
-            n = 40;
-        for (uint64_t i = 0; i < n; i++)
-            raw[i] = (uint8_t) (m.words[i / 8] >> ((i % 8) * 8));
-        sys_serial_write((const char *) raw, n);
-        for (uint64_t i = 0; i < n; i++) {
-            uint8_t c = raw[i];
-
-            if (c == '\n' && prev != '\r')
-                out[o++] = '\r';
-            out[o++] = c;
-            prev = c;
-        }
-        if (o > 0 && vt != NULL) {
-            vterm_input_write(vt, (const char *) out, (size_t) o);
-            vterm_screen_flush_damage(vs);
-            dirty = 1;
-        }
+        tty_handle_msg(&m);
     }
 }
 
@@ -748,6 +778,7 @@ int main(void)
     slog("terminal: ready\n");
     dirty = 1;
     commit_frame();
+    reset_tty_defaults();
     spawn_shell();
     uint32_t last_blink = now_ms();
 
@@ -772,17 +803,31 @@ int main(void)
             wl_display_flush(dpy);
         struct pollfd p = {.fd = wl_display_get_fd(dpy), .events = POLLIN };
 
-        if (poll(&p, 1, 5) > 0 && wl_display_dispatch(dpy) < 0) {
-            if (errno == EINTR)
-                continue;
+        if (poll(&p, 1, 0) > 0) {
+            if (wl_display_dispatch(dpy) < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+        } else if (wl_display_dispatch_pending(dpy) < 0) {
             break;
         }
-        if (wl_display_dispatch_pending(dpy) < 0)
+        if (dirty || buf_busy) {
+            if (poll(&p, 1, 2) > 0 && wl_display_dispatch(dpy) < 0)
+                break;
+        } else if (tty_out >= 0) {
+            sys_ipc_msg_t m;
+
+            if (sys_ipc_recv_timeout(tty_out, &m, 16) == 0)
+                tty_handle_msg(&m);
+        } else if (poll(&p, 1, 16) > 0
+                   && wl_display_dispatch(dpy) < 0) {
             break;
+        }
     }
     tty_send(TTY_SETMODE, 1, 1);
     if (shell_pid > 0)
-        kill(shell_pid, 15);
+        kill(shell_pid, 9);
     if (shm_fd >= 0)
         close(shm_fd);
     if (dpy != NULL)

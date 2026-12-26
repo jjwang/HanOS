@@ -22,6 +22,7 @@
 #include <kconfig.h>
 #include <lib/kmalloc.h>
 #include <lib/klog.h>
+#include <lib/spinlock.h>
 #include <srv/ext2_srv.h>
 #include <srv/svc_monitor.h>
 #include <srv/block_srv.h>
@@ -36,6 +37,49 @@
 static endpoint_t *ext2_ep = NULL;
 static pid_t ext2_spawner = PID_MAX;
 static bool ext2_active = false;
+
+/* Path metadata cache: compilers issue thousands of repeated stat/lstat calls
+ * while searching include directories, and each miss costs an IPC round trip
+ * and a memory-object map. Cache positive and negative results per path; any
+ * mutation bumps the generation so stale entries are ignored. */
+#define EXT2_STAT_CACHE_SIZE    1024
+#define EXT2_STAT_CACHE_PATH    256
+
+typedef struct {
+    uint32_t gen;
+    bool ok;
+    char path[EXT2_STAT_CACHE_PATH];
+    ext2_meta_t meta;
+} ext2_stat_cache_t;
+
+static ext2_stat_cache_t ext2_stat_cache[EXT2_STAT_CACHE_SIZE];
+static spinlock_t ext2_stat_cache_lock;
+static uint32_t ext2_stat_cache_gen = 1;
+
+static uint32_t ext2_stat_hash(const char *path)
+{
+    uint32_t h = 2166136261u;
+
+    while (*path != '\0') {
+        h ^= (uint8_t) *path++;
+        h *= 16777619u;
+    }
+    return h & (EXT2_STAT_CACHE_SIZE - 1);
+}
+
+uint32_t ext2_fs_generation(void)
+{
+    return __atomic_load_n(&ext2_stat_cache_gen, __ATOMIC_ACQUIRE);
+}
+
+static void ext2_stat_cache_invalidate(void)
+{
+    spinlock_acquire(&ext2_stat_cache_lock);
+    ext2_stat_cache_gen++;
+    if (ext2_stat_cache_gen == 0)
+        ext2_stat_cache_gen = 1;
+    spinlock_release(&ext2_stat_cache_lock);
+}
 
 static void ext2_spawn_attach(process_t * tc)
 {
@@ -106,7 +150,7 @@ static int64_t ext2_path_call(uint64_t tag, const char *path, uint64_t *size,
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
     if (mo == NULL)
         return -1;
 
@@ -147,7 +191,10 @@ static int64_t ext2_path_call(uint64_t tag, const char *path, uint64_t *size,
 
 int64_t ext2_create_path(const char *path, uint64_t *size)
 {
-    return ext2_path_call(EXT2_CREATE, path, size, NULL, NULL);
+    int64_t rc = ext2_path_call(EXT2_CREATE, path, size, NULL, NULL);
+
+    ext2_stat_cache_invalidate();
+    return rc;
 }
 
 int64_t ext2_chmod_path(const char *path, uint32_t mode)
@@ -156,7 +203,7 @@ int64_t ext2_chmod_path(const char *path, uint32_t mode)
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
     if (mo == NULL)
         return -1;
 
@@ -175,6 +222,7 @@ int64_t ext2_chmod_path(const char *path, uint32_t mode)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         rc = 0;
 
+    ext2_stat_cache_invalidate();
     memobj_unref(mo);
     return rc;
 }
@@ -185,7 +233,7 @@ int64_t ext2_chown_path(const char *path, uint32_t uid, uint32_t gid)
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
     if (mo == NULL)
         return -1;
 
@@ -205,18 +253,25 @@ int64_t ext2_chown_path(const char *path, uint32_t uid, uint32_t gid)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         rc = 0;
 
+    ext2_stat_cache_invalidate();
     memobj_unref(mo);
     return rc;
 }
 
 int64_t ext2_mkfifo_path(const char *path)
 {
-    return ext2_path_call(EXT2_MKFIFO, path, NULL, NULL, NULL);
+    int64_t rc = ext2_path_call(EXT2_MKFIFO, path, NULL, NULL, NULL);
+
+    ext2_stat_cache_invalidate();
+    return rc;
 }
 
 int64_t ext2_unlink_path(const char *path)
 {
-    return ext2_path_call(EXT2_UNLINK, path, NULL, NULL, NULL);
+    int64_t rc = ext2_path_call(EXT2_UNLINK, path, NULL, NULL, NULL);
+
+    ext2_stat_cache_invalidate();
+    return rc;
 }
 
 int64_t ext2_link_path(const char *oldp, const char *newp)
@@ -225,7 +280,7 @@ int64_t ext2_link_path(const char *oldp, const char *newp)
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
     uint64_t n1 = strlen(oldp) + 1;
     uint64_t n2 = strlen(newp) + 1;
 
@@ -251,6 +306,7 @@ int64_t ext2_link_path(const char *oldp, const char *newp)
     if (router_forward(SVC_EXT, &req, &rep))
         rc = (int64_t) rep.words[0];
 
+    ext2_stat_cache_invalidate();
     memobj_unref(mo);
     return rc;
 }
@@ -259,14 +315,16 @@ int64_t ext2_write_fd(int64_t fd, uint64_t len, const void *buf)
 {
     if (!ext2_active)
         return -1;
+    if (len == 0)
+        return 0;
+    if (len > EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF)
+        len = EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF + len, &h);
     if (mo == NULL)
         return -1;
 
-    if (len > EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF)
-        len = EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF;
     memobj_copy_in(mo, buf, len, EXT2_IO_DATA_OFF);
 
     ipc_msg_t req;
@@ -283,6 +341,7 @@ int64_t ext2_write_fd(int64_t fd, uint64_t len, const void *buf)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         n = (int64_t) rep.words[1];
 
+    ext2_stat_cache_invalidate();
     memobj_unref(mo);
     return n;
 }
@@ -300,6 +359,7 @@ int64_t ext2_trunc_fd(int64_t fd, uint64_t newsize)
     req.words[0] = (uint64_t) fd;
     req.words[1] = newsize;
 
+    ext2_stat_cache_invalidate();
     if (!router_forward(SVC_EXT, &req, &rep) || (int64_t) rep.words[0] < 0)
         return -1;
 
@@ -325,9 +385,31 @@ int64_t ext2_stat_path(const char *path, ext2_meta_t * m)
 {
     if (!ext2_active)
         return -1;
+    if (path == NULL)
+        return -1;
+
+    uint64_t plen = strlen(path);
+    bool cacheable = plen > 0 && plen < EXT2_STAT_CACHE_PATH
+        && strncmp(path, "/.vfs-store", 11) != 0;
+
+    if (cacheable) {
+        uint32_t idx = ext2_stat_hash(path);
+
+        spinlock_acquire(&ext2_stat_cache_lock);
+        if (ext2_stat_cache[idx].gen == ext2_stat_cache_gen
+            && strcmp(ext2_stat_cache[idx].path, path) == 0) {
+            bool ok = ext2_stat_cache[idx].ok;
+
+            if (ok && m != NULL)
+                *m = ext2_stat_cache[idx].meta;
+            spinlock_release(&ext2_stat_cache_lock);
+            return ok ? 0 : -1;
+        }
+        spinlock_release(&ext2_stat_cache_lock);
+    }
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
     if (mo == NULL)
         return -1;
 
@@ -341,13 +423,36 @@ int64_t ext2_stat_path(const char *path, ext2_meta_t * m)
     req.xfer[0] = h;
     req.xfer_count = 1;
 
+    uint32_t gen;
+    spinlock_acquire(&ext2_stat_cache_lock);
+    gen = ext2_stat_cache_gen;
+    spinlock_release(&ext2_stat_cache_lock);
+
     int64_t rc = -1;
+    ext2_meta_t tmp;
+
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0) {
-        ext2_fill_meta(m, &rep);
+        ext2_fill_meta(&tmp, &rep);
+        if (m != NULL)
+            *m = tmp;
         rc = 0;
     }
 
     memobj_unref(mo);
+
+    if (cacheable) {
+        uint32_t idx = ext2_stat_hash(path);
+
+        spinlock_acquire(&ext2_stat_cache_lock);
+        if (gen == ext2_stat_cache_gen) {
+            ext2_stat_cache[idx].gen = gen;
+            ext2_stat_cache[idx].ok = (rc == 0);
+            memcpy(ext2_stat_cache[idx].path, path, plen + 1);
+            if (rc == 0)
+                ext2_stat_cache[idx].meta = tmp;
+        }
+        spinlock_release(&ext2_stat_cache_lock);
+    }
     return rc;
 }
 
@@ -357,7 +462,7 @@ int64_t ext2_statfs_path(const char *path, vfs_statfs_t * out)
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF, &h);
 
     if (mo == NULL)
         return -1;
@@ -396,9 +501,13 @@ int64_t ext2_read_fd(int64_t fd, uint64_t len, void *buf)
 {
     if (!ext2_active)
         return -1;
+    if (len == 0)
+        return 0;
+    if (len > EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF)
+        len = EXT2_IO_BUF_SIZE - EXT2_IO_DATA_OFF;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF + len, &h);
     if (mo == NULL)
         return -1;
 
@@ -488,7 +597,7 @@ int64_t ext2_fd_path(int64_t fd, char *out, uint64_t outsz)
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF + 4096, &h);
     if (mo == NULL)
         return -1;
 
@@ -526,7 +635,7 @@ int64_t ext2_readdir_fd(int64_t fd, uint64_t index, char *name,
         return -1;
 
     handle_t h;
-    memobj_t *mo = memobj_alloc_handle(EXT2_IO_BUF_SIZE, &h);
+    memobj_t *mo = memobj_alloc_handle(EXT2_IO_DATA_OFF + 4096, &h);
     if (mo == NULL)
         return -1;
 

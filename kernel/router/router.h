@@ -36,10 +36,10 @@ typedef enum {
     SVC_FAT,
     SVC_EXT,                    /* userspace ext2 filesystem */
     SVC_GPU,                    /* userspace display driver */
-    SVC_EVENT,                  /* kernel eventfd objects */
-    SVC_EPOLL,                  /* kernel epoll objects */
-    SVC_SIGNALFD,               /* kernel signalfd objects */
-    SVC_MEMFD,                  /* kernel memfd objects */
+    SVC_EVENT,                  /* userspace eventfd server */
+    SVC_EPOLL,                  /* userspace epoll server */
+    SVC_SIGNALFD,               /* userspace signalfd server */
+    SVC_MEMFD,                  /* userspace memfd server */
     SVC_COUNT
 } service_id_t;
 
@@ -48,6 +48,8 @@ endpoint_t *router_lookup(service_id_t id);
 bool router_forward(service_id_t id, const ipc_msg_t *req, ipc_msg_t *rep);
 bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
                             ipc_msg_t *rep, time_t timeout_ms);
+bool router_forward_obj(service_id_t id, const ipc_msg_t *req,
+                        ipc_msg_t *rep, kernel_object_t **out_obj);
 pid_t router_owner(service_id_t id);
 
 /* Mark every service owned by pid down and drop its endpoint, so a client

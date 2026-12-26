@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sysfunc.h>
+#include <ustar.h>
 
 #include <vterm.h>
 
@@ -46,11 +47,13 @@ static void clog(const char *fmt, ...);
 #ifdef CONSOLE_FT
 static FT_Library cft;
 static FT_Face f_mono, f_cjk, f_emoji;
-static const uint8_t *g_mono;    /* kernel-mapped JetBrains Mono bytes */
+static const uint8_t *g_mono;    /* JetBrains Mono bytes in the initrd mapping */
 static uint64_t g_mono_sz;
-static const uint8_t *g_wp;      /* kernel-mapped ARGB wallpaper pixels */
+static const uint8_t *g_wp;      /* ARGB wallpaper pixels in the initrd mapping */
 static uint64_t g_wp_sz;
 static bool g_wp_ready;
+static const uint8_t *g_initrd;
+static uint64_t g_initrd_sz;
 static uint8_t *cjk_buf;
 static uint64_t cjk_buf_sz;
 static bool cft_ok;
@@ -1105,10 +1108,27 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     while (sys_bootinfo(&bi) < 0 || bi.magic != BOOTINFO_MAGIC) {
         /* The kernel sets bootinfo before the process is runnable. */
     }
-    g_mono = (const uint8_t *) (uintptr_t) bi.mono_vaddr;
-    g_mono_sz = bi.mono_size;
-    g_wp = (const uint8_t *) (uintptr_t) bi.wp_vaddr;
-    g_wp_sz = bi.wp_size;
+    g_initrd = (const uint8_t *) (uintptr_t) bi.initrd_vaddr;
+    g_initrd_sz = bi.initrd_size;
+    const uint8_t *id = NULL;
+    uint64_t il = 0;
+
+    if (g_initrd != NULL) {
+        if (ustar_find(g_initrd, g_initrd_sz,
+                       "/usr/share/fonts/JetBrainsMono.ttf", &id, &il)) {
+            g_mono = id;
+            g_mono_sz = il;
+        }
+        char wp_path[96];
+
+        snprintf(wp_path, sizeof(wp_path),
+                 "/usr/share/wallpapers/wallpaper-galaxy-%ux%u.argb",
+                 (unsigned) bi.fb_width, (unsigned) bi.fb_height);
+        if (ustar_find(g_initrd, g_initrd_sz, wp_path, &id, &il)) {
+            g_wp = id;
+            g_wp_sz = il;
+        }
+    }
 
 #ifdef CONSOLE_FT
     /* Fonts load lazily once the VFS is up; see ft_ensure(). */
@@ -1124,7 +1144,8 @@ static bool gpu_console_surface(const bootinfo_t *bi)
     g_wp_ready = (g_wp != NULL
                   && g_wp_sz == (uint64_t) fb_w * (uint64_t) fb_h * 4);
     gen9 = bi.gpu_gen9 != 0;
-    gui_desktop = bi.ports_image != 0;
+    gui_desktop = g_initrd != NULL
+        && ustar_find(g_initrd, g_initrd_sz, "/etc/ports-image", NULL, NULL);
     if (!gui_desktop) {
         struct timespec gd = { 0, 10 * 1000 * 1000 };
 

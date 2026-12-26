@@ -28,6 +28,7 @@
 #include <lib/klog.h>
 #include <lib/time.h>
 #include <arch/x64/hpet.h>
+
 #include <arch/x64/acpi.h>
 #include <arch/x64/pit.h>
 #include <arch/x64/panic.h>

@@ -124,6 +124,8 @@ typedef struct addrspace {
     uint32_t refs;
     spinlock_t lock;
     bool initialized;
+    /* Borrowed executable-image cache entries mapped read-only into this space. */
+    void *exec_cache_refs[4];
 } addrspace_t;
 
 extern addrspace_t kaddrspace;

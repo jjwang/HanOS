@@ -59,12 +59,25 @@ void *elf_find_sym(const char *name, elf_shdr_t * shdr,
     return NULL;
 }
 
+static int access_ok_elf_range(vma_map_t * vmap, uint64_t start, uint64_t end)
+{
+    uint64_t aligned_end = (end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    if (end == start)
+        return 0;
+    for (uint32_t i = 0; i < vmap->len; i++)
+        if (start < vmap->tab[i].end && aligned_end > vmap->tab[i].start)
+            return -1;
+    return 0;
+}
+
 /* Need to free aux->phaddr after calling elf_load()  ... */
 int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
                  auxval_t * aux)
 {
     uint8_t *elf_buff = NULL;
     uint64_t elf_len = 0;
+    void *elf_tok = NULL;
 
     bool has_dynamic_linking = false;
     auxval_t dynamic_aux = { 0 };
@@ -73,13 +86,15 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
     elf_shdr_t *shdr = NULL;
     uint64_t *phaddr = NULL;
     bool load_failed = false;
+    bool keep_token = false;
 
     mem_map_t m;
     m.flags = VMM_FLAGS_DEFAULT | VMM_FLAGS_USERMODE;
 
     const char *fn = path_name;
 
-    if (vfs_load_file(fn, &elf_buff, &elf_len) != 0 || elf_buff == NULL) {
+    if (vfs_load_file_ref(fn, &elf_buff, &elf_len, &elf_tok) != 0
+        || elf_buff == NULL) {
         /* The image could not be read (for example the /data drive dropped).
          * Keep this distinct from a malformed ELF header. */
         load_failed = true;
@@ -91,13 +106,6 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
               "from %s\n", path_name, elf_len,
               elf_buff[0], elf_buff[1], elf_buff[2], fn);
     }
-
-    m.vaddr = (uint64_t) elf_buff;
-    m.paddr = VIRT_TO_PHYS(elf_buff);
-    m.np = NUM_PAGES(elf_len);
-    m.kind = 1;
-
-    addrspace_owned_add(process->addrspace, &m);
 
     elf_hdr_t hdr = { 0 };
     memcpy(&hdr, elf_buff, sizeof(elf_hdr_t));
@@ -114,6 +122,7 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
         goto err_exit;
 
     aux->entry = hdr.entry;
+    aux->shdr = 0;
     aux->base = 0;
     if (hdr.type == ET_SHARED)
         aux->entry += RTDL_ADDR;
@@ -220,6 +229,8 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
         uint64_t pf = VMM_FLAGS_DEFAULT | VMM_FLAGS_USERMODE;
         if (phdr[i].flags & PF_W)
             pf |= VMM_FLAG_READWRITE;
+        else
+            pf &= ~VMM_FLAG_READWRITE;
 
         uint64_t virt = phdr[i].vaddr - misalign;
         if (hdr.type == ET_SHARED)
@@ -227,6 +238,66 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
 
         uint64_t delta = (hdr.type == ET_SHARED) ? RTDL_ADDR : 0;
         vma_map_t *vmap = &process->addrspace->vmas;
+
+        /* A read-only segment from a cached executable can map the cache pages
+         * directly, avoiding a full allocate/zero/copy of the image text. */
+        if (elf_tok != NULL && hdr.type == ET_EXEC
+            && !(phdr[i].flags & PF_W)
+            && phdr[i].filesz == phdr[i].memsz
+            && (phdr[i].offset & (PAGE_SIZE - 1)) == 0
+            && (phdr[i].vaddr & (PAGE_SIZE - 1)) == 0
+            && phdr[i].filesz > 0
+            && phdr[i].offset + phdr[i].filesz <= elf_len
+            && access_ok_elf_range(vmap, phdr[i].vaddr,
+                                   phdr[i].vaddr + phdr[i].filesz) == 0) {
+            bool have_slot = keep_token;
+
+            if (!have_slot) {
+                for (int j = 0; j < 4; j++) {
+                    if (process->addrspace->exec_cache_refs[j] == NULL) {
+                        process->addrspace->exec_cache_refs[j] = elf_tok;
+                        keep_token = true;
+                        have_slot = true;
+                        break;
+                    }
+                }
+            }
+            if (have_slot) {
+                uint64_t full = phdr[i].filesz / PAGE_SIZE;
+                uint64_t tail = phdr[i].filesz % PAGE_SIZE;
+                uint64_t cphys = VIRT_TO_PHYS((uint64_t) elf_buff)
+                    + phdr[i].offset;
+
+                if (full > 0) {
+                    uint64_t start = phdr[i].vaddr;
+                    uint64_t end = start + full * PAGE_SIZE;
+
+                    vmm_map(process->addrspace, start, cphys, full, pf);
+                    if (vma_add(vmap, start, end, cphys, pf) == 0) {
+                        for (uint32_t k = 0; k < vmap->len; k++)
+                            if (vmap->tab[k].start == start)
+                                vmap->tab[k].owns_alloc = 0;
+                    }
+                }
+                if (tail > 0) {
+                    uint64_t start = phdr[i].vaddr + full * PAGE_SIZE;
+                    uint8_t *page = kmalloc_pages(PAGE_SIZE,
+                                                  __func__, __LINE__);
+
+                    if (page == NULL)
+                        kpanic("ELF(%s): cannot alloc tail page",
+                               path_name);
+                    memcpy(page, elf_buff + phdr[i].offset + full * PAGE_SIZE,
+                           tail);
+                    uint64_t tphys = VIRT_TO_PHYS((uint64_t) page);
+
+                    vmm_map(process->addrspace, start, tphys, 1, pf);
+                    vma_add(vmap, start, start + PAGE_SIZE, tphys, pf);
+                }
+                phaddr[i] = cphys;
+                continue;
+            }
+        }
 
         /* Two PT_LOAD segments can share a boundary page: a BSS segment's
          * page-aligned vaddr can fall on the last page of the preceding data
@@ -314,66 +385,68 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
         /* Need to free in some other places */
     }
 
-    shdr =
-        kmalloc_pages(hdr.shnum * sizeof(elf_shdr_t), __func__, __LINE__);
-    if (!shdr)
-        goto err_exit;
-
-    memset(shdr, 0, hdr.shnum * sizeof(elf_shdr_t));
-    m.vaddr = (uint64_t) shdr;
-    m.paddr = VIRT_TO_PHYS(shdr);
-    m.np = NUM_PAGES(hdr.shnum * sizeof(elf_shdr_t));
-    m.kind = 1;
-
-    addrspace_owned_add(process->addrspace, &m);
-
-    aux->shdr = (uint64_t) shdr;
-    memcpy(shdr, elf_buff + hdr.shoff, hdr.shnum * sizeof(elf_shdr_t));
-
-    char *header_strs = (char *) &elf_buff[shdr[hdr.shstrndx].offset];
     if (debug_info) {
-        for (uint64_t k = 0; k < hdr.shnum; k++) {
-            klogd("ELF(%s): %ld 0x%016lx type %ld \"%s\", offset %ld, size %ld\n",
-                  path_name, k, shdr[k].addr, shdr[k].type,
-                  &header_strs[shdr[k].name], shdr[k].offset,
-                  shdr[k].size);
+        shdr =
+            kmalloc_pages(hdr.shnum * sizeof(elf_shdr_t), __func__, __LINE__);
+        if (!shdr)
+            goto err_exit;
+
+        memset(shdr, 0, hdr.shnum * sizeof(elf_shdr_t));
+        m.vaddr = (uint64_t) shdr;
+        m.paddr = VIRT_TO_PHYS(shdr);
+        m.np = NUM_PAGES(hdr.shnum * sizeof(elf_shdr_t));
+        m.kind = 1;
+
+        addrspace_owned_add(process->addrspace, &m);
+
+        aux->shdr = (uint64_t) shdr;
+        memcpy(shdr, elf_buff + hdr.shoff, hdr.shnum * sizeof(elf_shdr_t));
+
+        char *header_strs = (char *) &elf_buff[shdr[hdr.shstrndx].offset];
+        if (debug_info) {
+            for (uint64_t k = 0; k < hdr.shnum; k++) {
+                klogd("ELF(%s): %ld 0x%016lx type %ld \"%s\", offset %ld, size %ld\n",
+                      path_name, k, shdr[k].addr, shdr[k].type,
+                      &header_strs[shdr[k].name], shdr[k].offset,
+                      shdr[k].size);
+            }
+            klogd("ELF(%s): dumping headers finished\n", path_name);
         }
-        klogd("ELF(%s): dumping headers finished\n", path_name);
-    }
 
-    int32_t symbol_table_index = elf_find_symbol_table(&hdr, shdr);
-
-    if (debug_info) {
-        klogd("ELF(%s): symbol table index is %ld (0x%016lx)\n", path_name,
-              symbol_table_index, symbol_table_index);
-    }
-
-    if ((uint32_t) symbol_table_index != (uint32_t) 0xFFFFFFFF) {
-        elf_shdr_t *shdr_sym = (elf_shdr_t *) (shdr + symbol_table_index);
-        elf_sym_t *syms =
-            (elf_sym_t *) ((uint8_t *) elf_buff + shdr_sym->offset);
+        int32_t symbol_table_index = elf_find_symbol_table(&hdr, shdr);
 
         if (debug_info) {
-            klogd("ELF(%s): shdr=0x%016lx (%ld*%ld), shdr_sym->link=%ld\n",
-                  path_name, shdr, hdr.shnum, sizeof(elf_shdr_t),
-                  shdr_sym->link);
+            klogd("ELF(%s): symbol table index is %ld (0x%016lx)\n", path_name,
+                  symbol_table_index, symbol_table_index);
         }
 
-        const char *strings =
-            (char *) elf_buff + shdr[shdr_sym->link].offset;
+        if ((uint32_t) symbol_table_index != (uint32_t) 0xFFFFFFFF) {
+            elf_shdr_t *shdr_sym = (elf_shdr_t *) (shdr + symbol_table_index);
+            elf_sym_t *syms =
+                (elf_sym_t *) ((uint8_t *) elf_buff + shdr_sym->offset);
 
-        if (debug_info) {
-            klogd("ELF(%s): shdr_sym=0x%016lx, syms=0x%016lx, strings=0x%016lx\n",
-                  path_name, shdr_sym, syms, strings);
-        }
+            if (debug_info) {
+                klogd("ELF(%s): shdr=0x%016lx (%ld*%ld), shdr_sym->link=%ld\n",
+                      path_name, shdr, hdr.shnum, sizeof(elf_shdr_t),
+                      shdr_sym->link);
+            }
 
-        for (uint64_t i = 0; i < shdr_sym->size / sizeof(elf_sym_t);
-             i += 1) {
-            if (strcmp("main", strings + syms[i].name) == 0) {
-                klogd("ELF(%s): Found entry function (main) with len %ld, "
-                      "session idx %ld, value 0x%016lx\n",
-                      path_name, syms[i].size, syms[i].shndx,
-                      syms[i].value);
+            const char *strings =
+                (char *) elf_buff + shdr[shdr_sym->link].offset;
+
+            if (debug_info) {
+                klogd("ELF(%s): shdr_sym=0x%016lx, syms=0x%016lx, strings=0x%016lx\n",
+                      path_name, shdr_sym, syms, strings);
+            }
+
+            for (uint64_t i = 0; i < shdr_sym->size / sizeof(elf_sym_t);
+                 i += 1) {
+                if (strcmp("main", strings + syms[i].name) == 0) {
+                    klogd("ELF(%s): Found entry function (main) with len %ld, "
+                          "session idx %ld, value 0x%016lx\n",
+                          path_name, syms[i].size, syms[i].shndx,
+                          syms[i].value);
+                }
             }
         }
     }
@@ -389,7 +462,9 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
     klogd("ELF(%s): Read header with phnum %ld, shnum %ld, entry 0x%016lx\n",
           path_name, hdr.phnum, hdr.shnum, hdr.entry);
 
-    /* It is time to free phdr, phaddr, shdr and elf_buff when process is dead. */
+    if (!keep_token)
+        vfs_file_release(elf_tok, elf_buff);
+    /* phdr, phaddr and shdr live until the process address space is freed. */
     return 0;
 
   err_exit:
@@ -404,8 +479,8 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
         kmfree(phaddr);
     if (shdr)
         kmfree(shdr);
-    if (elf_buff)
-        kmfree(elf_buff);
+    if (!keep_token)
+        vfs_file_release(elf_tok, elf_buff);
 
     return -1;
 }

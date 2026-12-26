@@ -1064,7 +1064,7 @@ static char *buf_read_str(const uint8_t *buf, uint64_t buflen, uint64_t * pos)
 
 #define VFS_STORE_PATH      "/.vfs-store"
 #define VFS_STORE_ADDR      0x22000000
-#define VFS_STORE_BUF       EXT2_IO_BUF_SIZE
+#define VFS_STORE_BUF       (64 * 1024)
 #define VFS_STORE_MAX       (1024 * 1024)
 #define VFS_STORE_MAGIC     0x3153465648ULL     /* "HVFS1" */
 #define VFS_STORE_VERSION   3

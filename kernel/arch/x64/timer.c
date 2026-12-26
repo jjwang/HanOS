@@ -135,10 +135,12 @@ uint8_t apic_timer_init(uint64_t cpu_id)
     /* If we do not sleep enough time, the whole system will halt when
      * running in QEMU-KVM mode.
      */
+    /* The calibration sleep is 100 ms, so scale the elapsed decrement
+     * count by 10 to recover the per-second raw bus rate. */
     hpet_sleep(100);
 
     base_freq[id] =
-        ((UINT32_MAX - apic_read_reg(APIC_REG_TIMER_CCR)) * 2) * divisor[id];
+        ((UINT32_MAX - apic_read_reg(APIC_REG_TIMER_CCR)) * 10) * divisor[id];
 
     klogi("CPU %ld: APIC timer base frequency: %ld Hz. Divisor: 4. IRQ %ld.\n",
           cpu_id, base_freq[id], v);

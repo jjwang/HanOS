@@ -135,32 +135,3 @@ int64_t initrd_load(const char *path, uint8_t **out_buf, uint64_t *out_len)
 {
     return initrd_read(path, true, out_buf, out_len);
 }
-
-int64_t initrd_load_data(const char *path, uint8_t **out_buf,
-                         uint64_t *out_len)
-{
-    return initrd_read(path, false, out_buf, out_len);
-}
-
-int64_t initrd_load_wallpaper(uint32_t width, uint32_t height,
-                              uint8_t **out_buf, uint64_t *out_len)
-{
-    char path[96];
-    uint8_t *buf = NULL;
-    uint64_t len = 0;
-
-    snprintf(path, sizeof(path),
-             "/usr/share/wallpapers/wallpaper-galaxy-%ux%u.argb",
-             (unsigned) width, (unsigned) height);
-    if (initrd_read(path, false, &buf, &len) != 0 || buf == NULL
-        || len != (uint64_t) width * (uint64_t) height * 4) {
-        if (buf != NULL)
-            kmfree(buf);
-        *out_buf = NULL;
-        *out_len = 0;
-        return -1;
-    }
-    *out_buf = buf;
-    *out_len = len;
-    return 0;
-}

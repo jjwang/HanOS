@@ -21,6 +21,7 @@
 
 #include <proc/process.h>
 #include <proc/sched.h>
+#include <proc/syscall.h>
 #include <fs/vfs.h>
 #include <router/router.h>
 #include <ipc/ipc.h>
@@ -278,6 +279,9 @@ process_t *process_fork(process_t * tp)
 
     memcpy(tc, tp, sizeof(process_t));
     tc->fpu_state = NULL;
+    tc->epoll_cache_sid = 0;
+    tc->epoll_cache_gen = 0;
+    tc->epoll_cache_n = 0;
     tc->fpu_state = fpu_state_alloc();
     if (tc->fpu_state != NULL && tp->fpu_state != NULL)
         memcpy(tc->fpu_state, tp->fpu_state, 512);
@@ -369,6 +373,9 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
         fpu_save(tp->fpu_state);
     memcpy(tc, tp, sizeof(process_t));
     tc->fpu_state = NULL;
+    tc->epoll_cache_sid = 0;
+    tc->epoll_cache_gen = 0;
+    tc->epoll_cache_n = 0;
 
     tc->cwd = NULL;
     process_set_cwd(tc, tp->cwd);
@@ -441,6 +448,12 @@ static void addrspace_destroy(addrspace_t * as)
           (uint64_t) VIRT_TO_PHYS((uint64_t) as->PML4), as->refs);
 
     vma_destroy(as, &as->vmas);
+    for (int i = 0; i < 4; i++) {
+        if (as->exec_cache_refs[i] != NULL) {
+            vfs_file_release(as->exec_cache_refs[i], NULL);
+            as->exec_cache_refs[i] = NULL;
+        }
+    }
     addrspace_owned_destroy(as);
 
     uint64_t table_count = vec_length(&as->page_tables);
@@ -559,6 +572,7 @@ void process_free(process_t * t)
     }
 
     process_table_remove(t);
+    tty_pgrp_forget(t->pid);
 
     kmfree_pages((void *) t->kstack_limit, __func__, __LINE__);
     if (t->fpu_state != NULL)

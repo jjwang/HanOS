@@ -105,7 +105,8 @@ typedef struct {
     uint64_t fgcolor;           /**< Default foreground colour. */
     uint64_t bgcolor;           /**< Default background colour. */
 
-    /* Initrd (ustar archive) granted to the VFS server, mapped read-only. */
+    /* Initrd (ustar archive) mapped read-only for the VFS, console and GPU
+     * servers, which locate files in userspace. */
     uint64_t initrd_vaddr;      /**< Initrd virtual address. */
     uint64_t initrd_size;       /**< Initrd size in bytes. */
 
@@ -152,13 +153,4 @@ typedef struct {
     uint64_t misc_hpet_base;    /**< HPET counter at hpet_init. */
     uint64_t misc_boot_time;    /**< Boot wall-clock in seconds. */
     char misc_version[32];      /**< HanOS version string. */
-
-    /* Terminal font (JetBrains Mono) extracted from the initrd and mapped. */
-    uint64_t mono_vaddr;        /**< Mapped monospace font bytes. */
-    uint64_t mono_size;         /**< Monospace font size in bytes. */
-
-    /* Pre-scaled ARGB desktop wallpaper matching the framebuffer geometry. */
-    uint64_t wp_vaddr;          /**< Mapped wallpaper pixels. */
-    uint64_t wp_size;           /**< Wallpaper byte size. */
-    uint64_t ports_image;       /**< Initrd carries /etc/ports-image. */
 } bootinfo_t;

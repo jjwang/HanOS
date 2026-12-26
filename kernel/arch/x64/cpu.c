@@ -75,6 +75,53 @@ bool cpuid_check_feature(cpuid_feature_t feature)
     return false;
 }
 
+/* Request the highest available performance state so the firmware or HWP
+ * defaults do not keep the core at a low duty frequency during CPU-bound
+ * work. */
+static void cpu_perf_init(uint64_t cpuno)
+{
+    uint32_t a, b, c, d;
+
+    cpuid(1, 0, &a, &b, &c, &d);
+    bool eist = (c & (1u << 7)) != 0;
+
+    cpuid(6, 0, &a, &b, &c, &d);
+    bool hwp = (a & (1u << 7)) != 0;
+
+    if (!eist) {
+        klogi("CPU %ld: perf control unavailable (hwp %d)\n", cpuno,
+              (int) hwp);
+        return;
+    }
+
+    uint64_t pi = read_msr(0xce);       /* MSR_PLATFORM_INFO */
+    uint32_t max_ratio = (uint32_t) ((pi >> 8) & 0xff);
+
+    if (max_ratio != 0)
+        write_msr(0x199, (uint64_t) max_ratio << 8);    /* IA32_PERF_CTL */
+
+    if (hwp) {                  /* HWP (hardware P-state control) */
+        uint64_t pme = read_msr(0x770); /* IA32_PM_ENABLE */
+
+        if (!(pme & 1))
+            write_msr(0x770, pme | 1);
+        uint64_t cap = read_msr(0x771); /* IA32_HWP_CAPABILITIES */
+        uint32_t highest = (uint32_t) (cap & 0xff);
+
+        if (highest != 0) {
+            uint64_t req = (uint64_t) highest
+                | ((uint64_t) highest << 8)
+                | ((uint64_t) highest << 16);
+
+            write_msr(0x774, req);      /* IA32_HWP_REQUEST */
+        }
+        klogi("CPU %ld: HWP highest %u max ratio %u\n", cpuno, highest,
+              max_ratio);
+    } else {
+        klogi("CPU %ld: perf control max ratio %u\n", cpuno, max_ratio);
+    }
+}
+
 void cpu_init(uint64_t cpuno)
 {
     uint64_t patval, vcr0, vcr4;
@@ -188,6 +235,7 @@ void cpu_init(uint64_t cpuno)
         cpu_model_name[48] = '\0';
         klogi("CPU %ld: %s\n", cpuno, cpu_model_name);
     }
+    cpu_perf_init(cpuno);
 }
 
 char *cpu_get_model_name()

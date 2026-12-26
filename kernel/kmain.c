@@ -59,6 +59,10 @@
 #include <srv/block_srv.h>
 #include <srv/vfs_srv.h>
 #include <srv/pipe_srv.h>
+#include <srv/event_srv.h>
+#include <srv/epoll_srv.h>
+#include <srv/memfd_srv.h>
+#include <srv/signalfd_srv.h>
 #include <srv/process_srv.h>
 #include <srv/net_srv.h>
 #include <srv/misc_srv.h>
@@ -118,6 +122,26 @@ void done(void)
     for (;;) {
         asm volatile ("hlt;");
     }
+}
+
+_Noreturn static void preload_thread(pid_t pid)
+{
+    static const char *const files[] = {
+        "/data/bin/g++",
+        "/data/bin/../libexec/gcc/x86_64-hanos/10.2.0/cc1plus",
+        "/data/bin/../libexec/gcc/x86_64-hanos/10.2.0/as",
+        "/data/bin/../libexec/gcc/x86_64-hanos/10.2.0/ld",
+        "/data/bin/../libexec/gcc/x86_64-hanos/10.2.0/collect2",
+    };
+
+    (void) pid;
+    /* Let login and the desktop settle before warming the executable cache. */
+    sched_sleep(1000);
+    for (unsigned i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        vfs_preload_file(files[i]);
+        sched_sleep(10);
+    }
+    sched_park_forever();
 }
 
 _Noreturn void kshell(pid_t pid)
@@ -225,6 +249,14 @@ _Noreturn void kshell(pid_t pid)
         klogw("vfs: server failed to start\n");
     if (!pipe_server_start())
         klogw("pipe: server failed to start\n");
+    if (!event_server_start())
+        klogw("event: server failed to start\n");
+    if (!signalfd_server_start())
+        klogw("signalfd: server failed to start\n");
+    if (!epoll_server_start())
+        klogw("epoll: server failed to start\n");
+    if (!memfd_server_start())
+        klogw("memfd: server failed to start\n");
     if (!process_server_start())
         klogw("process: server failed to start\n");
     if (!net_server_start())
@@ -240,6 +272,9 @@ _Noreturn void kshell(pid_t pid)
     /* Confirm the misc service answers the moved syscalls through the router. */
     (void) misc_selftest();
     (void) signalfd_selftest();
+    (void) eventfd_selftest();
+    (void) epoll_selftest();
+    (void) memfd_selftest();
     (void) mm_selftest();
 
     /* Finish USB enumeration before the shell so the device lines belong to
@@ -252,17 +287,18 @@ _Noreturn void kshell(pid_t pid)
     block_server_probe_start();
     block_server_probe_wait();
     console_wait_idle();
+
+    /* Warm the executable cache in the background so the toolchain does not
+     * pay USB reads on every compile. */
+    process_t *tpreload = sched_new("preload", preload_thread, false);
+
+    if (tpreload != NULL)
+        sched_add(tpreload);
     sched_execve("/bin/init", NULL, NULL, "/root");
 
-    /* This should be idle process which frees resources of all dead processes */
-    process_t *t = sched_get_current_process();
-    if (t != NULL) {
-        process_idle(t->pid);
-    } else {
-        while (true) {
-            done();
-        }
-    }
+    /* The boot thread is not a registered idle process; park it as a sleeper
+     * so it never stays runnable and steals scheduler slices. */
+    sched_park_forever();
 }
 
 /* This is HanOS kernel's entry point. */

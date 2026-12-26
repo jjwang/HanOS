@@ -82,8 +82,9 @@ void router_owner_died(pid_t pid)
     }
 }
 
-bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
-                            ipc_msg_t *rep, time_t timeout_ms)
+static bool router_forward_impl(service_id_t id, const ipc_msg_t *req,
+                                ipc_msg_t *rep, time_t timeout_ms,
+                                kernel_object_t ** out_obj)
 {
     endpoint_t *ep = router_lookup(id);
     process_t *cur = sched_get_current_process();
@@ -150,11 +151,42 @@ bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
         return false;
     }
 
-    int32_t r = ipc_recv_timeout(reply, rep, timeout_ms);
+    if (out_obj == NULL) {
+        int32_t r = ipc_recv_timeout(reply, rep, timeout_ms);
+
+        if (r != 0)
+            kloge("router: service %u reply timeout\n", (unsigned) id);
+        object_unref(endpoint_object(reply));
+        return r == 0;
+    }
+
+    kernel_object_t *robj[2];
+    uint32_t rrights[2];
+    uint8_t count = 0;
+    int32_t r = ipc_recv_timeout_objs(reply, rep, robj, rrights, &count,
+                                      timeout_ms);
+
     if (r != 0)
         kloge("router: service %u reply timeout\n", (unsigned) id);
     object_unref(endpoint_object(reply));
-    return r == 0;
+    *out_obj = NULL;
+    if (r == 0 && count > 0)
+        *out_obj = robj[0];
+    for (uint8_t i = (count > 0) ? 1 : 0; i < count; i++)
+        object_unref(robj[i]);
+    return r == 0 && *out_obj != NULL;
+}
+
+bool router_forward_timeout(service_id_t id, const ipc_msg_t *req,
+                            ipc_msg_t *rep, time_t timeout_ms)
+{
+    return router_forward_impl(id, req, rep, timeout_ms, NULL);
+}
+
+bool router_forward_obj(service_id_t id, const ipc_msg_t *req,
+                        ipc_msg_t *rep, kernel_object_t ** out_obj)
+{
+    return router_forward_impl(id, req, rep, 5000, out_obj);
 }
 
 bool router_forward(service_id_t id, const ipc_msg_t *req, ipc_msg_t *rep)

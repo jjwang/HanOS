@@ -34,8 +34,7 @@ static bool console_active = false;
 static pid_t console_spawner = PID_MAX;
 static uint64_t console_fb_size = 0;
 #define CONSOLE_FB_VADDR    0x20000000UL
-#define CONSOLE_MONO_VADDR  0x31000000UL
-#define CONSOLE_WP_VADDR    0x32000000UL
+#define CONSOLE_INITRD_VADDR 0x33000000UL
 
 /* Output from kprintf() is buffered here and forwarded by a kernel thread.
  * A syscall runs with interrupts disabled, so kprintf() must never wait for
@@ -87,37 +86,16 @@ static void console_spawn_attach(process_t * tc)
     vmm_map(tc->addrspace, CONSOLE_FB_VADDR, fb->bg_phys,
             NUM_PAGES(console_fb_size), VMM_FLAGS_FB_WC | VMM_FLAG_USER);
 
-    /* Map just the terminal font so the console paints instantly, without
-     * waiting for the VFS to come up. The PMM now locks its bitmap, so this
-     * fixed mapping is no longer cleared by a concurrent table allocation. */
-    uint8_t *mono_buf = NULL;
-    uint64_t mono_len = 0;
+    /* Map the raw initrd read-only; the console server finds its font,
+     * wallpaper and ports marker in userspace. */
+    void *iaddr = NULL;
+    uint64_t isize = 0;
 
-    if (initrd_load_data("/usr/share/fonts/JetBrainsMono.ttf", &mono_buf,
-                       &mono_len) == 0 && mono_buf != NULL) {
-        vmm_map(tc->addrspace, CONSOLE_MONO_VADDR,
-                VIRT_TO_PHYS((uint64_t) mono_buf), NUM_PAGES(mono_len),
+    initrd_get(&iaddr, &isize);
+    if (iaddr != NULL && isize != 0) {
+        vmm_map(tc->addrspace, CONSOLE_INITRD_VADDR,
+                VIRT_TO_PHYS((uint64_t) iaddr), NUM_PAGES(isize),
                 VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
-        uint64_t holes = 0, first = 0;
-        for (uint64_t va = CONSOLE_MONO_VADDR;
-             va < CONSOLE_MONO_VADDR + mono_len; va += PAGE_SIZE) {
-            if (vmm_query(tc->addrspace, va) == 0) {
-                if (holes == 0)
-                    first = va;
-                holes++;
-            }
-        }
-        klogi("console: mono map %lu bytes pages %u holes %lu first %lx\n",
-              mono_len, (unsigned) NUM_PAGES(mono_len), holes, first);
-    }
-
-    uint8_t *wp_buf = NULL;
-    uint64_t wp_len = 0;
-
-    if (initrd_load_wallpaper(fb->width, fb->height, &wp_buf, &wp_len) == 0) {
-        vmm_map(tc->addrspace, CONSOLE_WP_VADDR, VIRT_TO_PHYS((uint64_t) wp_buf),
-                NUM_PAGES(wp_len), VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
-        klogi("console: wallpaper map %lu bytes\n", wp_len);
     }
 
     handle_t h = handle_alloc(&tc->handles, endpoint_object(console_in_ep),
@@ -150,16 +128,8 @@ static void console_spawn_attach(process_t * tc)
     bi->fb_pitch = fb->pitch;
     bi->fb_size = console_fb_size;
     bi->desktop = 0;
-    bi->mono_vaddr = (mono_buf != NULL) ? CONSOLE_MONO_VADDR : 0;
-    bi->mono_size = mono_len;
-    bi->wp_vaddr = (wp_buf != NULL) ? CONSOLE_WP_VADDR : 0;
-    bi->wp_size = wp_len;
-
-    uint8_t *pi_buf = NULL;
-    uint64_t pi_len = 0;
-    int64_t pi_rc = initrd_load_data("/etc/ports-image", &pi_buf, &pi_len);
-
-    bi->ports_image = (pi_rc == 0) ? 1 : 0;
+    bi->initrd_vaddr = (iaddr != NULL) ? CONSOLE_INITRD_VADDR : 0;
+    bi->initrd_size = isize;
     bi->gpu_gen9 = gpu_srv_gen9() ? 1 : 0;
     bi->fgcolor = DEFAULT_FGCOLOR;
     bi->bgcolor = DEFAULT_BGCOLOR;

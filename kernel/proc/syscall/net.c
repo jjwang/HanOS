@@ -293,6 +293,9 @@ static bool anc_is_kobj(int32_t svc)
         || svc == SVC_MEMFD;
 }
 
+/* SCM_RIGHTS reference tracking only covers eventfd, epoll, signalfd and
+ * memfd, so no arbitrary server descriptors cross the socket passing path. */
+
 static int anc_push(int32_t target, const anc_bundle_t *b)
 {
     if (target <= 0 || target >= ANC_MAX || b->n == 0)

@@ -41,7 +41,7 @@
 
 #define GPU_MMIO_VADDR      0x30000000UL
 #define GPU_APERTURE_VADDR  0x40000000UL
-#define GPU_WP_VADDR        0x32000000UL
+#define GPU_INITRD_VADDR    0x50000000UL
 
 vec_extern(pci_device_t, pci_devices);
 
@@ -119,13 +119,14 @@ static void gpu_spawn_attach(process_t *tc)
             NUM_PAGES(bar.size), VMM_FLAGS_MMIO | VMM_FLAG_USER);
 
     fb_info_t *fb = fb_get();
-    uint8_t *wp_buf = NULL;
-    uint64_t wp_len = 0;
+    void *iaddr = NULL;
+    uint64_t isize = 0;
 
-    if (fb != NULL
-        && initrd_load_wallpaper(fb->width, fb->height, &wp_buf, &wp_len) == 0) {
-        vmm_map(tc->addrspace, GPU_WP_VADDR, VIRT_TO_PHYS((uint64_t) wp_buf),
-                NUM_PAGES(wp_len), VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
+    initrd_get(&iaddr, &isize);
+    if (iaddr != NULL && isize != 0) {
+        vmm_map(tc->addrspace, GPU_INITRD_VADDR,
+                VIRT_TO_PHYS((uint64_t) iaddr), NUM_PAGES(isize),
+                VMM_FLAGS_DEFAULT | VMM_FLAG_USER);
     }
 
     handle_t h = handle_alloc(&tc->handles, endpoint_object(gpu_ep),
@@ -162,8 +163,8 @@ static void gpu_spawn_attach(process_t *tc)
     bi->gpu_boot_fb_width = fb->width;
     bi->gpu_boot_fb_height = fb->height;
     bi->gpu_boot_fb_pitch = fb->pitch;
-    bi->wp_vaddr = (wp_buf != NULL) ? GPU_WP_VADDR : 0;
-    bi->wp_size = wp_len;
+    bi->initrd_vaddr = (iaddr != NULL) ? GPU_INITRD_VADDR : 0;
+    bi->initrd_size = isize;
     gpu_fill_mode(bi);
 
     tc->bootinfo = bi;

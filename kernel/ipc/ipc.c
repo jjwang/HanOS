@@ -150,6 +150,14 @@ int32_t ipc_notify(endpoint_t *ep, const ipc_msg_t *msg)
     return 0;
 }
 
+static bool ipc_signal_pending(void)
+{
+    process_t *t = sched_get_current_process();
+
+    return t != NULL
+        && __atomic_load_n(&t->signals.pending.sig, __ATOMIC_RELAXED) != 0;
+}
+
 int32_t ipc_recv_objs(endpoint_t *ep, ipc_msg_t *msg,
                   kernel_object_t **objs, uint32_t *rights, uint8_t *count)
 {
@@ -157,6 +165,8 @@ int32_t ipc_recv_objs(endpoint_t *ep, ipc_msg_t *msg,
         return -1;
 
     for (;;) {
+        if (ipc_signal_pending())
+            return -1;
         sched_wait_key_begin(ep);
         if (ipc_try_recv_objs(ep, msg, objs, rights, count) == 0) {
             sched_wait_key_cancel();
@@ -190,6 +200,10 @@ int32_t ipc_recv_timeout_objs(endpoint_t *ep, ipc_msg_t *msg,
         deadline = hpet_get_nanos() + MILLIS_TO_NANOS(timeout_ms);
 
     for (;;) {
+        if (ipc_signal_pending()) {
+            sched_wait_key_cancel();
+            return -1;
+        }
         sched_wait_key_begin(ep);
         if (ipc_try_recv_objs(ep, msg, objs, rights, count) == 0) {
             sched_wait_key_cancel();

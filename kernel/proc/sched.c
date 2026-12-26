@@ -43,9 +43,8 @@
 #include <arch/x64/cpu.h>
 #include <arch/x64/serial.h>
 #include <srv/process_srv.h>
-#include <printf.h>
 
-#define TIMESLICE_DEFAULT       MILLIS_TO_NANOS(1)
+#define TIMESLICE_DEFAULT       MILLIS_TO_NANOS(4)
 
 /* Per-CPU scheduler state. Each core owns a run queue holding the processes
  * assigned to it (ready, sleeping or dying) plus the process currently running.
@@ -199,12 +198,17 @@ void do_context_switch(void *stack, int64_t mode)
     spinlock_acquire(&(run_queue_lock[cpu_id]));
 
     process_t *curr = running_process[cpu_id];
+    process_t *prev = curr;
+
+
 
     if (curr != NULL && curr->kstack_limit != NULL
         && *(volatile uint64_t *) curr->kstack_limit != STACK_CANARY)
         kpanic("sched: kernel stack overflow in pid %ld\n", curr->pid);
 
-    if (curr != NULL && curr->fpu_state != NULL)
+    /* Fork snapshots the FPU area; a plain timer tick that selects the same
+     * process keeps the live state and skips the save/restore. */
+    if (curr != NULL && mode == SCHED_SWITCH_FORK && curr->fpu_state != NULL)
         fpu_save(curr->fpu_state);
 
     if (curr != NULL) {
@@ -241,13 +245,17 @@ void do_context_switch(void *stack, int64_t mode)
      * the core like any other runnable process. Picking an expired sleeper only
      * when nothing else is ready lets a perpetually runnable process (a server
      * polling loop, the UI thread) starve timed sleepers indefinitely. */
+    uint64_t now_ns = 0;
+
     for (int64_t i = 0; i < queue_len; i++) {
         process_t *t = vec_at(&run_queues[cpu_id], i);
-        if (t->status == PROC_SLEEPING
-            && t->wakeup_time > 0
-            && hpet_get_nanos() >= t->wakeup_time) {
-            t->status = PROC_READY;
-            t->wakeup_time = 0;
+        if (t->status == PROC_SLEEPING && t->wakeup_time > 0) {
+            if (now_ns == 0)
+                now_ns = hpet_get_nanos();
+            if (now_ns >= t->wakeup_time) {
+                t->status = PROC_READY;
+                t->wakeup_time = 0;
+            }
         }
     }
 
@@ -301,33 +309,46 @@ void do_context_switch(void *stack, int64_t mode)
 
     spinlock_release(&(run_queue_lock[cpu_id]));
 
-    uint64_t next_cr3 = (next->addrspace == NULL)
-        ? VIRT_TO_PHYS((uint64_t) kaddrspace.PML4)
-        : VIRT_TO_PHYS((uint64_t) next->addrspace->PML4);
-    uint64_t cur_cr3;
+    uint64_t load_cr3 = 0;
 
-    read_cr("cr3", &cur_cr3);
+    if (next != prev) {
+        uint64_t next_cr3 = (next->addrspace == NULL)
+            ? VIRT_TO_PHYS((uint64_t) kaddrspace.PML4)
+            : VIRT_TO_PHYS((uint64_t) next->addrspace->PML4);
+        uint64_t cur_cr3 = 0;
 
-    /* A dead address space's PML4 physical page is reused for a new one, so
-     * the two processes carry the same CR3 value. Loading CR3 with an unchanged
-     * value need not invalidate the TLB, which left the new process reading a
-     * dead process's stale mapping (faults at the anon and brk base addresses).
-     * Flush explicitly when the value does not change. */
-    if ((cur_cr3 & ~0xfffULL) == (next_cr3 & ~0xfffULL)) {
-        uint64_t cr4;
+        if (prev == NULL) {
+            load_cr3 = next_cr3;
+        } else if (prev->addrspace != next->addrspace) {
+            read_cr("cr3", &cur_cr3);
+            if ((cur_cr3 & ~0xfffULL) != (next_cr3 & ~0xfffULL)) {
+                load_cr3 = next_cr3;
+            } else {
+                /* A reused PML4 page keeps the same CR3 value; flush the TLB
+                 * explicitly so the new address space never sees stale entries. */
+                uint64_t cr4;
 
-        read_cr("cr4", &cr4);
-        /* Toggling CR4.PGE invalidates the whole TLB (globals included). Write
-         * the flipped value then the original so the toggle is real in either
-         * PGE state. */
-        write_cr("cr4", cr4 ^ (1ULL << 7));
-        write_cr("cr4", cr4);
+                read_cr("cr4", &cr4);
+                write_cr("cr4", cr4 ^ (1ULL << 7));
+                write_cr("cr4", cr4);
+            }
+        }
+        if (prev != NULL && prev->fpu_state != NULL)
+            fpu_save(prev->fpu_state);
+        if (next->fpu_state != NULL)
+            fpu_restore(next->fpu_state);
     }
 
-    if (next != NULL && next->fpu_state != NULL)
-        fpu_restore(next->fpu_state);
+    exit_context_switch(next->context, load_cr3);
+}
 
-    exit_context_switch(next->context, next_cr3);
+_Noreturn void sched_park_forever(void)
+{
+    static int park_key;
+
+    sched_wait_key_begin(&park_key);
+    for (;;)
+        sched_wait_key_commit_infinite();
 }
 
 uint64_t sched_cpu_switch_seq(uint16_t cpu)

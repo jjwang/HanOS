@@ -84,6 +84,10 @@ static uint64_t tty_ep;
 static uint64_t fat_ep;
 static uint64_t ext_ep;
 static uint64_t net_ep;
+static uint64_t event_ep;
+static uint64_t signalfd_ep;
+static uint64_t epoll_ep;
+static uint64_t memfd_ep;
 
 static uint64_t ep_for_svc(int32_t svc)
 {
@@ -102,6 +106,26 @@ static uint64_t ep_for_svc(int32_t svc)
             net_ep = (uint64_t) sys_service_endpoint(SVC_NET_ID);
         return net_ep;
     }
+    if (svc == SVC_EVENT_ID) {
+        if (event_ep == 0)
+            event_ep = (uint64_t) sys_service_endpoint(SVC_EVENT_ID);
+        return event_ep;
+    }
+    if (svc == SVC_SIGNALFD_ID) {
+        if (signalfd_ep == 0)
+            signalfd_ep = (uint64_t) sys_service_endpoint(SVC_SIGNALFD_ID);
+        return signalfd_ep;
+    }
+    if (svc == SVC_EPOLL_ID) {
+        if (epoll_ep == 0)
+            epoll_ep = (uint64_t) sys_service_endpoint(SVC_EPOLL_ID);
+        return epoll_ep;
+    }
+    if (svc == SVC_MEMFD_ID) {
+        if (memfd_ep == 0)
+            memfd_ep = (uint64_t) sys_service_endpoint(SVC_MEMFD_ID);
+        return memfd_ep;
+    }
     return 0;
 }
 
@@ -117,6 +141,14 @@ static uint64_t close_tag_for_svc(int32_t svc)
         return EXT2_CLOSE;
     if (svc == SVC_NET_ID)
         return NET_CLOSE;
+    if (svc == SVC_EVENT_ID)
+        return EVENT_CLOSE;
+    if (svc == SVC_SIGNALFD_ID)
+        return SIGNALFD_CLOSE;
+    if (svc == SVC_EPOLL_ID)
+        return EPOLL_CLOSE;
+    if (svc == SVC_MEMFD_ID)
+        return MEMFD_CLOSE;
     return 0;
 }
 
@@ -128,13 +160,21 @@ static uint64_t ref_tag_for_svc(int32_t svc)
         return EXT2_FD_REF;
     if (svc == SVC_NET_ID)
         return NET_FD_REF;
+    if (svc == SVC_EVENT_ID)
+        return EVENT_REF;
+    if (svc == SVC_SIGNALFD_ID)
+        return SIGNALFD_REF;
+    if (svc == SVC_EPOLL_ID)
+        return EPOLL_REF;
+    if (svc == SVC_MEMFD_ID)
+        return MEMFD_REF;
     return 0;
 }
 
 static bool svc_is_kobj(int32_t svc)
 {
-    return svc == SVC_EVENT_ID || svc == SVC_EPOLL_ID
-        || svc == SVC_SIGNALFD_ID || svc == SVC_MEMFD_ID;
+    (void) svc;
+    return false;
 }
 
 static void fd_close_one(proc_fd_t * e)

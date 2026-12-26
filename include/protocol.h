@@ -156,6 +156,51 @@ typedef struct {
     uint64_t free;              /* bytes */
 } mm_stats_t;
 
+/* Eventfd server (SVC_EVENT). Object ids are server-side; the kernel keeps
+ * only the fd table entry and forwards reads, writes, polling and reference
+ * counts here. */
+#define EVENT_CREATE        0xD0        /* words[0]=initval, words[1]=semaphore;
+                                           out: words[1]=id */
+#define EVENT_READ          0xD1        /* words[0]=id; out: words[1]=value */
+#define EVENT_WRITE         0xD2        /* words[0]=id, words[1]=value */
+#define EVENT_CLOSE         0xD3        /* words[0]=id; drop a reference */
+#define EVENT_REF           0xD4        /* words[0]=id; add a reference */
+#define EVENT_POLL          0xD5        /* words[0]=id, words[1]=events;
+                                           out: words[1]=revents */
+#define EVENT_POLL_WAIT     0xD6        /* words[0]=id, words[1]=wake key,
+                                           words[2]=events */
+
+/* Signalfd server (SVC_SIGNALFD). Owns descriptor masks and references; the
+ * kernel keeps pending signal state and reads the mask here when filtering. */
+#define SIGNALFD_CREATE     0xE0        /* words[0]=mask; out: words[1]=id */
+#define SIGNALFD_SET_MASK   0xE1        /* words[0]=id, words[1]=mask */
+#define SIGNALFD_GET_MASK   0xE2        /* words[0]=id; out: words[1]=mask */
+#define SIGNALFD_REF        0xE3        /* words[0]=id; add a reference */
+#define SIGNALFD_CLOSE      0xE4        /* words[0]=id; drop a reference */
+
+/* Epoll server (SVC_EPOLL). Owns epoll objects and watched fd entries; the
+ * kernel supplies readiness and wakeups for the calling process's fd table. */
+#define EPOLL_CREATE        0xF0        /* out: words[1]=id */
+#define EPOLL_CTL           0xF1        /* words[0]=id, words[1]=op,
+                                           words[2]=fd, words[3]=events,
+                                           words[4]=data */
+#define EPOLL_LIST          0xF2        /* words[0]=id; xfer[1]=item buffer;
+                                           out: words[1]=item count */
+#define EPOLL_REF           0xF3        /* words[0]=id; add a reference */
+#define EPOLL_CLOSE         0xF4        /* words[0]=id; drop a reference */
+#define EPOLL_ITEM_MAX      32
+#define EPOLL_ITEM_SIZE     16
+
+/* Memfd server (SVC_MEMFD). Owns memfd sizes, refs and memory-object
+ * handles; GET_MEM transfers a duplicate backing handle to the kernel. */
+#define MEMFD_CREATE        0xF8        /* out: words[1]=id */
+#define MEMFD_REF           0xF9        /* words[0]=id; add a reference */
+#define MEMFD_CLOSE         0xFA        /* words[0]=id; drop a reference */
+#define MEMFD_TRUNCATE      0xFB        /* words[0]=id, words[1]=length */
+#define MEMFD_SIZE          0xFC        /* words[0]=id; out: words[1]=size */
+#define MEMFD_GET_MEM       0xFD        /* words[0]=id; out: words[1]=size,
+                                           xfer[0]=memory-object handle */
+
 /* Pipe server. Transfers up to PIPE_INLINE_MAX bytes travel inline in
  * words[2..]; larger ones in a memory object in xfer[1]. A read or write that
  * cannot make progress returns PIPE_EAGAIN in words[0]. */
@@ -246,7 +291,7 @@ typedef struct {
                                            words[2]=blocks, words[3]=bfree,
                                            words[4]=files, words[5]=ffree */
 #define VFS_REDIRECT_EXT    101         /* path belongs to the ext2 mount */
-#define EXT2_IO_BUF_SIZE    (64 * 1024) /* request buffer for a bulk transfer */
+#define EXT2_IO_BUF_SIZE    (256 * 1024) /* request buffer for a bulk transfer */
 #define EXT2_IO_DATA_OFF    4096        /* payload offset inside it */
 #define EXT2_PATH_MAX       512
 
