@@ -31,6 +31,7 @@
 
 /* Where the server maps an incoming memory object (path or data). */
 #define VFS_BUF_VADDR       0x20000000
+#define VFS_MAP_VADDR       0x24000000
 #define VFS_NAME_MAX        100
 #define VFS_FD_INIT         16
 #define VFS_MAX_ENTS        16384
@@ -153,6 +154,75 @@ static struct {
 static int32_t fd_cap;
 
 static bootinfo_t bi;
+
+static uint64_t idx_size(int32_t i);
+
+#define VFS_MAP_CACHE_SLOTS 16
+#define VFS_MAP_MAX_FILE    (32 * 1024 * 1024)
+
+typedef struct {
+    bool used;
+    int32_t ent;
+    uint64_t size;
+    int64_t memh;
+    uint32_t age;
+} vfs_map_cache_t;
+
+static vfs_map_cache_t map_cache[VFS_MAP_CACHE_SLOTS];
+static uint32_t map_cache_age;
+
+static int64_t map_cache_get(int32_t ent, uint64_t *size_out)
+{
+    uint64_t size = idx_size(ent);
+
+    if (size == 0 || size > VFS_MAP_MAX_FILE || ent < 0 || ent >= ent_count
+        || ents[ent].deleted || ents[ent].off + size > bi.initrd_size)
+        return -1;
+    for (int32_t i = 0; i < VFS_MAP_CACHE_SLOTS; i++) {
+        vfs_map_cache_t *c = &map_cache[i];
+
+        if (c->used && c->ent == ent && c->size == size) {
+            c->age = ++map_cache_age;
+            *size_out = size;
+            return c->memh;
+        }
+    }
+    int64_t memh = sys_mem_alloc(size);
+
+    if (memh < 0)
+        return -1;
+    if (sys_mem_map(memh, VFS_MAP_VADDR, 3) != 0) {
+        sys_handle_close(memh);
+        return -1;
+    }
+    memcpy((void *) (uintptr_t) VFS_MAP_VADDR,
+           (const uint8_t *) (uintptr_t) bi.initrd_vaddr + ents[ent].off,
+           (size_t) size);
+    sys_mem_unmap(memh, VFS_MAP_VADDR);
+
+    int32_t slot = -1;
+    uint32_t oldest = 0xffffffffu;
+
+    for (int32_t i = 0; i < VFS_MAP_CACHE_SLOTS; i++) {
+        if (!map_cache[i].used) {
+            slot = i;
+            break;
+        }
+        if (map_cache[i].age < oldest) {
+            oldest = map_cache[i].age;
+            slot = i;
+        }
+    }
+    if (map_cache[slot].used && map_cache[slot].memh > 0)
+        sys_handle_close(map_cache[slot].memh);
+    map_cache[slot].used = true;
+    map_cache[slot].ent = ent;
+    map_cache[slot].size = size;
+    map_cache[slot].memh = memh;
+    map_cache[slot].age = ++map_cache_age;
+    *size_out = size;
+    return memh;
+}
 
 static uint64_t oct2bin(const uint8_t *p, int32_t n)
 {
@@ -1929,6 +1999,38 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         free(rel);
         sys_mem_unmap(memh, VFS_BUF_VADDR);
         sys_handle_close(memh);
+        return;
+    }
+
+    if (m->tag == VFS_MAP_FILE) {
+        int32_t fd = (int32_t) m->words[0];
+        uint64_t size = 0;
+        int64_t memh;
+        int64_t dup;
+
+        if (fd < 1 || fd > fd_cap || !fds[fd - 1].in_use
+            || fds[fd - 1].is_dir || fds[fd - 1].special) {
+            rep->words[0] = (uint64_t) (int64_t) -9;
+            return;
+        }
+        if (idx_is_dyn(fds[fd - 1].ent)) {
+            rep->words[0] = (uint64_t) (int64_t) -95;
+            return;
+        }
+        memh = map_cache_get(fds[fd - 1].ent, &size);
+        if (memh < 0) {
+            rep->words[0] = (uint64_t) (int64_t) -12;
+            return;
+        }
+        dup = sys_handle_dup(memh);
+        if (dup < 0) {
+            rep->words[0] = (uint64_t) (int64_t) -12;
+            return;
+        }
+        rep->words[0] = 0;
+        rep->words[1] = size;
+        rep->xfer[0] = (uint64_t) dup;
+        rep->xfer_count = 1;
         return;
     }
 

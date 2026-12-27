@@ -278,6 +278,12 @@ process_t *process_fork(process_t * tp)
         goto norm_exit;
 
     memcpy(tc, tp, sizeof(process_t));
+    bool do_vfork = tp->vfork_request;
+
+    tp->vfork_request = false;
+    tc->vfork_request = false;
+    tc->vfork_parent = 0;
+    tc->vfork_child = 0;
     tc->fpu_state = NULL;
     tc->epoll_cache_sid = 0;
     tc->epoll_cache_gen = 0;
@@ -297,18 +303,26 @@ process_t *process_fork(process_t * tp)
     tc->exit_status = 0;
     tc->exit_recorded = false;
     tc->signals.pending.sig = 0;    /* a child starts with no pending signal */
-    tc->addrspace = create_addrspace();
 
-    uint32_t len = vma_count(&tp->addrspace->vmas);
+    if (do_vfork) {
+        tc->addrspace = tp->addrspace;
+        __atomic_fetch_add(&tc->addrspace->refs, 1, __ATOMIC_ACQ_REL);
+        tc->vfork_parent = tp->pid;
+        __atomic_store_n(&tp->vfork_child, new_pid, __ATOMIC_RELEASE);
+    } else {
+        tc->addrspace = create_addrspace();
 
-    klogi("process_fork: totally %u memory blocks (parent #%ld, child #%ld)\n",
-          len, tp->pid, new_pid);
+        uint32_t len = vma_count(&tp->addrspace->vmas);
 
-    if (vma_clone(tc->addrspace, &tp->addrspace->vmas,
-                  &tc->addrspace->vmas) != 0
-        || addrspace_owned_clone(tc->addrspace, tp->addrspace) != 0) {
-        process_free(tc);
-        return NULL;
+        klogi("process_fork: totally %u memory blocks (parent #%ld, child #%ld)\n",
+              len, tp->pid, new_pid);
+
+        if (vma_clone(tc->addrspace, &tp->addrspace->vmas,
+                      &tc->addrspace->vmas) != 0
+            || addrspace_owned_clone(tc->addrspace, tp->addrspace) != 0) {
+            process_free(tc);
+            return NULL;
+        }
     }
 
     tc->pid = new_pid;
@@ -376,6 +390,9 @@ process_t *process_clone(process_t * tp, uint64_t flags, uint64_t stack,
     tc->epoll_cache_sid = 0;
     tc->epoll_cache_gen = 0;
     tc->epoll_cache_n = 0;
+    tc->vfork_request = false;
+    tc->vfork_parent = 0;
+    tc->vfork_child = 0;
 
     tc->cwd = NULL;
     process_set_cwd(tc, tp->cwd);

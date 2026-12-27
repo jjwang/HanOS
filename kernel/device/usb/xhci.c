@@ -1338,7 +1338,7 @@ static struct {
 /* Large enough to hold the kernel log produced before the USB serial adapter
  * enumerates, so those lines are not lost on machines whose only serial path
  * is the CH340/FTDI. */
-#define CH340_RING 32768
+#define CH340_RING (512 * 1024)
 static char ch340_ring[CH340_RING];
 static volatile uint32_t ch340_head, ch340_tail;
 

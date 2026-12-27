@@ -152,10 +152,7 @@ int32_t ipc_notify(endpoint_t *ep, const ipc_msg_t *msg)
 
 static bool ipc_signal_pending(void)
 {
-    process_t *t = sched_get_current_process();
-
-    return t != NULL
-        && __atomic_load_n(&t->signals.pending.sig, __ATOMIC_RELAXED) != 0;
+    return signal_pending_interrupt(sched_get_current_process());
 }
 
 int32_t ipc_recv_objs(endpoint_t *ep, ipc_msg_t *msg,

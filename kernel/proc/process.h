@@ -249,6 +249,9 @@ typedef struct process {
     process_mode_t mode;
     bool forked;
     bool fds_ready;                 /* child's fd table cloned after fork */
+    bool vfork_request;             /* parent asks fork to create a vfork child */
+    pid_t vfork_parent;             /* parent pid while a vfork child shares space */
+    pid_t vfork_child;              /* child pid the vfork parent is waiting for */
 
     /* Global process table chain (pid -> process lookup). */
     struct process *table_next;

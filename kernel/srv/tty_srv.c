@@ -21,6 +21,8 @@
 
 #include <kconfig.h>
 #include <lib/kmalloc.h>
+#include <errno.h>
+#include <arch/x64/cpu.h>
 #include <lib/klog.h>
 #include <srv/tty_srv.h>
 #include <srv/svc_monitor.h>
@@ -199,8 +201,10 @@ int64_t tty_server_read(void *buf, uint64_t len)
 
         /* The server defers an empty read instead of answering TTY_EAGAIN, so
          * this blocks until a key arrives and the reply wakes us. */
-        if (!router_forward_timeout(SVC_TTY, &req, &rep, -1))
+        if (!router_forward_timeout(SVC_TTY, &req, &rep, -1)) {
+            cpu_set_errno(EINTR);
             return -1;
+        }
 
         if ((int64_t) rep.words[0] == TTY_EAGAIN) {
             sched_sleep(1);

@@ -57,6 +57,8 @@ void sched_signal_deliver(void *frame);
 void sched_wake_process(process_t * t);
 void sched_mark_fds_ready(pid_t pid);
 void sched_wait_fds_ready(process_t *t);
+void sched_vfork_release(process_t *t);
+void sched_wait_vfork(process_t *t);
 process_t *sched_get_current_process(void);
 uint16_t sched_get_cpu_num(void);
 uint64_t sched_get_ticks(void);

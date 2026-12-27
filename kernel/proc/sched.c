@@ -439,6 +439,35 @@ static void sched_wake_child_waiter(pid_t parent_pid)
     }
 }
 
+void sched_vfork_release(process_t *t)
+{
+    if (t == NULL)
+        return;
+    pid_t pp = t->vfork_parent;
+
+    if (pp == 0)
+        return;
+    t->vfork_parent = 0;
+    process_t *p = process_lookup(pp);
+
+    if (p != NULL) {
+        __atomic_store_n(&p->vfork_child, 0, __ATOMIC_RELEASE);
+        sched_wake_key(p);
+    }
+}
+
+void sched_wait_vfork(process_t *t)
+{
+    while (__atomic_load_n(&t->vfork_child, __ATOMIC_ACQUIRE) != 0) {
+        sched_wait_key_begin(t);
+        if (__atomic_load_n(&t->vfork_child, __ATOMIC_ACQUIRE) == 0) {
+            sched_wait_key_cancel();
+            break;
+        }
+        sched_wait_key_commit(1000);
+    }
+}
+
 void sched_exit(int64_t status)
 {
     (void) status;
@@ -459,6 +488,7 @@ void sched_exit(int64_t status)
         if (curr->pid < 1) {
             kpanic("SCHED: %s meets corrupted pid\n", __func__);
         }
+        sched_vfork_release(curr);
         curr->status = PROC_DEAD;
         sched_wake_child_waiter(curr->ppid);
     }
@@ -474,6 +504,7 @@ void sched_preempt_exit(process_t * t, int64_t status)
     if (t == NULL)
         return;
 
+    sched_vfork_release(t);
     t->exit_status = status;
     t->exit_recorded = false;
     t->status = PROC_DEAD;

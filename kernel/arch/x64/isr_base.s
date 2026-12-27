@@ -141,8 +141,6 @@ exc\excno:
         mov %rax, %ds       /* Restore DS to valid kernel data segment */
         mov %rax, %es       /* Restore ES */
         mov %rax, %ss       /* Restore SS (critical for stack operations) */
-        xor %rax, %rax          
-        mov %rax, %fs       /* Clear FS (user-specific) */
         pop %rax
         /* GS.base stays the per-CPU pointer. Clearing it breaks the
          * syscall handler, which reads the per-CPU errno through %gs. */

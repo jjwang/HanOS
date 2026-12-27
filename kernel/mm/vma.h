@@ -29,6 +29,10 @@ typedef struct {
      * shares its chunk with a sibling and sets this to 0 (the chunk is left to
      * leak rather than freed twice or freed under a live mapping). */
     uint8_t owns_alloc;
+    /* Non-NULL for a mapping backed by a shared memory object (VFS file cache).
+     * mobj_off is the byte offset in that object corresponding to start. */
+    void *mobj;
+    uint64_t mobj_off;
 } vma_t;
 
 /**
@@ -48,6 +52,8 @@ void vma_destroy(struct addrspace *as, vma_map_t * map);
 uint32_t vma_count(const vma_map_t * map);
 int vma_add(vma_map_t * map, uint64_t start, uint64_t end, uint64_t paddr,
             uint64_t flags);
+int vma_set_memobj(vma_map_t * map, uint64_t start, void *mobj,
+                   uint64_t off);
 void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
                       uint64_t end);
 int vma_clone(struct addrspace *dst_as, const vma_map_t * src,

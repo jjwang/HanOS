@@ -75,6 +75,8 @@
                                            words[2]=writable */
 #define VFS_CHMOD           0x4D        /* words[0]=mode; in: cwd+path */
 #define VFS_CHOWN           0x4E        /* words[0]=uid, words[1]=gid; in: cwd+path */
+#define VFS_MAP_FILE        0x4F        /* words[0]=fd; out: words[1]=size,
+                                           xfer[0]=shared file memory object */
 #define VFS_POLL_REG        0x4C        /* words[0]=fd, words[1]=key,
                                            words[2]=events */
 #define VFS_PING            0x3F        /* reply: words[0] = VFS_PONG */

@@ -129,6 +129,51 @@ static int32_t signal_lowest(uint64_t set)
     return 0;
 }
 
+/* True when a pending unblocked signal must interrupt a blocking syscall.
+ * Default-ignored signals such as SIGWINCH are consumed here instead of
+ * aborting reads with EINTR. */
+bool signal_pending_interrupt(process_t * t)
+{
+    if (t == NULL)
+        return false;
+    spinlock_acquire(&t->signals.lock);
+    uint64_t pending = t->signals.pending.sig & ~t->signals.mask.sig;
+    uint64_t clear = 0;
+    bool interrupt = false;
+
+    if (pending & (1ul << (SIGKILL - 1))) {
+        spinlock_release(&t->signals.lock);
+        return true;
+    }
+    for (int32_t sig = 1; sig < NSIG; sig++) {
+        uint64_t bit = 1ul << (sig - 1);
+
+        if ((pending & bit) == 0)
+            continue;
+        void *addr = (void *) t->signals.actions[sig].address;
+
+        if (addr == SIG_IGN) {
+            clear |= bit;
+            continue;
+        }
+        if (addr == SIG_DFL) {
+            int32_t action = signal_defaultactions[sig];
+
+            if (action == SIG_ACTION_IGN || action == SIG_ACTION_CONT
+                || action == SIG_ACTION_STOP) {
+                clear |= bit;
+                continue;
+            }
+        }
+        interrupt = true;
+        break;
+    }
+    if (clear != 0)
+        t->signals.pending.sig &= ~clear;
+    spinlock_release(&t->signals.lock);
+    return interrupt;
+}
+
 void signal_raise(process_t * t, int32_t sig)
 {
     if (t == NULL || sig < 1 || sig >= NSIG)

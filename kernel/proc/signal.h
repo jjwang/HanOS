@@ -270,6 +270,7 @@ void signal_changemask(process_t * t, int64_t how, sigset_t * new,
 /* Queue a signal on a process. A signal already pending stays pending (no
  * queueing of duplicates). Wakes the target when it sleeps. */
 void signal_raise(process_t * t, int32_t sig);
+bool signal_pending_interrupt(process_t * t);
 
 /* Deliver one pending, unblocked signal by rewriting the return frame to enter
  * the handler. entry_rip and entry_rflags name the interrupted instruction: a

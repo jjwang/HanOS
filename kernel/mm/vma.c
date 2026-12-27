@@ -19,6 +19,7 @@
 
 #include <mm/mm.h>
 #include <mm/vma.h>
+#include <mm/memobj.h>
 #include <lib/kmalloc.h>
 #include <lib/klog.h>
 
@@ -95,8 +96,26 @@ int vma_add(vma_map_t * map, uint64_t start, uint64_t end, uint64_t paddr,
     map->tab[pos].paddr = paddr;
     map->tab[pos].flags = flags;
     map->tab[pos].owns_alloc = 1;
+    map->tab[pos].mobj = NULL;
+    map->tab[pos].mobj_off = 0;
     map->len++;
     return 0;
+}
+
+int vma_set_memobj(vma_map_t * map, uint64_t start, void *mobj, uint64_t off)
+{
+    for (uint32_t i = 0; i < map->len; i++) {
+        vma_t *v = &map->tab[i];
+
+        if (v->start != start)
+            continue;
+        v->owns_alloc = 0;
+        v->mobj = mobj;
+        v->mobj_off = off;
+        v->paddr = memobj_page((memobj_t *) mobj, off / VMA_PAGE_SIZE);
+        return 0;
+    }
+    return -1;
 }
 
 /* Remove [start, end). A fully covered mapping is unmapped and its chunk
@@ -124,7 +143,9 @@ void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
             uint64_t np = (v->end - v->start) / VMA_PAGE_SIZE;
 
             vmm_unmap(as, v->start, np);
-            if (v->owns_alloc)
+            if (v->mobj != NULL)
+                memobj_unref((memobj_t *) v->mobj);
+            else if (v->owns_alloc)
                 kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__,
                              __LINE__);
             vma_memmove(&map->tab[i], &map->tab[i + 1],
@@ -144,6 +165,41 @@ void vma_remove_range(struct addrspace *as, vma_map_t * map, uint64_t start,
 
         vmm_unmap(as, lo, (hi - lo) / VMA_PAGE_SIZE);
 
+        if (v->mobj != NULL) {
+            memobj_t *m = (memobj_t *) v->mobj;
+            uint64_t base_off = v->mobj_off;
+
+            if (vs < lo && hi < ve) {
+                uint64_t roff = base_off + (hi - vs);
+
+                v->end = lo;
+                v->owns_alloc = 0;
+                if (vma_add(map, hi, ve,
+                            memobj_page(m, roff / VMA_PAGE_SIZE),
+                            vf) == 0) {
+                    for (uint32_t k = 0; k < map->len; k++)
+                        if (map->tab[k].start == hi) {
+                            map->tab[k].owns_alloc = 0;
+                            map->tab[k].mobj = m;
+                            map->tab[k].mobj_off = roff;
+                            object_ref(memobj_object(m));
+                            break;
+                        }
+                }
+            } else if (vs < lo) {
+                v->end = lo;
+                v->owns_alloc = 0;
+            } else if (hi < ve) {
+                uint64_t roff = base_off + (hi - vs);
+
+                v->start = hi;
+                v->mobj_off = roff;
+                v->paddr = memobj_page(m, roff / VMA_PAGE_SIZE);
+                v->owns_alloc = 0;
+            }
+            i++;
+            continue;
+        }
         if (vs < lo) {
             v->end = lo;
             v->owns_alloc = 0;
@@ -180,7 +236,9 @@ void vma_destroy(struct addrspace *as, vma_map_t * map)
         vma_t *v = &map->tab[i];
 
         vmm_unmap(as, v->start, (v->end - v->start) / VMA_PAGE_SIZE);
-        if (v->owns_alloc)
+        if (v->mobj != NULL)
+            memobj_unref((memobj_t *) v->mobj);
+        else if (v->owns_alloc)
             kmfree_pages((void *) PHYS_TO_VIRT(v->paddr), __func__, __LINE__);
     }
 
@@ -201,6 +259,43 @@ int vma_clone(struct addrspace *dst_as, const vma_map_t * src,
 
         if (np == 0)
             continue;
+
+        if (v->mobj != NULL) {
+            memobj_t *m = (memobj_t *) v->mobj;
+            uint64_t pg0 = v->mobj_off / VMA_PAGE_SIZE;
+            uint64_t first = memobj_page(m, pg0);
+
+            if (first == 0)
+                goto fail;
+            uint64_t run_pa = first;
+            uint64_t run_va = v->start;
+            uint64_t run_n = 1;
+
+            for (uint64_t k = 1; k <= np; k++) {
+                uint64_t p = (k < np) ? memobj_page(m, pg0 + k) : 0;
+
+                if (k < np && p == run_pa + run_n * VMA_PAGE_SIZE) {
+                    run_n++;
+                    continue;
+                }
+                if (k < np && p == 0)
+                    goto fail;
+                vmm_map(dst_as, run_va, run_pa, run_n, v->flags);
+                if (k < np) {
+                    run_pa = p;
+                    run_va = v->start + k * VMA_PAGE_SIZE;
+                    run_n = 1;
+                }
+            }
+            if (vma_add(dst, v->start, v->end, first, v->flags) != 0)
+                goto fail;
+            if (vma_set_memobj(dst, v->start, m, v->mobj_off) != 0)
+                goto fail;
+            object_ref(memobj_object(m));
+            if (v->end > dst_as->anon_next)
+                dst_as->anon_next = v->end;
+            continue;
+        }
 
         buf = kmalloc_pages(np * VMA_PAGE_SIZE, __func__, __LINE__);
         if (buf == NULL)

@@ -342,8 +342,12 @@ int64_t syscall_post(int64_t ret, void *frame)
 
     if (t != NULL && frame != NULL) {
         syscall_regs_t *regs = (syscall_regs_t *) frame;
+        int64_t saved = ret;
+        cpu_t *cpu = smp_get_current_cpu(false);
 
-        signal_deliver(t, regs, ret, regs->rcx, regs->r11, false);
+        if (ret == -1 && cpu != NULL && cpu->errno != 0)
+            saved = -cpu->errno;
+        signal_deliver(t, regs, saved, regs->rcx, regs->r11, false);
     }
 
     return ret;
@@ -544,6 +548,139 @@ static void mmap_file_cache_drop_pid(pid_t pid)
     }
 }
 
+static int64_t mmap_vfs_file(process_t * t, addrspace_t * as, int32_t sfd,
+                             uint64_t length, uint64_t offset, uint64_t prot,
+                             uint64_t flags, uint64_t hint)
+{
+    if ((offset & (PAGE_SIZE - 1)) != 0 || length == 0)
+        return -1;
+
+    ipc_msg_t req;
+    ipc_msg_t rep;
+    kernel_object_t *obj = NULL;
+
+    memset(&req, 0, sizeof(req));
+    req.tag = VFS_MAP_FILE;
+    req.words[0] = (uint64_t) (int64_t) sfd;
+    if (!router_forward_obj(SVC_FS, &req, &rep, &obj) || obj == NULL
+        || (int64_t) rep.words[0] != 0) {
+        if (obj != NULL)
+            object_unref(obj);
+        return -1;
+    }
+    if (obj->type != OBJ_MEMORY) {
+        object_unref(obj);
+        return -1;
+    }
+
+    memobj_t *mo = (memobj_t *) obj->impl;
+    uint64_t filesz = rep.words[1];
+    uint64_t osize = memobj_size(mo);
+    uint64_t np = NUM_PAGES(length);
+    uint64_t ptr = hint;
+
+    if (np == 0 || filesz > osize) {
+        object_unref(obj);
+        return -1;
+    }
+    if ((flags & MAP_FIXED) && ptr < PAGE_SIZE) {
+        object_unref(obj);
+        return -1;
+    }
+    if (flags & MAP_FIXED) {
+        if (ptr != 0)
+            vma_remove_range(t->addrspace, &t->addrspace->vmas, ptr,
+                             ptr + np * PAGE_SIZE);
+    } else {
+        ptr = as->anon_next;
+        for (;;) {
+            uint64_t e = ptr + np * PAGE_SIZE;
+            uint64_t bump = 0;
+
+            for (uint32_t i = 0; i < t->addrspace->vmas.len; i++) {
+                vma_t *v = &t->addrspace->vmas.tab[i];
+
+                if (!(v->end <= ptr || v->start >= e) && v->end > bump)
+                    bump = v->end;
+            }
+            if (bump == 0)
+                break;
+            ptr = (bump + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
+        }
+        as->anon_next = ptr + np * PAGE_SIZE;
+    }
+
+    if (prot & PROT_WRITE) {
+        uint8_t *buf = kmalloc_pages(np * PAGE_SIZE, __func__, __LINE__);
+        uint64_t copy = 0;
+
+        if (buf == NULL) {
+            object_unref(obj);
+            return -1;
+        }
+        if (offset < filesz)
+            copy = filesz - offset;
+        if (copy > length)
+            copy = length;
+        if (copy > 0)
+            memobj_copy_out(mo, buf, copy, offset);
+        uint64_t phys = VIRT_TO_PHYS((uint64_t) buf);
+        uint64_t pf = VMM_FLAGS_USERMODE;
+
+        vmm_map(as, ptr, phys, np, pf);
+        if (vma_add(&t->addrspace->vmas, ptr, ptr + np * PAGE_SIZE, phys,
+                    pf) != 0) {
+            vmm_unmap(as, ptr, np);
+            kmfree_pages(buf, __func__, __LINE__);
+            object_unref(obj);
+            return -1;
+        }
+        object_unref(obj);
+        return (int64_t) ptr;
+    }
+
+    uint64_t pf = VMM_FLAG_PRESENT | VMM_FLAG_USER;
+    uint64_t off_pg = offset / PAGE_SIZE;
+    uint64_t avail = memobj_page_count(mo);
+    uint64_t shared_pg = (off_pg < avail) ? avail - off_pg : 0;
+
+    if (shared_pg > np)
+        shared_pg = np;
+    if (shared_pg > 0) {
+        for (uint64_t i = 0; i < shared_pg; i++)
+            if (memobj_page(mo, off_pg + i) == 0) {
+                shared_pg = 0;
+                break;
+            }
+        for (uint64_t i = 0; i < shared_pg;) {
+            uint64_t pa = memobj_page(mo, off_pg + i);
+            uint64_t run = 1;
+
+            while (i + run < shared_pg
+                   && memobj_page(mo, off_pg + i + run)
+                      == pa + run * PAGE_SIZE)
+                run++;
+            vmm_map(as, ptr + i * PAGE_SIZE, pa, run, pf);
+            i += run;
+        }
+        if (shared_pg > 0) {
+            if (vma_add(&t->addrspace->vmas, ptr,
+                        ptr + shared_pg * PAGE_SIZE,
+                        memobj_page(mo, off_pg), pf) != 0
+                || vma_set_memobj(&t->addrspace->vmas, ptr, mo, offset) != 0) {
+                vmm_unmap(as, ptr, shared_pg);
+                object_unref(obj);
+                return -1;
+            }
+        }
+    }
+    /* Pages beyond the file are reserved address space, not backed memory;
+     * the dynamic linker installs segment mappings over them with MAP_FIXED. */
+    if (shared_pg == 0)
+        object_unref(obj);
+    return (int64_t) ptr;
+}
+
 uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
                   uint64_t flags, uint64_t fd, uint64_t offset)
 {
@@ -623,6 +760,16 @@ uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
                        memobj_page(mo, 0), VMM_FLAGS_USERMODE);
         object_unref(obj);
         return mptr;
+    }
+
+    /* Read-only rootfs libraries are served as shared memory objects by the
+     * VFS server; private writable mappings copy only the requested range. */
+    if (!anonymous && fsvc == SVC_FS && (flags & MAP_PRIVATE)) {
+        int64_t mapped = mmap_vfs_file(t, as, (int32_t) fsfd, length, offset,
+                                       prot, flags, (uint64_t) hint);
+
+        if (mapped >= 0)
+            return (uint64_t) mapped;
     }
 
     uint64_t pf = VMM_FLAGS_USERMODE;
@@ -2759,10 +2906,7 @@ static void poll_register(void *fds, uint64_t nfds, void *key)
 
 static bool syscall_signal_pending(void)
 {
-    process_t *t = sched_get_current_process();
-
-    return t != NULL
-        && __atomic_load_n(&t->signals.pending.sig, __ATOMIC_RELAXED) != 0;
+    return signal_pending_interrupt(sched_get_current_process());
 }
 
 int64_t k_poll(void *fds, uint64_t nfds, int32_t timeout)
@@ -3101,6 +3245,39 @@ int64_t k_fork()
     }
   err_exit:
     return -1;
+}
+
+int64_t k_vfork(void)
+{
+    process_t *t = sched_get_current_process();
+    cpu_set_errno(0);
+
+    if (t == NULL) {
+        cpu_set_errno(ENODEV);
+        return -1;
+    }
+    if (t->pid < 1) {
+        cpu_set_errno(ESRCH);
+        return -1;
+    }
+
+    t->vfork_request = true;
+    pid_t tid_child = sched_fork();
+    process_t *curr_proc = sched_get_current_process();
+
+    if (tid_child == PID_MAX) {
+        t->vfork_request = false;
+        cpu_set_errno(ECHILD);
+        return -1;
+    }
+    if (t->pid == sched_get_pid()) {
+        process_fd_fork((int32_t) t->pid, (int32_t) tid_child);
+        sched_mark_fds_ready(tid_child);
+        sched_wait_vfork(t);
+        return tid_child;
+    }
+    sched_wait_fds_ready(curr_proc);
+    return 0;
 }
 
 int64_t k_getppid()
@@ -3553,6 +3730,7 @@ int64_t k_execve(const char *path, const char *argv[], const char *envp[])
             strncpy(t->name, base, sizeof(t->name) - 1);
             t->name[sizeof(t->name) - 1] = '\0';
             process_fd_close_cloexec();
+            sched_vfork_release(t);
             klogi("k_execve: inplace \"%s\" in process %ld\n", kpath, t->pid);
             free_exec_argv(kargv);
             free_exec_argv(kenvp);
@@ -4931,7 +5109,7 @@ syscall_ptr_t syscall_funcs[SYSCALL_TABLE_SIZE] = {
     [SYSCALL_LISTEN] = (syscall_ptr_t) k_listen,
     [SYSCALL_CLONE] = (syscall_ptr_t) k_clone,
     [SYSCALL_FORK] = (syscall_ptr_t) k_fork,
-    [SYSCALL_VFORK] = (syscall_ptr_t) k_fork,
+    [SYSCALL_VFORK] = (syscall_ptr_t) k_vfork,
     [SYSCALL_EXECVE] = (syscall_ptr_t) k_execve,
     [SYSCALL_EXIT] = (syscall_ptr_t) k_exit,
     [SYSCALL_EXIT_GROUP] = (syscall_ptr_t) k_exit_group,

@@ -36,6 +36,7 @@
 #define H_GETEGID    108
 #define H_CLONE      56
 #define H_FORK       57
+#define H_VFORK      58
 #define H_EXECVE     59
 #define H_FACCESSAT  269
 #define H_FSTATAT    262
@@ -823,8 +824,9 @@ static __inline long __hanos_syscall6(long n, long a1, long a2, long a3,
     case L_clone:
         return __hanos_raw(H_CLONE, a1, a2, a3, a4, a5, 0);
     case L_fork:
-    case L_vfork:
         return __hanos_raw(H_FORK, 0, 0, 0, 0, 0, 0);
+    case L_vfork:
+        return __hanos_raw(H_VFORK, 0, 0, 0, 0, 0, 0);
     case L_execve:
         return __hanos_raw(H_EXECVE, a1, a2, a3, 0, 0, 0);
     case L_pipe:

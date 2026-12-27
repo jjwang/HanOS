@@ -168,6 +168,8 @@ void cpu_init(uint64_t cpuno)
     vcr0 |= 1 << 1;
     vcr0 &= ~(1 << 28);
     vcr0 &= ~(1 << 29);
+    /* Supervisor writes must honor read-only page-protection bits. */
+    vcr0 |= 1 << 16;
     write_cr("cr0", vcr0);
 
     /* OSFXSR: Enables 128-bit SSE support.

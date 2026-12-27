@@ -47,12 +47,28 @@ cp -f "$OVERLAY"/opt/*.c "$OVERLAY"/opt/hanos_simd.h "$BUILD/src/string/"
 cp -f "$OVERLAY/realpath.c" "$BUILD/src/misc/realpath.c"
 cp "$OVERLAY/__set_thread_area.s" \
    "$BUILD/src/thread/x86_64/__set_thread_area.s"
-# HanOS has no separate vfork; route it through the C fork wrapper.
+# Route vfork through the HanOS vfork syscall so the kernel shares the address
+# space until the child execs or exits. The return address is kept outside the
+# shared stack frame so the child's calls cannot overwrite it before exec.
 cat > "$BUILD/src/process/x86_64/vfork.s" <<'ASM'
+.bss
+.align 8
+vfork_ret:
+    .quad 0
+.text
 .global vfork
 .type vfork,@function
+.extern __syscall_ret
 vfork:
-    jmp fork
+    pop %rax
+    mov %rax, vfork_ret(%rip)
+    mov $58, %eax
+    syscall
+    mov %rax, %rdi
+    sub $8, %rsp
+    mov vfork_ret(%rip), %rcx
+    mov %rcx, (%rsp)
+    jmp __syscall_ret
 ASM
 
 cd "$BUILD"

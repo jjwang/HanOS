@@ -26,6 +26,7 @@
 #include <arch/x64/panic.h>
 #include <arch/x64/mtrr.h>
 #include <mm/mm.h>
+#include <mm/memobj.h>
 #include <lib/klog.h>
 #include <lib/kmalloc.h>
 #include <lib/klib.h>
@@ -39,6 +40,7 @@ extern mem_info_t kmem_info;
 addrspace_t kaddrspace = { 0 };
 
 static bool debug_info = false;
+
 
 vec_new_static(mem_map_t, global_mmap_list);
 static spinlock_t global_mmap_lock;
@@ -231,14 +233,23 @@ bool vmm_fault_remap(addrspace_t * as, uint64_t vaddr)
             continue;
 
         uint64_t cur = vmm_query(as, pg);
+
         bool lost = (cur == 0);
         bool readonly = !(cur & VMM_FLAG_READWRITE);
 
         if (!lost && !(readonly && (v->flags & VMM_FLAG_READWRITE)))
             return false;
 
-        uint64_t phys = (v->paddr + (pg - v->start)) & ~0xfffULL;
+        uint64_t phys;
 
+        if (v->mobj != NULL) {
+            uint64_t off = v->mobj_off + (pg - v->start);
+
+            phys = memobj_page((memobj_t *) v->mobj, off / 4096)
+                & ~0xfffULL;
+        } else {
+            phys = (v->paddr + (pg - v->start)) & ~0xfffULL;
+        }
         vmm_map(as, pg, phys, 1, v->flags);
         return true;
     }
