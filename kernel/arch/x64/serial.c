@@ -20,6 +20,8 @@ sent.
 #include <arch/x64/cpu.h>
 #include <arch/x64/serial.h>
 #include <string.h>
+#include <proc/process.h>
+#include <proc/sched.h>
 
 #define BAUD_RATE       115200
 
@@ -71,5 +73,54 @@ void serial_puts(char *s)
     uint64_t len = strlen(s);
     for (uint64_t i = 0; i < len; i++) {
         serial_write(s[i]);
+    }
+}
+
+#define SERIAL_TX_RING (128 * 1024)
+static char tx_ring[SERIAL_TX_RING];
+static volatile uint32_t tx_head, tx_tail;
+volatile uint64_t serial_tx_pid;
+
+bool serial_tx_pending(void)
+{
+    return tx_tail != tx_head;
+}
+
+void serial_putc_queued(char a)
+{
+    uint32_t next = (tx_head + 1u) % SERIAL_TX_RING;
+
+    if (next == tx_tail)
+        return;
+    tx_ring[tx_head] = a;
+    asm volatile ("":::"memory");
+    tx_head = next;
+}
+
+static _Noreturn void serial_tx_thread(pid_t pid)
+{
+    (void) pid;
+
+    for (;;) {
+        uint32_t tail = tx_tail;
+
+        if (tail == tx_head) {
+            sched_sleep(1);
+            continue;
+        }
+        serial_write(tx_ring[tail]);
+        tail = (tail + 1u) % SERIAL_TX_RING;
+        tx_tail = tail;
+        asm volatile ("":::"memory");
+    }
+}
+
+void serial_tx_start(void)
+{
+    process_t *t = sched_new("klogd", serial_tx_thread, false);
+
+    if (t != NULL) {
+        serial_tx_pid = t->pid;
+        sched_add_on(t, 0);
     }
 }

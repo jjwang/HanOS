@@ -32,6 +32,7 @@ void sched_set_spawn_hook(void (*hook) (process_t *));
 process_t *sched_new(const char *name, void (*entry)(pid_t),
                   bool usermode);
 void sched_add(process_t *t);
+void sched_add_on(process_t *t, uint16_t cpu);
 void sched_sleep_impl(time_t ms, bool advanced);
 #define sched_sleep(x)  sched_sleep_impl(x, false)
 pid_t sched_fork(void);

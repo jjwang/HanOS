@@ -42,12 +42,15 @@ static bool ext2_active = false;
  * while searching include directories, and each miss costs an IPC round trip
  * and a memory-object map. Cache positive and negative results per path; any
  * mutation bumps the generation so stale entries are ignored. */
-#define EXT2_STAT_CACHE_SIZE    1024
+#define EXT2_STAT_CACHE_SETS    4096
+#define EXT2_STAT_CACHE_WAYS    2
+#define EXT2_STAT_CACHE_SIZE    (EXT2_STAT_CACHE_SETS * EXT2_STAT_CACHE_WAYS)
 #define EXT2_STAT_CACHE_PATH    256
 
 typedef struct {
     uint32_t gen;
     bool ok;
+    uint32_t age;
     char path[EXT2_STAT_CACHE_PATH];
     ext2_meta_t meta;
 } ext2_stat_cache_t;
@@ -55,6 +58,7 @@ typedef struct {
 static ext2_stat_cache_t ext2_stat_cache[EXT2_STAT_CACHE_SIZE];
 static spinlock_t ext2_stat_cache_lock;
 static uint32_t ext2_stat_cache_gen = 1;
+static uint32_t ext2_stat_cache_age = 1;
 
 static uint32_t ext2_stat_hash(const char *path)
 {
@@ -64,7 +68,7 @@ static uint32_t ext2_stat_hash(const char *path)
         h ^= (uint8_t) *path++;
         h *= 16777619u;
     }
-    return h & (EXT2_STAT_CACHE_SIZE - 1);
+    return h & (EXT2_STAT_CACHE_SETS - 1);
 }
 
 uint32_t ext2_fs_generation(void)
@@ -72,13 +76,50 @@ uint32_t ext2_fs_generation(void)
     return __atomic_load_n(&ext2_stat_cache_gen, __ATOMIC_ACQUIRE);
 }
 
-static void ext2_stat_cache_invalidate(void)
+static void ext2_stat_cache_remove(const char *path)
 {
+    if (path == NULL || path[0] == '\0')
+        return;
+    uint32_t base = ext2_stat_hash(path) * EXT2_STAT_CACHE_WAYS;
+
     spinlock_acquire(&ext2_stat_cache_lock);
-    ext2_stat_cache_gen++;
-    if (ext2_stat_cache_gen == 0)
-        ext2_stat_cache_gen = 1;
+    for (uint32_t w = 0; w < EXT2_STAT_CACHE_WAYS; w++) {
+        ext2_stat_cache_t *c = &ext2_stat_cache[base + w];
+
+        if (c->gen == ext2_stat_cache_gen && strcmp(c->path, path) == 0) {
+            c->gen = 0;
+            c->ok = false;
+        }
+    }
     spinlock_release(&ext2_stat_cache_lock);
+}
+
+static void ext2_stat_cache_invalidate_path(const char *path)
+{
+    if (path == NULL)
+        return;
+    char buf[EXT2_STAT_CACHE_PATH];
+    uint64_t n = strlen(path);
+
+    if (n >= sizeof(buf)) {
+        spinlock_acquire(&ext2_stat_cache_lock);
+        ext2_stat_cache_gen++;
+        if (ext2_stat_cache_gen == 0)
+            ext2_stat_cache_gen = 1;
+        spinlock_release(&ext2_stat_cache_lock);
+        return;
+    }
+    memcpy(buf, path, n + 1);
+    ext2_stat_cache_remove(buf);
+    uint64_t i = n;
+
+    while (i > 1 && buf[i - 1] != '/')
+        i--;
+    if (i > 1)
+        buf[i - 1] = '\0';
+    else
+        strcpy(buf, "/");
+    ext2_stat_cache_remove(buf);
 }
 
 static void ext2_spawn_attach(process_t * tc)
@@ -193,7 +234,7 @@ int64_t ext2_create_path(const char *path, uint64_t *size)
 {
     int64_t rc = ext2_path_call(EXT2_CREATE, path, size, NULL, NULL);
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(path);
     return rc;
 }
 
@@ -222,7 +263,7 @@ int64_t ext2_chmod_path(const char *path, uint32_t mode)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         rc = 0;
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(path);
     memobj_unref(mo);
     return rc;
 }
@@ -253,7 +294,7 @@ int64_t ext2_chown_path(const char *path, uint32_t uid, uint32_t gid)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         rc = 0;
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(path);
     memobj_unref(mo);
     return rc;
 }
@@ -262,7 +303,7 @@ int64_t ext2_mkfifo_path(const char *path)
 {
     int64_t rc = ext2_path_call(EXT2_MKFIFO, path, NULL, NULL, NULL);
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(path);
     return rc;
 }
 
@@ -270,7 +311,7 @@ int64_t ext2_unlink_path(const char *path)
 {
     int64_t rc = ext2_path_call(EXT2_UNLINK, path, NULL, NULL, NULL);
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(path);
     return rc;
 }
 
@@ -306,7 +347,8 @@ int64_t ext2_link_path(const char *oldp, const char *newp)
     if (router_forward(SVC_EXT, &req, &rep))
         rc = (int64_t) rep.words[0];
 
-    ext2_stat_cache_invalidate();
+    ext2_stat_cache_invalidate_path(oldp);
+    ext2_stat_cache_invalidate_path(newp);
     memobj_unref(mo);
     return rc;
 }
@@ -341,8 +383,20 @@ int64_t ext2_write_fd(int64_t fd, uint64_t len, const void *buf)
     if (router_forward(SVC_EXT, &req, &rep) && (int64_t) rep.words[0] == 0)
         n = (int64_t) rep.words[1];
 
-    ext2_stat_cache_invalidate();
     memobj_unref(mo);
+    if (n >= 0) {
+        char pbuf[EXT2_STAT_CACHE_PATH];
+
+        if (ext2_fd_path(fd, pbuf, sizeof(pbuf)) > 0)
+            ext2_stat_cache_invalidate_path(pbuf);
+        else {
+            spinlock_acquire(&ext2_stat_cache_lock);
+            ext2_stat_cache_gen++;
+            if (ext2_stat_cache_gen == 0)
+                ext2_stat_cache_gen = 1;
+            spinlock_release(&ext2_stat_cache_lock);
+        }
+    }
     return n;
 }
 
@@ -359,10 +413,13 @@ int64_t ext2_trunc_fd(int64_t fd, uint64_t newsize)
     req.words[0] = (uint64_t) fd;
     req.words[1] = newsize;
 
-    ext2_stat_cache_invalidate();
     if (!router_forward(SVC_EXT, &req, &rep) || (int64_t) rep.words[0] < 0)
         return -1;
 
+    char pbuf[EXT2_STAT_CACHE_PATH];
+
+    if (ext2_fd_path(fd, pbuf, sizeof(pbuf)) > 0)
+        ext2_stat_cache_invalidate_path(pbuf);
     return (int64_t) rep.words[1];
 }
 
@@ -393,17 +450,22 @@ int64_t ext2_stat_path(const char *path, ext2_meta_t * m)
         && strncmp(path, "/.vfs-store", 11) != 0;
 
     if (cacheable) {
-        uint32_t idx = ext2_stat_hash(path);
+        uint32_t base = ext2_stat_hash(path) * EXT2_STAT_CACHE_WAYS;
 
         spinlock_acquire(&ext2_stat_cache_lock);
-        if (ext2_stat_cache[idx].gen == ext2_stat_cache_gen
-            && strcmp(ext2_stat_cache[idx].path, path) == 0) {
-            bool ok = ext2_stat_cache[idx].ok;
+        for (uint32_t w = 0; w < EXT2_STAT_CACHE_WAYS; w++) {
+            ext2_stat_cache_t *c = &ext2_stat_cache[base + w];
 
-            if (ok && m != NULL)
-                *m = ext2_stat_cache[idx].meta;
-            spinlock_release(&ext2_stat_cache_lock);
-            return ok ? 0 : -1;
+            if (c->gen == ext2_stat_cache_gen
+                && strcmp(c->path, path) == 0) {
+                bool ok = c->ok;
+
+                c->age = ++ext2_stat_cache_age;
+                if (ok && m != NULL)
+                    *m = c->meta;
+                spinlock_release(&ext2_stat_cache_lock);
+                return ok ? 0 : -1;
+            }
         }
         spinlock_release(&ext2_stat_cache_lock);
     }
@@ -441,15 +503,33 @@ int64_t ext2_stat_path(const char *path, ext2_meta_t * m)
     memobj_unref(mo);
 
     if (cacheable) {
-        uint32_t idx = ext2_stat_hash(path);
+        uint32_t base = ext2_stat_hash(path) * EXT2_STAT_CACHE_WAYS;
 
         spinlock_acquire(&ext2_stat_cache_lock);
         if (gen == ext2_stat_cache_gen) {
-            ext2_stat_cache[idx].gen = gen;
-            ext2_stat_cache[idx].ok = (rc == 0);
-            memcpy(ext2_stat_cache[idx].path, path, plen + 1);
+            uint32_t slot = base;
+            uint32_t oldest = 0xffffffffu;
+
+            for (uint32_t w = 0; w < EXT2_STAT_CACHE_WAYS; w++) {
+                ext2_stat_cache_t *c = &ext2_stat_cache[base + w];
+
+                if (c->gen != gen) {
+                    slot = base + w;
+                    break;
+                }
+                if (c->age < oldest) {
+                    oldest = c->age;
+                    slot = base + w;
+                }
+            }
+            ext2_stat_cache_t *c = &ext2_stat_cache[slot];
+
+            c->gen = gen;
+            c->ok = (rc == 0);
+            c->age = ++ext2_stat_cache_age;
+            memcpy(c->path, path, plen + 1);
             if (rc == 0)
-                ext2_stat_cache[idx].meta = tmp;
+                c->meta = tmp;
         }
         spinlock_release(&ext2_stat_cache_lock);
     }

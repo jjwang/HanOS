@@ -179,12 +179,27 @@ static void process_fd_cache_reset(void)
 int64_t process_fd_open(int32_t svc, int64_t server_fd, uint64_t size,
                         int64_t mode)
 {
+    process_t *t = sched_get_current_process();
     ipc_msg_t rep;
     int64_t r = proc_call_group(PROC_FD_OPEN, (uint64_t) svc, (uint64_t) server_fd,
                           size, (uint64_t) mode, &rep);
 
-    process_fd_cache_reset();
-    return (r < 0) ? r : (int64_t) rep.words[1];
+    if (r < 0) {
+        process_fd_cache_reset();
+        return r;
+    }
+
+    int64_t fd = (int64_t) rep.words[1];
+
+    if (t != NULL) {
+        t->fd_cache_fd = (int32_t) fd;
+        t->fd_cache_kind = 0;
+        t->fd_cache_svc = svc;
+        t->fd_cache_sfd = server_fd;
+        t->fd_cache_size = size;
+        t->fd_cache_seek = 0;
+    }
+    return fd;
 }
 
 int64_t process_fd_get(int32_t fd, int32_t *kind, int32_t *svc, int64_t *server_fd,
@@ -238,10 +253,12 @@ int64_t process_fd_get(int32_t fd, int32_t *kind, int32_t *svc, int64_t *server_
 
 int64_t process_fd_close(int32_t fd, int32_t *kind, int32_t *svc, int64_t *server_fd)
 {
+    process_t *t = sched_get_current_process();
     ipc_msg_t rep;
     int64_t r = proc_call_group(PROC_FD_CLOSE, (uint64_t) fd, 0, 0, 0, &rep);
 
-    process_fd_cache_reset();
+    if (t != NULL && t->fd_cache_fd == fd)
+        process_fd_cache_reset();
     if (r < 0)
         return r;
     if (kind != NULL)

@@ -104,6 +104,43 @@ static vfs_ent_t ents[VFS_MAX_ENTS];
 static int32_t ent_count;
 static int64_t root_mtime;      /* newest initrd entry, used for the root */
 
+#define ENT_HASH_SIZE 32768
+static int32_t ent_hash[ENT_HASH_SIZE];
+
+static uint32_t ent_hash_name(const char *name)
+{
+    uint32_t h = 2166136261u;
+
+    while (*name != '\0') {
+        h ^= (uint8_t) *name++;
+        h *= 16777619u;
+    }
+    return h & (ENT_HASH_SIZE - 1);
+}
+
+static void ent_hash_insert(int32_t idx)
+{
+    uint32_t h = ent_hash_name(ents[idx].name);
+
+    while (ent_hash[h] != 0)
+        h = (h + 1) & (ENT_HASH_SIZE - 1);
+    ent_hash[h] = idx + 1;
+}
+
+static int32_t ent_hash_find(const char *name)
+{
+    uint32_t h = ent_hash_name(name);
+
+    while (ent_hash[h] != 0) {
+        int32_t idx = ent_hash[h] - 1;
+
+        if (strcmp(ents[idx].name, name) == 0)
+            return idx;
+        h = (h + 1) & (ENT_HASH_SIZE - 1);
+    }
+    return -1;
+}
+
 static vfs_dyn_t dyns[VFS_MAX_DYN];
 static uint32_t vfs_fd_gen;
 
@@ -477,6 +514,7 @@ static void add_ent(const uint8_t *hdr, uint64_t data_off, uint64_t size,
     e->deleted = false;
     e->mtime = mtime;
     e->mode = (uint32_t) oct2bin(hdr + USTAR_MODE_OFF, 7) & 0777u;
+    ent_hash_insert(ent_count);
     ent_count++;
 }
 
@@ -486,6 +524,7 @@ static void parse_initrd(void)
     const uint8_t *p = base;
 
     ent_count = 0;
+    memset(ent_hash, 0, sizeof(ent_hash));
 
     if (base == NULL || bi.initrd_size == 0)
         return;
@@ -659,12 +698,10 @@ static int32_t resolve(const char *path)
     if (*path == '\0')
         return ROOT_INDEX;
 
-    for (int32_t i = 0; i < ent_count; i++) {
-        if (ents[i].deleted)
-            continue;
-        if (strcmp(ents[i].name, path) == 0)
-            return i;
-    }
+    int32_t si = ent_hash_find(path);
+
+    if (si >= 0 && !ents[si].deleted)
+        return si;
 
     for (int32_t i = 0; i < VFS_MAX_DYN; i++) {
         if (dyns[i].used && dyns[i].name != NULL

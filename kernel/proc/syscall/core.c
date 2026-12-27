@@ -248,6 +248,16 @@ static char *copy_user_path_alloc(const char *upath)
     return kpath;
 }
 
+static bool copy_user_path_buf(char *dst, uint64_t cap, const char *upath)
+{
+    if (upath == NULL || cap == 0)
+        return false;
+    int64_t n = strnlen_user(upath, cap);
+    if (n < 0 || (uint64_t) n >= cap)
+        return false;
+    return strncpy_from_user(dst, upath, (uint64_t) n + 1) >= 0;
+}
+
 #define EXEC_MAX_ARGS   32
 #define EXEC_MAX_STRLEN VFS_MAX_PATH_LEN
 
@@ -1028,8 +1038,9 @@ int64_t k_openat(int64_t dirfd, char *path, int64_t flags, int64_t mode)
     cpu_set_errno(0);
 
     /* Copy the user path into the kernel before touching it. */
-    char *kpath = copy_user_path_alloc(path);
-    if (kpath == NULL) {
+    char kpath[VFS_MAX_PATH_LEN];
+
+    if (!copy_user_path_buf(kpath, sizeof(kpath), path)) {
         cpu_set_errno(EFAULT);
         return -1;
     }
@@ -1042,7 +1053,6 @@ int64_t k_openat(int64_t dirfd, char *path, int64_t flags, int64_t mode)
 
     if (dirfd != -100 && kpath[0] != '/') {
         if (at_resolve(dirfd, kpath, abspath, sizeof(abspath)) != 0) {
-            kmfree(kpath);
             cpu_set_errno(EBADF);
             return -1;
         }
@@ -1053,8 +1063,6 @@ int64_t k_openat(int64_t dirfd, char *path, int64_t flags, int64_t mode)
     /* The VFS server owns the namespace and resolves cwd+path; it redirects
      * paths under the FAT mount to the FAT server. */
     vfs_fd_t nfd = vfs_open_path(cwd, use, (int32_t) flags, &svc);
-
-    kmfree(kpath);
 
     if (nfd == VFS_INVALID_FD) {
         cpu_set_errno(ENOENT);
@@ -1975,8 +1983,9 @@ int64_t k_fstatat(int64_t dirfd, const char *path, int64_t statbuf,
 {
     (void) flags;
 
-    char *kpath = copy_user_path_alloc(path);
-    if (kpath == NULL) {
+    char kpath[VFS_MAX_PATH_LEN];
+
+    if (!copy_user_path_buf(kpath, sizeof(kpath), path)) {
         cpu_set_errno(EFAULT);
         return -1;
     }
@@ -1989,7 +1998,6 @@ int64_t k_fstatat(int64_t dirfd, const char *path, int64_t statbuf,
 
     if (dirfd != -100 && kpath[0] != '/') {
         if (at_resolve(dirfd, kpath, abspath, sizeof(abspath)) != 0) {
-            kmfree(kpath);
             cpu_set_errno(EBADF);
             return -1;
         }
@@ -1998,9 +2006,6 @@ int64_t k_fstatat(int64_t dirfd, const char *path, int64_t statbuf,
     }
 
     int64_t r = vfs_stat_path(cwd, use, &st);
-
-    kmfree(kpath);
-
     if (r < 0) {
         cpu_set_errno(ENOENT);
         return -1;

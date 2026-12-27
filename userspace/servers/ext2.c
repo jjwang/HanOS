@@ -81,6 +81,7 @@ static uint32_t bbmp_group = 0xffffffff;        /* cached block bitmap */
 static uint8_t bbmp[4096];
 static uint32_t ibmp_group = 0xffffffff;        /* cached inode bitmap */
 static uint8_t ibmp[4096];
+static bool bbmp_dirty, ibmp_dirty, gdt_dirty, sb_dirty;
 
 static void wr16(uint8_t * p, uint16_t v)
 {
@@ -222,10 +223,27 @@ static struct {
 } block_cache[BLOCK_CACHE_ENTRIES];
 static uint32_t block_cache_next;
 
-static void block_cache_clear(void)
+static void block_cache_store(uint32_t block, const uint8_t *src)
 {
-    memset(block_cache, 0, sizeof(block_cache));
-    block_cache_next = 0;
+    for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+        if (block_cache[i].used && block_cache[i].block == block) {
+            memcpy(block_cache[i].data, src, blk_size);
+            return;
+        }
+
+    uint32_t idx = block_cache_next++ % BLOCK_CACHE_ENTRIES;
+
+    block_cache[idx].used = true;
+    block_cache[idx].block = block;
+    memcpy(block_cache[idx].data, src, blk_size);
+}
+
+static void block_cache_drop_range(uint32_t first, uint32_t count)
+{
+    for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+        if (block_cache[i].used && block_cache[i].block >= first
+            && block_cache[i].block < first + count)
+            block_cache[i].used = false;
 }
 
 static int32_t read_block(uint32_t block, uint8_t *dst)
@@ -442,7 +460,7 @@ static int32_t write_block(uint32_t block, const uint8_t *src)
                            (uint8_t) (blk_size / SEC), src);
 
     if (rc == 0)
-        block_cache_clear();
+        block_cache_store(block, src);
     return rc;
 }
 
@@ -454,7 +472,8 @@ static uint32_t gdt_block_num(void)
 static void sb_write(void)
 {
     blk_write(part_lba + 1024 / SEC, 2, sb);
-    block_cache_clear();
+    block_cache_drop_range(1024 / blk_size, 1);
+    sb_dirty = false;
 }
 
 static void gdt_write(void)
@@ -474,36 +493,58 @@ static void gdt_write(void)
         write_block(base + b, blk);
         done += chunk;
     }
+    gdt_dirty = false;
 }
+
+static void flush_bbitmap(void);
+static void flush_ibitmap(void);
 
 static void read_bbitmap(uint32_t g)
 {
     if (bbmp_group == g)
         return;
+    if (bbmp_dirty)
+        flush_bbitmap();
     read_block(rd32(gdt + g * 32 + 0), bbmp);
     bbmp_group = g;
+    bbmp_dirty = false;
 }
 
 static void flush_bbitmap(void)
 {
-    if (bbmp_group == 0xffffffff)
+    if (!bbmp_dirty || bbmp_group == 0xffffffff)
         return;
     write_block(rd32(gdt + bbmp_group * 32 + 0), bbmp);
+    bbmp_dirty = false;
 }
 
 static void read_ibitmap(uint32_t g)
 {
     if (ibmp_group == g)
         return;
+    if (ibmp_dirty)
+        flush_ibitmap();
     read_block(rd32(gdt + g * 32 + 4), ibmp);
     ibmp_group = g;
+    ibmp_dirty = false;
 }
 
 static void flush_ibitmap(void)
 {
-    if (ibmp_group == 0xffffffff)
+    if (!ibmp_dirty || ibmp_group == 0xffffffff)
         return;
     write_block(rd32(gdt + ibmp_group * 32 + 4), ibmp);
+    ibmp_dirty = false;
+}
+
+static void flush_meta(void)
+{
+    flush_bbitmap();
+    flush_ibitmap();
+    if (gdt_dirty)
+        gdt_write();
+    if (sb_dirty)
+        sb_write();
 }
 
 static void inode_write(uint32_t n, const uint8_t *inode);
@@ -525,14 +566,14 @@ static uint32_t alloc_block(void)
             if (bbmp[i / 8] & (1u << (i % 8)))
                 continue;
             bbmp[i / 8] |= (uint8_t) (1u << (i % 8));
-            flush_bbitmap();
+            bbmp_dirty = true;
 
             uint16_t fb = rd16(gdt + g * 32 + 12);
 
             wr16(gdt + g * 32 + 12, (uint16_t) (fb - 1));
             wr32(sb + 12, rd32(sb + 12) - 1);
-            gdt_write();
-            sb_write();
+            gdt_dirty = true;
+            sb_dirty = true;
             alloc_hint = gstart + i + 1;
             return gstart + i;
         }
@@ -553,14 +594,14 @@ static uint32_t alloc_inode(void)
             if (ibmp[i / 8] & (1u << (i % 8)))
                 continue;
             ibmp[i / 8] |= (uint8_t) (1u << (i % 8));
-            flush_ibitmap();
+            ibmp_dirty = true;
 
             uint16_t fi = rd16(gdt + g * 32 + 14);
 
             wr16(gdt + g * 32 + 14, (uint16_t) (fi - 1));
             wr32(sb + 16, rd32(sb + 16) - 1);
-            gdt_write();
-            sb_write();
+            gdt_dirty = true;
+            sb_dirty = true;
 
             uint8_t z[256];
 
@@ -692,6 +733,7 @@ static uint64_t file_write(uint8_t *inode, uint32_t ino, uint64_t off,
                 blk_write(part_lba + pblk * (blk_size / SEC),
                           (uint8_t) (run * (blk_size / SEC)),
                           src + (pos - off));
+                block_cache_drop_range(pblk, run);
                 pos = rpos;
                 continue;
             }
@@ -833,9 +875,11 @@ static void free_block(uint32_t b)
 
     read_bbitmap(g);
     bbmp[bit / 8] &= (uint8_t) ~(1u << (bit % 8));
-    flush_bbitmap();
+    bbmp_dirty = true;
     wr16(gdt + g * 32 + 12, (uint16_t) (rd16(gdt + g * 32 + 12) + 1));
     wr32(sb + 12, rd32(sb + 12) + 1);
+    gdt_dirty = true;
+    sb_dirty = true;
 }
 
 static void free_inode(uint32_t n)
@@ -847,9 +891,11 @@ static void free_inode(uint32_t n)
 
     read_ibitmap(g);
     ibmp[bit / 8] &= (uint8_t) ~(1u << (bit % 8));
-    flush_ibitmap();
+    ibmp_dirty = true;
     wr16(gdt + g * 32 + 14, (uint16_t) (rd16(gdt + g * 32 + 14) + 1));
     wr32(sb + 16, rd32(sb + 16) + 1);
+    gdt_dirty = true;
+    sb_dirty = true;
 }
 
 static void inode_free_blocks(uint8_t *inode)
@@ -879,8 +925,6 @@ static void inode_free_blocks(uint8_t *inode)
     }
 
     wr32(inode + 28, 0);
-    gdt_write();
-    sb_write();
 }
 
 /* Walk a directory. With `want` set, look the name up and return its inode; with
@@ -1861,6 +1905,8 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
         rep->words[0] = (uint64_t) (int64_t) -38;
         break;
     }
+
+    flush_meta();
 
     if (memh != 0) {
         sys_mem_unmap(memh, EXT2_REQ_ADDR);

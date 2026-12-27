@@ -490,6 +490,7 @@ void kmain(void)
 
     process_t *tshell = sched_new("kshell", kshell, false);
     sched_add(tshell);
+    serial_tx_start();
 
 #if ENABLE_MICROKERNEL_SELFTEST
     process_t *tmktest = sched_new("mktest", mk_selftest_process, false);

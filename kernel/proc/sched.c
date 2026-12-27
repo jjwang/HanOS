@@ -78,6 +78,8 @@ void sched_set_spawn_hook(void (*hook) (process_t *))
 extern void enter_context_switch(void *v);
 extern void exit_context_switch(void *stack, uint64_t cr3val);
 extern void force_context_switch(void);
+extern volatile uint64_t serial_tx_pid;
+extern bool serial_tx_pending(void);
 extern void fork_context_switch(void);
 
 extern addrspace_t kaddrspace;
@@ -249,7 +251,14 @@ void do_context_switch(void *stack, int64_t mode)
 
     for (int64_t i = 0; i < queue_len; i++) {
         process_t *t = vec_at(&run_queues[cpu_id], i);
-        if (t->status == PROC_SLEEPING && t->wakeup_time > 0) {
+        if (t->status != PROC_SLEEPING)
+            continue;
+        if (t->pid == serial_tx_pid && serial_tx_pending()) {
+            t->status = PROC_READY;
+            t->wakeup_time = 0;
+            continue;
+        }
+        if (t->wakeup_time > 0) {
             if (now_ns == 0)
                 now_ns = hpet_get_nanos();
             if (now_ns >= t->wakeup_time) {
@@ -419,11 +428,25 @@ void sched_sleep_impl(time_t millis, bool advanced)
  */
 static void sched_wake_child_waiter(pid_t parent_pid)
 {
+    uint16_t cur = smp_get_current_cpu_id();
+
     for (uint16_t c = 0; c < CPU_MAX; c++) {
         if (idle_process[c] == NULL && running_process[c] == NULL)
             continue;
 
+        bool woke = false;
+
         spinlock_acquire(&run_queue_lock[c]);
+
+        process_t *r = running_process[c];
+
+        if (r != NULL && r->pid == parent_pid
+            && r->status == PROC_SLEEPING
+            && r->wakeup_event.type == EVENT_CHILD_EXIT) {
+            r->wakeup_time = 0;
+            r->status = PROC_READY;
+            woke = true;
+        }
 
         for (uint64_t i = 0; i < vec_length(&run_queues[c]); i++) {
             process_t *t = vec_at(&run_queues[c], i);
@@ -432,10 +455,14 @@ static void sched_wake_child_waiter(pid_t parent_pid)
                 && t->wakeup_event.type == EVENT_CHILD_EXIT) {
                 t->wakeup_time = 0;
                 t->status = PROC_READY;
+                woke = true;
             }
         }
 
         spinlock_release(&run_queue_lock[c]);
+
+        if (woke && c != cur && sched_ipi_vector != 0)
+            apic_send_ipi(c, sched_ipi_vector, 0);
     }
 }
 
@@ -918,9 +945,8 @@ process_t *sched_new(const char *name, void (*entry)(pid_t),
     return t;
 }
 
-void sched_add(process_t *t)
+void sched_add_on(process_t *t, uint16_t target)
 {
-    uint16_t target = sched_pick_cpu();
     uint16_t current = smp_get_current_cpu_id();
 
     spinlock_acquire(&run_queue_lock[target]);
@@ -934,6 +960,11 @@ void sched_add(process_t *t)
 
     klogi("SCHED: CPU %ld dispatches pid %ld to CPU %ld\n",
           smp_get_current_cpu_id(), t->pid, target);
+}
+
+void sched_add(process_t *t)
+{
+    sched_add_on(t, sched_pick_cpu());
 }
 
 static process_t *sched_execve_prep(const char *path, const char *argv[],

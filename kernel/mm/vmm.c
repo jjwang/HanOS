@@ -347,9 +347,11 @@ void vmm_map(addrspace_t * addrspace, uint64_t vaddr, uint64_t paddr,
         if (chunk > np - done)
             chunk = np - done;
         for (uint64_t i = 0; i < chunk; i++) {
+            uint64_t old = pt[pte + i];
+
             pt[pte + i] = MAKE_TABLE_ENTRY((paddr + (done + i) * PAGE_SIZE)
                                            & ~(0xfff), flags);
-            if (current)
+            if (current && (old & VMM_FLAG_PRESENT))
                 asm volatile ("invlpg (%0)"::"r" (va + i * PAGE_SIZE));
         }
         done += chunk;

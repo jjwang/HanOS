@@ -615,6 +615,130 @@ static void ext2_meta_to_vfs(const ext2_meta_t * m, vfs_stat_t * out)
     out->st_mtim.tv_sec = m->mtime;
 }
 
+/* Cache metadata for immutable initrd paths. Compilers issue thousands of
+ * repeated stat calls while searching include directories; for initrd paths
+ * each miss costs a full VFS-server IPC plus memory-object map/unmap. */
+#define VFS_STAT_CACHE_SIZE 1024
+#define VFS_STAT_CACHE_PATH 256
+
+typedef struct {
+    uint32_t gen;
+    bool ok;
+    char path[VFS_STAT_CACHE_PATH];
+    vfs_stat_t st;
+} vfs_stat_cache_t;
+
+static vfs_stat_cache_t vfs_stat_cache[VFS_STAT_CACHE_SIZE];
+static spinlock_t vfs_stat_cache_lock;
+static uint32_t vfs_stat_cache_gen = 1;
+
+static bool vfs_stat_cache_key(const char *cwd, const char *path,
+                               char *key, uint64_t cap)
+{
+    if (path == NULL)
+        return false;
+    if (path[0] == '/') {
+        uint64_t n = strlen(path);
+
+        if (n >= cap)
+            return false;
+        memcpy(key, path, n + 1);
+        return true;
+    }
+
+    uint64_t cl = (cwd != NULL) ? strlen(cwd) : 0;
+    uint64_t pl = strlen(path);
+    uint64_t slash = (cl == 0 || cwd[cl - 1] != '/') ? 1 : 0;
+
+    if (cl + slash + pl + 1 > cap)
+        return false;
+    if (cl > 0)
+        memcpy(key, cwd, cl);
+    if (slash)
+        key[cl++] = '/';
+    memcpy(key + cl, path, pl + 1);
+    return true;
+}
+
+static bool vfs_stat_cacheable_path(const char *key)
+{
+    static const char *const roots[] = {
+        "/usr/", "/lib/", "/bin/", "/sbin/", "/assets/",
+    };
+
+    for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++)
+        if (strncmp(key, roots[i], strlen(roots[i])) == 0)
+            return true;
+    return false;
+}
+
+static uint32_t vfs_stat_cache_hash(const char *path)
+{
+    uint32_t h = 2166136261u;
+
+    while (*path != '\0') {
+        h ^= (uint8_t) *path++;
+        h *= 16777619u;
+    }
+    return h & (VFS_STAT_CACHE_SIZE - 1);
+}
+
+static void vfs_stat_cache_invalidate_all(void)
+{
+    spinlock_acquire(&vfs_stat_cache_lock);
+    vfs_stat_cache_gen++;
+    if (vfs_stat_cache_gen == 0)
+        vfs_stat_cache_gen = 1;
+    spinlock_release(&vfs_stat_cache_lock);
+}
+
+static void vfs_stat_cache_invalidate_path(const char *cwd, const char *path)
+{
+    char key[VFS_STAT_CACHE_PATH];
+
+    if (!vfs_stat_cache_key(cwd, path, key, sizeof(key))
+        || !vfs_stat_cacheable_path(key))
+        return;
+    vfs_stat_cache_invalidate_all();
+}
+
+static bool vfs_stat_cache_lookup(const char *key, bool *ok,
+                                  vfs_stat_t * out)
+{
+    uint32_t idx = vfs_stat_cache_hash(key);
+
+    spinlock_acquire(&vfs_stat_cache_lock);
+    vfs_stat_cache_t *c = &vfs_stat_cache[idx];
+    bool hit = c->gen == vfs_stat_cache_gen
+        && strcmp(c->path, key) == 0;
+
+    if (hit) {
+        *ok = c->ok;
+        if (c->ok && out != NULL)
+            *out = c->st;
+    }
+    spinlock_release(&vfs_stat_cache_lock);
+    return hit;
+}
+
+static void vfs_stat_cache_store(const char *key, bool ok,
+                                 const vfs_stat_t * st)
+{
+    uint32_t idx = vfs_stat_cache_hash(key);
+
+    spinlock_acquire(&vfs_stat_cache_lock);
+    vfs_stat_cache_t *c = &vfs_stat_cache[idx];
+
+    c->gen = vfs_stat_cache_gen;
+    c->ok = ok;
+    uint64_t n = strlen(key);
+
+    memcpy(c->path, key, n + 1);
+    if (ok && st != NULL)
+        c->st = *st;
+    spinlock_release(&vfs_stat_cache_lock);
+}
+
 /* Stat a path. The VFS server resolves cwd+path; when the path is under the FAT
  * mount it redirects and the kernel asks the FAT server. */
 int64_t vfs_stat_path(const char *cwd, const char *path, vfs_stat_t * out)
@@ -629,6 +753,21 @@ int64_t vfs_stat_path(const char *cwd, const char *path, vfs_stat_t * out)
             return -1;
         ext2_meta_to_vfs(&m, out);
         return 0;
+    }
+
+    char cache_key[VFS_STAT_CACHE_PATH];
+    bool cacheable = vfs_stat_cache_key(cwd, path, cache_key,
+                                       sizeof(cache_key))
+        && vfs_stat_cacheable_path(cache_key);
+    uint32_t cache_gen = 0;
+    bool cached_ok = false;
+
+    if (cacheable) {
+        if (vfs_stat_cache_lookup(cache_key, &cached_ok, out))
+            return cached_ok ? 0 : -1;
+        spinlock_acquire(&vfs_stat_cache_lock);
+        cache_gen = vfs_stat_cache_gen;
+        spinlock_release(&vfs_stat_cache_lock);
     }
 
     handle_t mh;
@@ -692,11 +831,15 @@ int64_t vfs_stat_path(const char *cwd, const char *path, vfs_stat_t * out)
 
     if (rc < 0) {
         memobj_unref(mo);
+        if (cacheable && rc == -2 && cache_gen == vfs_stat_cache_gen)
+            vfs_stat_cache_store(cache_key, false, NULL);
         return rc;
     }
 
     memobj_copy_out(mo, out, sizeof(vfs_stat_t), VFS_IO_DATA_OFF);
     memobj_unref(mo);
+    if (cacheable && cache_gen == vfs_stat_cache_gen)
+        vfs_stat_cache_store(cache_key, true, out);
     return 0;
 }
 
@@ -832,6 +975,7 @@ int64_t vfs_access_path(const char *cwd, const char *path, uint64_t mode)
 
 int64_t vfs_unlink_path(const char *cwd, const char *path)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     handle_t mh;
     memobj_t *mo = memobj_alloc_handle(VFS_IO_BUF_SIZE, &mh);
 
@@ -933,11 +1077,13 @@ static int64_t vfs_path_cmd(uint64_t tag, const char *cwd, const char *a,
 
 int64_t vfs_mkdir_path(const char *cwd, const char *path)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     return vfs_path_cmd(VFS_MKDIRAT, cwd, path, NULL);
 }
 
 int64_t vfs_mknod_path(const char *cwd, const char *path, uint32_t mode)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     handle_t mh;
     memobj_t *mo = memobj_alloc_handle(VFS_IO_BUF_SIZE, &mh);
 
@@ -979,11 +1125,14 @@ int64_t vfs_mknod_path(const char *cwd, const char *path, uint32_t mode)
 
 int64_t vfs_symlink_path(const char *cwd, const char *target, const char *path)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     return vfs_path_cmd(VFS_SYMLINKAT, cwd, path, target);
 }
 
 int64_t vfs_link_path(const char *oldp, const char *newp)
 {
+    vfs_stat_cache_invalidate_path("/", newp);
+    vfs_stat_cache_invalidate_path("/", oldp);
     handle_t mh;
     memobj_t *mo = memobj_alloc_handle(VFS_IO_BUF_SIZE, &mh);
 
@@ -1027,6 +1176,8 @@ int64_t vfs_link_path(const char *oldp, const char *newp)
 
 int64_t vfs_rename_path(const char *cwd, const char *oldp, const char *newp)
 {
+    vfs_stat_cache_invalidate_path(cwd, oldp);
+    vfs_stat_cache_invalidate_path(cwd, newp);
     return vfs_path_cmd(VFS_RENAMEAT, cwd, oldp, newp);
 }
 
@@ -1127,6 +1278,8 @@ static vfs_fd_t vfs_open_fifo_vfs(const char *cwd, const char *path,
 vfs_fd_t vfs_open_path(const char *cwd, const char *path, int32_t flags,
                        int32_t *svc)
 {
+    if (flags & (O_CREAT | O_TRUNC))
+        vfs_stat_cache_invalidate_path(cwd, path);
     char relbuf[VFS_MAX_PATH_LEN];
     char absbuf[VFS_MAX_PATH_LEN];
     const char *rel;
@@ -1503,6 +1656,7 @@ static int64_t vfs_server_seek(int64_t sfd, uint64_t pos, int64_t whence)
 
 int64_t vfs_rmdir_path(const char *cwd, const char *path)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     handle_t mh;
     memobj_t *mo = memobj_alloc_handle(VFS_IO_BUF_SIZE, &mh);
 
@@ -1816,6 +1970,8 @@ int64_t vfs_write(vfs_fd_t fd, uint64_t len, const void *buff)
     vfs_node_desc_t *desc = vfs_fd_to_desc(fd, __func__);
     if (!desc || !desc->server)
         return 0;
+    if (desc->svc == SVC_FS)
+        vfs_stat_cache_invalidate_all();
 
     if (desc->svc == SVC_PIPE)
         return vfs_pipe_rw(desc->server_fd, PIPE_WRITE, len, (void *) buff);
@@ -1885,6 +2041,8 @@ int64_t vfs_truncate(vfs_fd_t fd, uint64_t newsize)
 
     if (!desc || !desc->server)
         return -1;
+    if (desc->svc == SVC_FS)
+        vfs_stat_cache_invalidate_all();
     if (desc->svc == SVC_FAT)
         return fat32_trunc_fd(desc->server_fd, newsize);
     if (desc->svc == SVC_EXT)
@@ -2013,6 +2171,7 @@ int64_t vfs_seek(vfs_fd_t fd, uint64_t pos, int64_t whence)
  * inode; other runtime files live in the VFS server. */
 int64_t vfs_chmod_path(const char *cwd, const char *path, uint32_t mode)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     char relbuf[VFS_MAX_PATH_LEN];
     char absbuf[VFS_MAX_PATH_LEN];
     const char *rel;
@@ -2063,6 +2222,7 @@ int64_t vfs_chmod_path(const char *cwd, const char *path, uint32_t mode)
 int64_t vfs_chown_path(const char *cwd, const char *path, uint32_t uid,
                       uint32_t gid)
 {
+    vfs_stat_cache_invalidate_path(cwd, path);
     char relbuf[VFS_MAX_PATH_LEN];
     char absbuf[VFS_MAX_PATH_LEN];
     const char *rel;

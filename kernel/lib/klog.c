@@ -183,7 +183,7 @@ void klog_vprintf(klog_level_t level, const char *s, ...)
             klog_info.start = 0;
 
         if (serial_keep(logout.buff[i], &esc_state))
-            serial_write(logout.buff[i]);
+            serial_putc_queued(logout.buff[i]);
 
         i++;
         if (i >= KLOG_BUFFER_SIZE)
@@ -210,7 +210,7 @@ void kprintf(const char *s, ...)
         spinlock_acquire(&klog_info_lock);
         for (uint64_t i = 0; buf[i] != '\0'; i++)
             if (serial_keep((uint8_t) buf[i], &esc_state))
-                serial_write(buf[i]);
+                serial_putc_queued(buf[i]);
         spinlock_release(&klog_info_lock);
     }
 #endif
@@ -227,7 +227,7 @@ void klog_write_raw(const char *buf, uint64_t len)
     spinlock_acquire(&klog_info_lock);
     for (uint64_t i = 0; i < len; i++)
         if (serial_keep((uint8_t) buf[i], &esc_state))
-            serial_write(buf[i]);
+            serial_putc_queued(buf[i]);
     spinlock_release(&klog_info_lock);
 }
 

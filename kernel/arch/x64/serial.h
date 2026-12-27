@@ -22,3 +22,5 @@ void serial_init();
 void serial_write(char a);
 void serial_puts(char *s);
 void serial_flush();
+void serial_putc_queued(char a);
+void serial_tx_start(void);
