@@ -168,12 +168,30 @@ static int64_t proc_call_group(uint64_t tag, uint64_t w1, uint64_t w2,
     return proc_call_pid(t->tgid, tag, w1, w2, w3, w4, rep_out);
 }
 
+#define FD_CACHE_SLOTS 16
+
+static fd_cache_entry_t *process_fd_cache_slot(process_t *t, int32_t fd)
+{
+    return &t->fd_cache[(uint32_t) fd & (FD_CACHE_SLOTS - 1)];
+}
+
 static void process_fd_cache_reset(void)
 {
     process_t *t = sched_get_current_process();
 
     if (t != NULL)
-        t->fd_cache_fd = -1;
+        for (uint32_t i = 0; i < FD_CACHE_SLOTS; i++)
+            t->fd_cache[i].fd = -1;
+}
+
+static void process_fd_cache_remove(process_t *t, int32_t fd)
+{
+    if (t == NULL)
+        return;
+    fd_cache_entry_t *e = process_fd_cache_slot(t, fd);
+
+    if (e->fd == fd)
+        e->fd = -1;
 }
 
 int64_t process_fd_open(int32_t svc, int64_t server_fd, uint64_t size,
@@ -192,12 +210,14 @@ int64_t process_fd_open(int32_t svc, int64_t server_fd, uint64_t size,
     int64_t fd = (int64_t) rep.words[1];
 
     if (t != NULL) {
-        t->fd_cache_fd = (int32_t) fd;
-        t->fd_cache_kind = 0;
-        t->fd_cache_svc = svc;
-        t->fd_cache_sfd = server_fd;
-        t->fd_cache_size = size;
-        t->fd_cache_seek = 0;
+        fd_cache_entry_t *e = process_fd_cache_slot(t, (int32_t) fd);
+
+        e->fd = (int32_t) fd;
+        e->kind = 0;
+        e->svc = svc;
+        e->sfd = server_fd;
+        e->size = size;
+        e->seek = 0;
     }
     return fd;
 }
@@ -207,36 +227,41 @@ int64_t process_fd_get(int32_t fd, int32_t *kind, int32_t *svc, int64_t *server_
 {
     process_t *t = sched_get_current_process();
 
-    if (t != NULL && t->fd_cache_fd == fd) {
-        if (kind != NULL)
-            *kind = t->fd_cache_kind;
-        if (svc != NULL)
-            *svc = t->fd_cache_svc;
-        if (server_fd != NULL)
-            *server_fd = t->fd_cache_sfd;
-        if (size != NULL)
-            *size = t->fd_cache_size;
-        if (seek_pos != NULL)
-            *seek_pos = t->fd_cache_seek;
-        return 0;
+    if (t != NULL) {
+        fd_cache_entry_t *e = process_fd_cache_slot(t, fd);
+
+        if (e->fd == fd) {
+            if (kind != NULL)
+                *kind = e->kind;
+            if (svc != NULL)
+                *svc = e->svc;
+            if (server_fd != NULL)
+                *server_fd = e->sfd;
+            if (size != NULL)
+                *size = e->size;
+            if (seek_pos != NULL)
+                *seek_pos = e->seek;
+            return 0;
+        }
     }
 
     ipc_msg_t rep;
     int64_t r = proc_call_group(PROC_FD_GET, (uint64_t) fd, 0, 0, 0, &rep);
 
     if (r < 0) {
-        if (t != NULL)
-            t->fd_cache_fd = -1;
+        process_fd_cache_remove(t, fd);
         return r;
     }
 
     if (t != NULL) {
-        t->fd_cache_fd = fd;
-        t->fd_cache_kind = (int32_t) rep.words[1];
-        t->fd_cache_svc = (int32_t) rep.words[2];
-        t->fd_cache_sfd = (int64_t) rep.words[3];
-        t->fd_cache_size = rep.words[4];
-        t->fd_cache_seek = rep.words[5];
+        fd_cache_entry_t *e = process_fd_cache_slot(t, fd);
+
+        e->fd = fd;
+        e->kind = (int32_t) rep.words[1];
+        e->svc = (int32_t) rep.words[2];
+        e->sfd = (int64_t) rep.words[3];
+        e->size = rep.words[4];
+        e->seek = rep.words[5];
     }
     if (kind != NULL)
         *kind = (int32_t) rep.words[1];
@@ -257,8 +282,7 @@ int64_t process_fd_close(int32_t fd, int32_t *kind, int32_t *svc, int64_t *serve
     ipc_msg_t rep;
     int64_t r = proc_call_group(PROC_FD_CLOSE, (uint64_t) fd, 0, 0, 0, &rep);
 
-    if (t != NULL && t->fd_cache_fd == fd)
-        process_fd_cache_reset();
+    process_fd_cache_remove(t, fd);
     if (r < 0)
         return r;
     if (kind != NULL)

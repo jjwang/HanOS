@@ -241,15 +241,17 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
 
         /* A read-only segment from a cached executable can map the cache pages
          * directly, avoiding a full allocate/zero/copy of the image text. */
-        if (elf_tok != NULL && hdr.type == ET_EXEC
+        if (elf_tok != NULL
+            && (hdr.type == ET_EXEC || hdr.type == ET_SHARED)
             && !(phdr[i].flags & PF_W)
             && phdr[i].filesz == phdr[i].memsz
             && (phdr[i].offset & (PAGE_SIZE - 1)) == 0
             && (phdr[i].vaddr & (PAGE_SIZE - 1)) == 0
             && phdr[i].filesz > 0
+            && ((uint64_t) elf_buff & (PAGE_SIZE - 1)) == 0
             && phdr[i].offset + phdr[i].filesz <= elf_len
-            && access_ok_elf_range(vmap, phdr[i].vaddr,
-                                   phdr[i].vaddr + phdr[i].filesz) == 0) {
+            && access_ok_elf_range(vmap, virt,
+                                   virt + phdr[i].filesz) == 0) {
             bool have_slot = keep_token;
 
             if (!have_slot) {
@@ -269,7 +271,7 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
                     + phdr[i].offset;
 
                 if (full > 0) {
-                    uint64_t start = phdr[i].vaddr;
+                    uint64_t start = virt;
                     uint64_t end = start + full * PAGE_SIZE;
 
                     vmm_map(process->addrspace, start, cphys, full, pf);
@@ -280,7 +282,7 @@ int64_t elf_load(process_t * process, const char *path_name, uint64_t * entry,
                     }
                 }
                 if (tail > 0) {
-                    uint64_t start = phdr[i].vaddr + full * PAGE_SIZE;
+                    uint64_t start = virt + full * PAGE_SIZE;
                     uint8_t *page = kmalloc_pages(PAGE_SIZE,
                                                   __func__, __LINE__);
 

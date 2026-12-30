@@ -37,6 +37,18 @@
 static uint8_t *initrd_address = NULL;
 static uint64_t initrd_size = 0;
 
+#define INITRD_CACHE_SLOTS 128
+#define INITRD_CACHE_PATH  256
+
+typedef struct {
+    bool used;
+    char path[INITRD_CACHE_PATH];
+    uint8_t *data;
+    uint64_t size;
+} initrd_cache_t;
+
+static initrd_cache_t initrd_cache[INITRD_CACHE_SLOTS];
+
 void initrd_init(void *address, uint64_t size)
 {
     initrd_address = (uint8_t *) address;
@@ -93,6 +105,21 @@ static int64_t initrd_read(const char *path, bool require_exec,
     if (initrd_address == NULL || path == NULL)
         return -1;
 
+    uint64_t plen = strlen(path);
+
+    if (plen >= INITRD_CACHE_PATH)
+        return -1;
+
+    for (int32_t i = 0; i < INITRD_CACHE_SLOTS; i++) {
+        initrd_cache_t *c = &initrd_cache[i];
+
+        if (c->used && strcmp(c->path, path) == 0) {
+            *out_buf = c->data;
+            *out_len = c->size;
+            return 0;
+        }
+    }
+
     uint8_t *ptr = initrd_address;
     uint8_t *end = initrd_address + initrd_size;
 
@@ -107,6 +134,18 @@ static int64_t initrd_read(const char *path, bool require_exec,
 
             if (require_exec && (fmode & 0111u) == 0)
                 return -1;
+            if (ptr + USTAR_BLOCK + fsize > end)
+                return -1;
+
+            int32_t slot = -1;
+
+            for (int32_t i = 0; i < INITRD_CACHE_SLOTS; i++)
+                if (!initrd_cache[i].used) {
+                    slot = i;
+                    break;
+                }
+            if (slot < 0)
+                return -1;
 
             uint8_t *buf = NULL;
 
@@ -114,12 +153,15 @@ static int64_t initrd_read(const char *path, bool require_exec,
                 buf = (uint8_t *) kmalloc_pages(fsize, __func__, __LINE__);
                 if (buf == NULL)
                     return -1;
-                if (ptr + USTAR_BLOCK + fsize > end) {
-                    kmfree(buf);
-                    return -1;
-                }
                 memcpy(buf, ptr + USTAR_BLOCK, fsize);
             }
+
+            initrd_cache_t *c = &initrd_cache[slot];
+
+            memcpy(c->path, path, plen + 1);
+            c->data = buf;
+            c->size = fsize;
+            c->used = true;
             *out_buf = buf;
             *out_len = fsize;
             return 0;

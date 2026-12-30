@@ -218,6 +218,15 @@ typedef struct {
  * Holds the saved CPU context, scheduling state, parent/child links,
  * granted capability handles and the address space of a process.
  */
+typedef struct {
+    int32_t fd;
+    int32_t kind;
+    int32_t svc;
+    int64_t sfd;
+    uint64_t size;
+    uint64_t seek;
+} fd_cache_entry_t;
+
 typedef struct process {
     /* Saved CPU context (restored by exit_context_switch) and the kernel and
      * user stacks the process uses. */
@@ -280,14 +289,9 @@ typedef struct process {
      * blocking server call cannot overwrite it from another process. */
     vfs_node_desc_t fd_scratch;
 
-    /* Last fd resolved through PROC_FD_GET. Repeated reads on the same
+    /* Recently resolved fds. Repeated reads, seeks and mmaps on an open
      * descriptor skip the process-server round trip. */
-    int32_t fd_cache_fd;
-    int32_t fd_cache_kind;
-    int32_t fd_cache_svc;
-    int64_t fd_cache_sfd;
-    uint64_t fd_cache_size;
-    uint64_t fd_cache_seek;
+    fd_cache_entry_t fd_cache[16];
 
     /* Cached watched-fd list for one epoll instance. Regenerated whenever a
      * ctl/create/close updates the epoll generation. */

@@ -1790,10 +1790,16 @@ static void vfs_file_cache_drop(int64_t sfd)
     vfs_file_cache_t *c = vfs_file_cache_find(sfd);
 
     if (c != NULL) {
+        uint8_t *old = c->data;
+
         c->used = false;
+        c->sfd = 0;
+        c->data = NULL;
+        c->len = 0;
+        c->pos = 0;
         spinlock_release(&vfs_file_cache_lock);
-        if (c->data != NULL)
-            kmfree(c->data);
+        if (old != NULL)
+            kmfree(old);
         return;
     }
     spinlock_release(&vfs_file_cache_lock);
@@ -1831,6 +1837,9 @@ static int64_t vfs_file_cache_load(int64_t sfd, uint64_t size)
                 c = &vfs_file_caches[i];
                 c->used = true;
                 c->sfd = sfd;
+                c->data = NULL;
+                c->len = 0;
+                c->pos = 0;
                 break;
             }
         }
