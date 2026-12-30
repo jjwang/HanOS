@@ -106,6 +106,34 @@ static void shadow_backoff(void)
     nanosleep(&ts, NULL);
 }
 
+#define PW_STORE_RETRIES 30
+
+static bool shadow_file_has(const char *user, const char *hash)
+{
+    FILE *f = fopen(PW_SHADOW_PATH, "r");
+    size_t ulen = strlen(user), hlen = strlen(hash);
+
+    if (f == NULL)
+        return false;
+    char line[512];
+    bool found = false;
+
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char *nl = strchr(line, '\n');
+
+        if (nl != NULL)
+            *nl = '\0';
+        if (strncmp(line, user, ulen) == 0 && line[ulen] == ':'
+            && strncmp(line + ulen + 1, hash, hlen) == 0
+            && line[ulen + 1 + hlen] == ':') {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 static bool g_shadow_unavailable;
 
 bool pw_shadow_unavailable(void)
@@ -124,7 +152,7 @@ bool pw_shadow_get(const char *user, char *hash, size_t hash_len)
 
     /* /data can drop a transfer right after boot while the driver recovers.
      * Retry the open instead of treating it as a missing shadow file. */
-    for (int32_t attempt = 0; attempt < 6; attempt++) {
+    for (int32_t attempt = 0; attempt < PW_STORE_RETRIES; attempt++) {
         FILE *f = fopen(PW_SHADOW_PATH, "r");
         char line[256];
         bool found = false;
@@ -165,7 +193,7 @@ bool pw_shadow_set(const char *user, const char *hash)
 {
     size_t ulen = strlen(user);
 
-    for (int32_t attempt = 0; attempt < 6; attempt++) {
+    for (int32_t attempt = 0; attempt < PW_STORE_RETRIES; attempt++) {
         char buf[PW_SHADOW_MAX];
         size_t used = 0;
         bool done = false;
@@ -215,9 +243,11 @@ bool pw_shadow_set(const char *user, const char *hash)
             continue;
         }
         size_t w = fwrite(buf, 1, used, f);
+        int fl = fflush(f);
+        int cl = fclose(f);
 
-        fclose(f);
-        if (w == used)
+        if (w == used && fl == 0 && cl == 0
+            && shadow_file_has(user, hash))
             return true;
         shadow_backoff();
     }
