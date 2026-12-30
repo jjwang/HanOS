@@ -214,36 +214,38 @@ static void mount(void)
     mounted = true;
 }
 
-#define BLOCK_CACHE_ENTRIES 32
+#define BLOCK_CACHE_ENTRIES 256
+
+static int32_t blk_write(uint32_t lba, uint8_t count, const uint8_t *src);
 
 static struct {
     bool used;
+    bool dirty;
     uint32_t block;
     uint8_t data[4096];
 } block_cache[BLOCK_CACHE_ENTRIES];
 static uint32_t block_cache_next;
 
-static void block_cache_store(uint32_t block, const uint8_t *src)
+static void block_cache_discard(uint32_t block)
 {
     for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
         if (block_cache[i].used && block_cache[i].block == block) {
-            memcpy(block_cache[i].data, src, blk_size);
+            block_cache[i].used = false;
+            block_cache[i].dirty = false;
             return;
         }
-
-    uint32_t idx = block_cache_next++ % BLOCK_CACHE_ENTRIES;
-
-    block_cache[idx].used = true;
-    block_cache[idx].block = block;
-    memcpy(block_cache[idx].data, src, blk_size);
 }
 
-static void block_cache_drop_range(uint32_t first, uint32_t count)
+static int32_t block_cache_flush_index(uint32_t idx)
 {
-    for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
-        if (block_cache[i].used && block_cache[i].block >= first
-            && block_cache[i].block < first + count)
-            block_cache[i].used = false;
+    if (!block_cache[idx].used || !block_cache[idx].dirty)
+        return 0;
+    if (blk_write(part_lba + (uint64_t) block_cache[idx].block *
+                  (blk_size / SEC), (uint8_t) (blk_size / SEC),
+                  block_cache[idx].data) != 0)
+        return -1;
+    block_cache[idx].dirty = false;
+    return 0;
 }
 
 static int32_t read_block(uint32_t block, uint8_t *dst)
@@ -260,7 +262,10 @@ static int32_t read_block(uint32_t block, uint8_t *dst)
 
     uint32_t idx = block_cache_next++ % BLOCK_CACHE_ENTRIES;
 
+    if (block_cache_flush_index(idx) != 0)
+        return -1;
     block_cache[idx].used = true;
+    block_cache[idx].dirty = false;
     block_cache[idx].block = block;
     memcpy(block_cache[idx].data, dst, blk_size);
     return 0;
@@ -456,12 +461,79 @@ static int32_t write_block(uint32_t block, const uint8_t *src)
 {
     if (block == ind_cached)
         ind_cached = 0;
-    int32_t rc = blk_write(part_lba + (uint64_t) block * (blk_size / SEC),
-                           (uint8_t) (blk_size / SEC), src);
+    for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+        if (block_cache[i].used && block_cache[i].block == block) {
+            memcpy(block_cache[i].data, src, blk_size);
+            block_cache[i].dirty = true;
+            return 0;
+        }
 
-    if (rc == 0)
-        block_cache_store(block, src);
-    return rc;
+    uint32_t idx = block_cache_next++ % BLOCK_CACHE_ENTRIES;
+
+    if (block_cache_flush_index(idx) != 0)
+        return -1;
+    block_cache[idx].used = true;
+    block_cache[idx].dirty = true;
+    block_cache[idx].block = block;
+    memcpy(block_cache[idx].data, src, blk_size);
+    return 0;
+}
+
+static int32_t flush_dirty_blocks(void)
+{
+    for (;;) {
+        int32_t first = -1;
+        uint32_t first_block = 0xffffffffu;
+
+        for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+            if (block_cache[i].used && block_cache[i].dirty
+                && block_cache[i].block < first_block) {
+                first_block = block_cache[i].block;
+                first = (int32_t) i;
+            }
+        if (first < 0)
+            return 0;
+
+        uint32_t run = 1;
+        uint32_t max_run = sizeof(rrun) / blk_size;
+
+        if (max_run > 14)
+            max_run = 14;
+        while (run < max_run) {
+            bool found = false;
+
+            for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+                if (block_cache[i].used && block_cache[i].dirty
+                    && block_cache[i].block == first_block + run) {
+                    found = true;
+                    break;
+                }
+            if (!found)
+                break;
+            run++;
+        }
+
+        for (uint32_t j = 0; j < run; j++)
+            for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+                if (block_cache[i].used && block_cache[i].dirty
+                    && block_cache[i].block == first_block + j) {
+                    memcpy(rrun + j * blk_size, block_cache[i].data,
+                           blk_size);
+                    break;
+                }
+
+        if (blk_write(part_lba + (uint64_t) first_block *
+                      (blk_size / SEC),
+                      (uint8_t) (run * (blk_size / SEC)), rrun) != 0)
+            return -1;
+        for (uint32_t j = 0; j < run; j++)
+            for (uint32_t i = 0; i < BLOCK_CACHE_ENTRIES; i++)
+                if (block_cache[i].used && block_cache[i].dirty
+                    && block_cache[i].block == first_block + j) {
+                    block_cache[i].dirty = false;
+                    break;
+                }
+    }
 }
 
 static uint32_t gdt_block_num(void)
@@ -471,8 +543,13 @@ static uint32_t gdt_block_num(void)
 
 static void sb_write(void)
 {
-    blk_write(part_lba + 1024 / SEC, 2, sb);
-    block_cache_drop_range(1024 / blk_size, 1);
+    uint32_t block = 1024 / blk_size;
+    uint32_t boff = 1024 % blk_size;
+
+    if (read_block(block, blk) != 0)
+        return;
+    memcpy(blk + boff, sb, 1024);
+    write_block(block, blk);
     sb_dirty = false;
 }
 
@@ -575,6 +652,7 @@ static uint32_t alloc_block(void)
             gdt_dirty = true;
             sb_dirty = true;
             alloc_hint = gstart + i + 1;
+            block_cache_discard(gstart + i);
             return gstart + i;
         }
     }
@@ -730,10 +808,8 @@ static uint64_t file_write(uint8_t *inode, uint32_t ino, uint64_t off,
                     break;
             }
             if (run > 1) {
-                blk_write(part_lba + pblk * (blk_size / SEC),
-                          (uint8_t) (run * (blk_size / SEC)),
-                          src + (pos - off));
-                block_cache_drop_range(pblk, run);
+                for (uint32_t j = 0; j < run; j++)
+                    write_block(pblk + j, src + (pos - off) + j * blk_size);
                 pos = rpos;
                 continue;
             }
@@ -873,6 +949,7 @@ static void free_block(uint32_t b)
     uint32_t g = (b - first_data_block) / blocks_per_group;
     uint32_t bit = (b - first_data_block) % blocks_per_group;
 
+    block_cache_discard(b);
     read_bbitmap(g);
     bbmp[bit / 8] &= (uint8_t) ~(1u << (bit % 8));
     bbmp_dirty = true;
@@ -1096,6 +1173,7 @@ typedef struct {
     uint64_t off;
     uint64_t dir_idx;           /* readdir cursor */
     int32_t refs;
+    bool writable;
     char path[EXT2_PATH_MAX];   /* path used to open this descriptor */
     uint8_t *ra;                /* readahead buffer for sequential reads */
     uint64_t ra_start;
@@ -1299,6 +1377,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             fdtab[nfd].off = 0;
             fdtab[nfd].dir_idx = 0;
             fdtab[nfd].refs = 1;
+            fdtab[nfd].writable = false;
             fdtab[nfd].ra = NULL;
             fdtab[nfd].ra_start = 0;
             fdtab[nfd].ra_len = 0;
@@ -1348,6 +1427,8 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             fdtab[fd].ra = NULL;
             fdtab[fd].ra_start = 0;
             fdtab[fd].ra_len = 0;
+            if (fdtab[fd].writable)
+                flush_dirty_blocks();
             fdtab[fd].used = false;
         }
         rep->words[0] = 0;
@@ -1594,6 +1675,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             fdtab[nfd].off = 0;
             fdtab[nfd].dir_idx = 0;
             fdtab[nfd].refs = 1;
+            fdtab[nfd].writable = false;
             fdtab[nfd].ra = NULL;
             fdtab[nfd].ra_start = 0;
             fdtab[nfd].ra_len = 0;
@@ -1691,6 +1773,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
 
             fdtab[fd].off += n;
             fdtab[fd].size = rd32(inode + 4);
+            fdtab[fd].writable = true;
             rep->words[0] = 0;
             rep->words[1] = n;
             rep->words[2] = fdtab[fd].size;
@@ -1709,6 +1792,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
                 rep->words[0] = (uint64_t) (int64_t) -5;
                 break;
             }
+            fdtab[fd].writable = true;
             if (newlen == 0) {
                 inode_free_blocks(inode);
                 wr32(inode + 4, 0);
@@ -1930,7 +2014,28 @@ int32_t main(void)
             nanosleep(&ts, NULL);
     }
 
-    sys_server_run((int64_t) bi.service_ep, 1000, handle);
+    for (;;) {
+        sys_ipc_msg_t m;
+
+        if (sys_ipc_recv_timeout((int64_t) bi.service_ep, &m, 100) != 0) {
+            if (mounted)
+                flush_dirty_blocks();
+            continue;
+        }
+
+        sys_ipc_msg_t rep;
+
+        memset(&rep, 0, sizeof(rep));
+        rep.tag = m.tag;
+        handle(&m, &rep);
+
+        int64_t reply = (int64_t) m.xfer[0];
+
+        if (reply != 0) {
+            sys_ipc_send(reply, &rep);
+            sys_handle_close(reply);
+        }
+    }
 
     return 0;
 }
