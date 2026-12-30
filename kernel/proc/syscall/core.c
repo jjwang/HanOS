@@ -764,11 +764,16 @@ uint64_t k_vm_map(uint64_t * hint, uint64_t length, uint64_t prot,
             cpu_set_errno(EINVAL);
             goto err_exit;
         }
-        /* The VMA records the first page. A fork copies a private mapping, not
-         * this shared one, so a child that needs sharing maps the fd again. */
-        (void) vma_add(&t->addrspace->vmas, mptr, mptr + mnp * PAGE_SIZE,
-                       memobj_page(mo, 0), VMM_FLAGS_USERMODE);
-        object_unref(obj);
+        /* Record the memobj so fork maps the real (possibly non-contiguous)
+         * page set instead of assuming one contiguous physical range. */
+        if (vma_add(&t->addrspace->vmas, mptr, mptr + mnp * PAGE_SIZE,
+                    memobj_page(mo, 0), VMM_FLAGS_USERMODE) != 0
+            || vma_set_memobj(&t->addrspace->vmas, mptr, mo, 0) != 0) {
+            vmm_unmap(as, mptr, mnp);
+            object_unref(obj);
+            cpu_set_errno(ENOMEM);
+            goto err_exit;
+        }
         return mptr;
     }
 
@@ -3695,7 +3700,8 @@ int64_t k_execve(const char *path, const char *argv[], const char *envp[])
 
     if (tcache != NULL) {
         tcache->at_dirfd = -1;
-        tcache->fd_cache_fd = -1;
+        for (uint32_t i = 0; i < 16; i++)
+            tcache->fd_cache[i].fd = -1;
     }
 
     char *cwd = NULL;
