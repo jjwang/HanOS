@@ -251,6 +251,7 @@ static int64_t g_tty_ep = -1, g_notify_ep = -1;
 
 static uint32_t *g_desk[2];
 static uint32_t *g_wallpaper;
+static uint32_t *g_wallpaper_blur;
 static bool g_hw_rain;
 static int g_desk_fd[2] = { -1, -1 };
 static int g_desk_show;         /* buffer drawn and presented this frame */
@@ -282,6 +283,18 @@ static void login_submit(void);
 static bool login_button_hit(int32_t x, int32_t y);
 static void tty_key_route(bool on);
 static void update_cursor_shape(void);
+static void gpu_backdrop_set(bool visible)
+{
+    if (!g_hw_rain || !g_win_active || g_gpu_ep <= 0)
+        return;
+    sys_ipc_msg_t m;
+
+    memset(&m, 0, sizeof(m));
+    m.tag = GPU_BACKDROP;
+    m.words[0] = visible ? 1 : 0;
+    sys_ipc_send(g_gpu_ep, &m);
+}
+
 static void gpu_cursor_pos(int32_t x, int32_t y);
 /** @brief Panel rectangle sent to the GPU for background blur. */
 struct panel_rect {
@@ -3455,6 +3468,155 @@ static void blur_panels(uint32_t * desk, int rw, const struct panel_rect *p,
         blur_panel_rect(desk, rw, &p[i]);
 }
 
+/* Build the frosted-glass lock-screen wallpaper once: downsample, desaturate
+ * and darken, run two box-blur passes, then upsample bilinearly. */
+static uint32_t *wallpaper_build_blur(const uint32_t *src, int w, int h)
+{
+    const int ds = 8;
+    int dw = (w + ds - 1) / ds;
+    int dh = (h + ds - 1) / ds;
+    uint32_t *a = malloc((size_t) dw * dh * 4);
+    uint32_t *b = malloc((size_t) dw * dh * 4);
+    uint32_t *out = malloc((size_t) w * h * 4);
+
+    if (a == NULL || b == NULL || out == NULL) {
+        free(a);
+        free(b);
+        free(out);
+        return NULL;
+    }
+
+    for (int dy = 0; dy < dh; dy++) {
+        int sy0 = dy * ds, sy1 = sy0 + ds;
+
+        if (sy1 > h)
+            sy1 = h;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx0 = dx * ds, sx1 = sx0 + ds;
+
+            if (sx1 > w)
+                sx1 = w;
+            uint64_t sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            for (int sy = sy0; sy < sy1; sy++)
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t v = src[(size_t) sy * w + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+            if (cnt == 0)
+                cnt = 1;
+            int r = (int) (sr / cnt), g = (int) (sg / cnt);
+            int bl = (int) (sb / cnt);
+            int l = (r * 77 + g * 150 + bl * 29) >> 8;
+
+            r = (r * 6 + l * 4) / 10;
+            g = (g * 6 + l * 4) / 10;
+            bl = (bl * 6 + l * 4) / 10;
+            r = r * 180 / 255;
+            g = g * 180 / 255;
+            bl = bl * 180 / 255;
+            a[dy * dw + dx] = (uint32_t) ((r << 16) | (g << 8) | bl);
+        }
+    }
+
+    const int R = 4;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sx = dx + k;
+
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= dw)
+                        sx = dw - 1;
+                    uint32_t v = a[dy * dw + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                b[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sy = dy + k;
+
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= dh)
+                        sy = dh - 1;
+                    uint32_t v = b[sy * dw + dx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+                a[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+    }
+
+    for (int y = 0; y < h; y++) {
+        int v = ((2 * y + 1) * dh * 128) / h - 128;
+
+        if (v < 0)
+            v = 0;
+        if (v > (dh - 1) * 256)
+            v = (dh - 1) * 256;
+        int v0 = v >> 8, fv = v & 255;
+        int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+
+        for (int x = 0; x < w; x++) {
+            int u = ((2 * x + 1) * dw * 128) / w - 128;
+
+            if (u < 0)
+                u = 0;
+            if (u > (dw - 1) * 256)
+                u = (dw - 1) * 256;
+            int u0 = u >> 8, fu = u & 255;
+            int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+            uint32_t p00 = a[v0 * dw + u0], p10 = a[v0 * dw + u1];
+            uint32_t p01 = a[v1 * dw + u0], p11 = a[v1 * dw + u1];
+            int w00 = (256 - fu) * (256 - fv), w10 = fu * (256 - fv);
+            int w01 = (256 - fu) * fv, w11 = fu * fv;
+            int r = (int) ((((p00 >> 16) & 0xff) * w00
+                            + ((p10 >> 16) & 0xff) * w10
+                            + ((p01 >> 16) & 0xff) * w01
+                            + ((p11 >> 16) & 0xff) * w11) >> 16);
+            int g = (int) ((((p00 >> 8) & 0xff) * w00
+                            + ((p10 >> 8) & 0xff) * w10
+                            + ((p01 >> 8) & 0xff) * w01
+                            + ((p11 >> 8) & 0xff) * w11) >> 16);
+            int bl = (int) (((p00 & 0xff) * w00
+                             + (p10 & 0xff) * w10
+                             + (p01 & 0xff) * w01
+                             + (p11 & 0xff) * w11) >> 16);
+
+            out[(size_t) y * w + x] = 0xFF000000u | (r << 16) | (g << 8) | bl;
+        }
+    }
+    free(a);
+    free(b);
+    return out;
+}
+
 /* Collect pinned launcher tiles first, then one representative (topmost)
  * surface per other running app_id. */
 static int dock_collect(struct surface **rep, char ids[][64])
@@ -3995,8 +4157,11 @@ static void wallpaper_load(void)
         for (int i = 0; i < 2 && g_wallpaper == NULL; i++)
             g_wallpaper = wallpaper_decode(paths[i]);
     }
-    if (g_wallpaper != NULL)
+    if (g_wallpaper != NULL) {
         comp_log("compositor: wallpaper %dx%d\n", g_desk_w, g_desk_h);
+        g_wallpaper_blur = wallpaper_build_blur(g_wallpaper, g_desk_w,
+                                                g_desk_h);
+    }
 }
 
 static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
@@ -4767,9 +4932,6 @@ static void draw_login(uint32_t * desk, int rw)
     int x0 = (g_desk_w - cw) / 2, y0 = (g_desk_h - ch) / 2;
     int cx = g_desk_w / 2;
 
-    chrome_round_rect(desk, rw, x0 - 1, y0 - 1, cw + 2, ch + 2, 23,
-                      0x38FFFFFF);
-    chrome_round_rect(desk, rw, x0, y0, cw, ch, 22, 0xC41B202B);
     int ay = y0 + 68;
     struct dock_icon *av = avatar_icon_get();
 
@@ -4788,14 +4950,12 @@ static void draw_login(uint32_t * desk, int rw)
         (g_login_state == LOGIN_CONFIRM) ? "Retype Password" : "Enter Password";
     int fx = x0 + 52, fy = y0 + 160, fw = cw - 104, fh = 42;
 
-    chrome_round_rect(desk, rw, fx - 1, fy - 1, fw + 2, fh + 2, 12,
-                      0x55FFFFFF);
-    chrome_round_rect(desk, rw, fx, fy, fw, fh, 11, 0xD12C323F);
+    chrome_round_rect(desk, rw, fx, fy, fw, fh, 11, 0xA6202430);
     uint32_t bullet = 0xFFF4F6FA;
 
     if (g_login_len == 0) {
         chrome_text(desk, rw, fx + 20, fy + 14, 13, label,
-                    0xFF9AA1AE, fw - 64);
+                    0xFFC3C9D4, fw - 64);
     } else {
         int visible = g_login_len < 18 ? g_login_len : 18;
 
@@ -4838,7 +4998,7 @@ static void draw_login(uint32_t * desk, int rw)
         const char *hint = "Press Enter to sign in";
         int tx = cx - (int) strlen(hint) * 4;
 
-        chrome_text(desk, rw, tx, y0 + 228, 12, hint, 0xFF9AA1AE, 320);
+        chrome_text(desk, rw, tx, y0 + 228, 12, hint, 0xFFC3C9D4, 320);
     }
 }
 
@@ -4900,6 +5060,7 @@ static void login_submit(void)
             return;
         }
         g_logged_in = true;
+        gpu_backdrop_set(true);
         g_login_hover = false;
         g_login_down = false;
         g_login_field[0] = '\0';
@@ -4942,6 +5103,7 @@ static void login_submit(void)
     }
     if (pw_verify(hash, g_login_field)) {
         g_logged_in = true;
+        gpu_backdrop_set(true);
         g_login_hover = false;
         g_login_down = false;
         g_login_field[0] = '\0';
@@ -5771,12 +5933,18 @@ static void render(void)
     if (desk == NULL)
         return;
 
-    /* Use the galaxy wallpaper when present; otherwise stay transparent so
-     * the console/GPU rain remains visible behind the windows. */
-    if (g_wallpaper != NULL && !g_hw_rain) {
+    /* Before login use the precomputed frosted wallpaper; after login use the
+     * sharp wallpaper, or stay transparent so the GPU rain shows through. */
+    const uint32_t *wp = g_wallpaper;
+
+    if (!g_logged_in && g_wallpaper_blur != NULL)
+        wp = g_wallpaper_blur;
+    bool show_wp = wp != NULL && (!g_hw_rain || !g_logged_in);
+
+    if (show_wp) {
         for (int y = 0; y < g_desk_h; y++) {
             memcpy(desk + (size_t) y * rw,
-                   g_wallpaper + (size_t) y * g_desk_w,
+                   wp + (size_t) y * g_desk_w,
                    (size_t) g_desk_w * 4);
             if (rw > g_desk_w)
                 memset(desk + (size_t) y * rw + g_desk_w, 0,
@@ -5788,15 +5956,8 @@ static void render(void)
     }
 
     if (!g_logged_in) {
-        struct panel_rect lp = {
-            (g_desk_w - LOGIN_CARD_W) / 2, (g_desk_h - LOGIN_CARD_H) / 2,
-            LOGIN_CARD_W, LOGIN_CARD_H, 22
-        };
-
-        if (g_wallpaper != NULL)
-            blur_panels(desk, rw, &lp, 1);
         draw_login(desk, rw);
-        publish_panels(&lp, 1);
+        publish_panels(NULL, 0);
         if (!g_win_active || g_hw_rain)
             draw_cursor(desk, rw);
         pack_damage();
@@ -5956,6 +6117,7 @@ int main(int argc, char **argv)
 
     query_display_size();
     setup_gpu_window();
+    gpu_backdrop_set(false);
     chrome_init();
     wallpaper_load();
     icon_get("terminal");

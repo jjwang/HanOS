@@ -99,11 +99,14 @@ static gfx_fb_t console_bg;
 static bool desktop_dirty;
 static bool console_bg_transparent = true;
 static const uint8_t *g_wp;
+static uint32_t *g_wp_blur;
 static uint64_t g_wp_sz;
 static bool g_wp_ready;
 static bool hw_rain_mode;
+static bool backdrop_visible;
 static bool cursor_abs_driven;
 static gfx_fb_t desktop_wall;
+static gfx_fb_t prelogin_wall;
 
 /* Panel rectangles sent by the compositor: the background under them is
  * downsampled, box-blurred and composited beneath the translucent panel. */
@@ -707,6 +710,20 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
             gpu_flush((const void *) desktop_wall.obj.cpu_addr,
                       (uint64_t) desktop_wall.stride * desktop_wall.height);
         }
+        if (g_wp_blur != NULL
+            && gpu_fb_alloc(width, height, &prelogin_wall)) {
+            for (uint32_t y = 0; y < height; y++) {
+                const uint32_t *src = g_wp_blur + (uint64_t) y * width;
+                uint32_t *dst = (uint32_t *) ((uint8_t *)
+                                              prelogin_wall.obj.cpu_addr
+                                              + (uint64_t) y
+                                              * prelogin_wall.stride);
+
+                memcpy(dst, src, (size_t) width * 4);
+            }
+            gpu_flush((const void *) prelogin_wall.obj.cpu_addr,
+                      (uint64_t) prelogin_wall.stride * prelogin_wall.height);
+        }
     }
 
     /* Full-width desktop on every generation: the chrome scan-out sprite
@@ -753,6 +770,149 @@ static bool gpu_desktop_prepare(uint32_t width, uint32_t height)
     return true;
 }
 
+/* Build the frosted wallpaper used as the pre-login desktop seed so the
+ * display never flashes the sharp wallpaper while the compositor starts. */
+static uint32_t *gpu_wallpaper_blur(const uint32_t *src, int w, int h)
+{
+    const int ds = 8;
+    int dw = (w + ds - 1) / ds;
+    int dh = (h + ds - 1) / ds;
+    uint32_t *a = malloc((size_t) dw * dh * 4);
+    uint32_t *b = malloc((size_t) dw * dh * 4);
+    uint32_t *out = malloc((size_t) w * h * 4);
+
+    if (a == NULL || b == NULL || out == NULL) {
+        free(a);
+        free(b);
+        free(out);
+        return NULL;
+    }
+    for (int dy = 0; dy < dh; dy++) {
+        int sy0 = dy * ds, sy1 = sy0 + ds;
+
+        if (sy1 > h)
+            sy1 = h;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx0 = dx * ds, sx1 = sx0 + ds;
+            uint64_t sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            if (sx1 > w)
+                sx1 = w;
+            for (int sy = sy0; sy < sy1; sy++)
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t v = src[(size_t) sy * w + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+            if (cnt == 0)
+                cnt = 1;
+            int r = (int) (sr / cnt), g = (int) (sg / cnt);
+            int bl = (int) (sb / cnt);
+            int l = (r * 77 + g * 150 + bl * 29) >> 8;
+
+            r = (r * 6 + l * 4) / 10;
+            g = (g * 6 + l * 4) / 10;
+            bl = (bl * 6 + l * 4) / 10;
+            r = r * 180 / 255;
+            g = g * 180 / 255;
+            bl = bl * 180 / 255;
+            a[dy * dw + dx] = (uint32_t) ((r << 16) | (g << 8) | bl);
+        }
+    }
+    const int R = 4;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sx = dx + k, val;
+
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= dw)
+                        sx = dw - 1;
+                    val = (int) a[dy * dw + sx];
+                    sr += (val >> 16) & 0xff;
+                    sg += (val >> 8) & 0xff;
+                    sb += val & 0xff;
+                    cnt++;
+                }
+                b[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sy = dy + k, val;
+
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= dh)
+                        sy = dh - 1;
+                    val = (int) b[sy * dw + dx];
+                    sr += (val >> 16) & 0xff;
+                    sg += (val >> 8) & 0xff;
+                    sb += val & 0xff;
+                    cnt++;
+                }
+                a[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+    }
+    for (int y = 0; y < h; y++) {
+        int v = ((2 * y + 1) * dh * 128) / h - 128;
+
+        if (v < 0)
+            v = 0;
+        if (v > (dh - 1) * 256)
+            v = (dh - 1) * 256;
+        int v0 = v >> 8, fv = v & 255;
+        int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+
+        for (int x = 0; x < w; x++) {
+            int u = ((2 * x + 1) * dw * 128) / w - 128;
+
+            if (u < 0)
+                u = 0;
+            if (u > (dw - 1) * 256)
+                u = (dw - 1) * 256;
+            int u0 = u >> 8, fu = u & 255;
+            int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+            uint32_t p00 = a[v0 * dw + u0], p10 = a[v0 * dw + u1];
+            uint32_t p01 = a[v1 * dw + u0], p11 = a[v1 * dw + u1];
+            int w00 = (256 - fu) * (256 - fv), w10 = fu * (256 - fv);
+            int w01 = (256 - fu) * fv, w11 = fu * fv;
+            int r = (int) ((((p00 >> 16) & 0xff) * w00
+                            + ((p10 >> 16) & 0xff) * w10
+                            + ((p01 >> 16) & 0xff) * w01
+                            + ((p11 >> 16) & 0xff) * w11) >> 16);
+            int g = (int) ((((p00 >> 8) & 0xff) * w00
+                            + ((p10 >> 8) & 0xff) * w10
+                            + ((p01 >> 8) & 0xff) * w01
+                            + ((p11 >> 8) & 0xff) * w11) >> 16);
+            int bl = (int) (((p00 & 0xff) * w00
+                             + (p10 & 0xff) * w10
+                             + (p01 & 0xff) * w01
+                             + (p11 & 0xff) * w11) >> 16);
+
+            out[(size_t) y * w + x] = 0xFF000000u | (r << 16) | (g << 8) | bl;
+        }
+    }
+    free(a);
+    free(b);
+    return out;
+}
+
 /* Clear the console surface before its first compose. A transparent seed keeps
  * the initial frame free of a full-screen terminal flash; the rain primary
  * shows through until the console paints its first frame. */
@@ -760,7 +920,8 @@ static void seed_console_surface(gfx_fb_t *fb)
 {
     if (!hw_rain_mode && g_wp_ready && fb->width == gpu_primary.width
         && fb->height == gpu_primary.height) {
-        const uint32_t *wp = (const uint32_t *) g_wp;
+        const uint32_t *wp = g_wp_blur != NULL ? g_wp_blur
+            : (const uint32_t *) g_wp;
 
         for (uint32_t y = 0; y < fb->height; y++)
             memcpy((uint8_t *) fb->obj.cpu_addr + (uint64_t) y * fb->stride,
@@ -861,7 +1022,10 @@ static bool gpu_desktop_commit(void)
                  PLANE_CTL_ENABLE | PLANE_CTL_FORMAT_XRGB
                  | PLANE_CTL_TILED_LINEAR);
         gfx_outd(&gpu_pci, PLANE_SURF_1_A,
-                 (uint32_t) desktop_wall.obj.gfx_addr);
+                 (uint32_t) ((!backdrop_visible
+                              && prelogin_wall.mem_handle > 0)
+                             ? prelogin_wall.obj.gfx_addr
+                             : desktop_wall.obj.gfx_addr));
 
         gfx_outd(&gpu_pci, PLANE_CTL_2_A, 0);
         gfx_outd(&gpu_pci, PS_CTRL_2A, 0);
@@ -877,9 +1041,10 @@ static bool gpu_desktop_commit(void)
         gfx_outd(&gpu_pci, PLANE_WM_TRANS_2A,
                  PLANE_WM_EN | PLANE_WM_IGNORE_LINES | PLANE_WM_BLOCKS(16));
         gfx_outd(&gpu_pci, PLANE_CTL_2_A,
-                 PLANE_CTL_ENABLE | plane_format
-                 | PLANE_CTL_ALPHA_SW_PREMULTIPLY
-                 | PLANE_CTL_TILED_LINEAR);
+                 backdrop_visible
+                 ? (PLANE_CTL_ENABLE | plane_format
+                    | PLANE_CTL_ALPHA_SW_PREMULTIPLY
+                    | PLANE_CTL_TILED_LINEAR) : 0);
         gfx_outd(&gpu_pci, PLANE_SURF_2_A,
                  (uint32_t) desktop_tex.obj.gfx_addr);
 
@@ -1761,6 +1926,30 @@ static void gpu_serve(sys_ipc_msg_t *m)
         }
         return;
     }
+    if (m->tag == GPU_BACKDROP) {
+        bool show = (m->words[0] != 0);
+
+        if (show != backdrop_visible) {
+            backdrop_visible = show;
+            if (desktop_active && hw_rain_mode) {
+                gfx_fb_t *wall = (show || prelogin_wall.mem_handle <= 0)
+                    ? &desktop_wall : &prelogin_wall;
+
+                gfx_outd(&gpu_pci, PLANE_CTL_1_A,
+                         PLANE_CTL_ENABLE | PLANE_CTL_FORMAT_XRGB
+                         | PLANE_CTL_TILED_LINEAR);
+                gfx_outd(&gpu_pci, PLANE_SURF_1_A,
+                         (uint32_t) wall->obj.gfx_addr);
+                gfx_outd(&gpu_pci, PLANE_CTL_2_A,
+                         show ? (PLANE_CTL_ENABLE | PLANE_CTL_FORMAT_XRGB
+                                 | PLANE_CTL_ALPHA_SW_PREMULTIPLY
+                                 | PLANE_CTL_TILED_LINEAR) : 0);
+                (void) gfx_ind(&gpu_pci, PLANE_SURF_2_A);
+                desktop_dirty = true;
+            }
+        }
+        return;
+    }
     if (m->tag == GPU_WINDOW_SURFACE) {
         gpu_window_reply(m, &rep);
         return;
@@ -1869,6 +2058,9 @@ int main(void)
     }
     g_wp_ready = (g_wp != NULL
                   && g_wp_sz == (uint64_t) disp_w * (uint64_t) disp_h * 4);
+    if (g_wp_ready)
+        g_wp_blur = gpu_wallpaper_blur((const uint32_t *) g_wp,
+                                       (int) disp_w, (int) disp_h);
     hw_rain_mode = gpu_pci.gen9 && g_wp_ready;
     (void)gpu_desktop_prepare(disp_w, disp_h);
 

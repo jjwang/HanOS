@@ -52,6 +52,148 @@ static uint64_t g_mono_sz;
 static const uint8_t *g_wp;      /* ARGB wallpaper pixels in the initrd mapping */
 static uint64_t g_wp_sz;
 static bool g_wp_ready;
+
+/* Frosted wallpaper for the pre-login console background on non-Gen9 GPUs. */
+static uint32_t *console_wallpaper_blur(const uint32_t *src, int w, int h)
+{
+    const int ds = 8;
+    int dw = (w + ds - 1) / ds;
+    int dh = (h + ds - 1) / ds;
+    uint32_t *a = malloc((size_t) dw * dh * 4);
+    uint32_t *b = malloc((size_t) dw * dh * 4);
+    uint32_t *out = malloc((size_t) w * h * 4);
+
+    if (a == NULL || b == NULL || out == NULL) {
+        free(a);
+        free(b);
+        free(out);
+        return NULL;
+    }
+    for (int dy = 0; dy < dh; dy++) {
+        int sy0 = dy * ds, sy1 = sy0 + ds;
+
+        if (sy1 > h)
+            sy1 = h;
+        for (int dx = 0; dx < dw; dx++) {
+            int sx0 = dx * ds, sx1 = sx0 + ds;
+            uint64_t sr = 0, sg = 0, sb = 0;
+            int cnt = 0;
+
+            if (sx1 > w)
+                sx1 = w;
+            for (int sy = sy0; sy < sy1; sy++)
+                for (int sx = sx0; sx < sx1; sx++) {
+                    uint32_t v = src[(size_t) sy * w + sx];
+
+                    sr += (v >> 16) & 0xff;
+                    sg += (v >> 8) & 0xff;
+                    sb += v & 0xff;
+                    cnt++;
+                }
+            if (cnt == 0)
+                cnt = 1;
+            int r = (int) (sr / cnt), g = (int) (sg / cnt);
+            int bl = (int) (sb / cnt);
+            int l = (r * 77 + g * 150 + bl * 29) >> 8;
+
+            r = (r * 6 + l * 4) / 10;
+            g = (g * 6 + l * 4) / 10;
+            bl = (bl * 6 + l * 4) / 10;
+            r = r * 180 / 255;
+            g = g * 180 / 255;
+            bl = bl * 180 / 255;
+            a[dy * dw + dx] = (uint32_t) ((r << 16) | (g << 8) | bl);
+        }
+    }
+    const int R = 4;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sx = dx + k, val;
+
+                    if (sx < 0)
+                        sx = 0;
+                    if (sx >= dw)
+                        sx = dw - 1;
+                    val = (int) a[dy * dw + sx];
+                    sr += (val >> 16) & 0xff;
+                    sg += (val >> 8) & 0xff;
+                    sb += val & 0xff;
+                    cnt++;
+                }
+                b[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+        for (int dy = 0; dy < dh; dy++)
+            for (int dx = 0; dx < dw; dx++) {
+                int sr = 0, sg = 0, sb = 0, cnt = 0;
+
+                for (int k = -R; k <= R; k++) {
+                    int sy = dy + k, val;
+
+                    if (sy < 0)
+                        sy = 0;
+                    if (sy >= dh)
+                        sy = dh - 1;
+                    val = (int) b[sy * dw + dx];
+                    sr += (val >> 16) & 0xff;
+                    sg += (val >> 8) & 0xff;
+                    sb += val & 0xff;
+                    cnt++;
+                }
+                a[dy * dw + dx] = (uint32_t) (((sr / cnt) << 16)
+                                              | ((sg / cnt) << 8)
+                                              | (sb / cnt));
+            }
+    }
+    for (int y = 0; y < h; y++) {
+        int v = ((2 * y + 1) * dh * 128) / h - 128;
+
+        if (v < 0)
+            v = 0;
+        if (v > (dh - 1) * 256)
+            v = (dh - 1) * 256;
+        int v0 = v >> 8, fv = v & 255;
+        int v1 = v0 + 1 < dh ? v0 + 1 : dh - 1;
+
+        for (int x = 0; x < w; x++) {
+            int u = ((2 * x + 1) * dw * 128) / w - 128;
+
+            if (u < 0)
+                u = 0;
+            if (u > (dw - 1) * 256)
+                u = (dw - 1) * 256;
+            int u0 = u >> 8, fu = u & 255;
+            int u1 = u0 + 1 < dw ? u0 + 1 : dw - 1;
+            uint32_t p00 = a[v0 * dw + u0], p10 = a[v0 * dw + u1];
+            uint32_t p01 = a[v1 * dw + u0], p11 = a[v1 * dw + u1];
+            int w00 = (256 - fu) * (256 - fv), w10 = fu * (256 - fv);
+            int w01 = (256 - fu) * fv, w11 = fu * fv;
+            int r = (int) ((((p00 >> 16) & 0xff) * w00
+                            + ((p10 >> 16) & 0xff) * w10
+                            + ((p01 >> 16) & 0xff) * w01
+                            + ((p11 >> 16) & 0xff) * w11) >> 16);
+            int g = (int) ((((p00 >> 8) & 0xff) * w00
+                            + ((p10 >> 8) & 0xff) * w10
+                            + ((p01 >> 8) & 0xff) * w01
+                            + ((p11 >> 8) & 0xff) * w11) >> 16);
+            int bl = (int) (((p00 & 0xff) * w00
+                             + (p10 & 0xff) * w10
+                             + (p01 & 0xff) * w01
+                             + (p11 & 0xff) * w11) >> 16);
+
+            out[(size_t) y * w + x] = 0xFF000000u | (r << 16) | (g << 8) | bl;
+        }
+    }
+    free(a);
+    free(b);
+    return out;
+}
 static const uint8_t *g_initrd;
 static uint64_t g_initrd_sz;
 static uint8_t *cjk_buf;
@@ -1194,11 +1336,16 @@ static bool gpu_console_surface(const bootinfo_t *bi)
             /* Gen9 GPU owns wallpaper and rain on hardware planes. */
             memset(back, 0, (uint64_t) fb_pitch * fb_h);
         } else if (g_wp_ready) {
-            const uint32_t *wp = (const uint32_t *) g_wp;
+            uint32_t *wp = console_wallpaper_blur((const uint32_t *) g_wp,
+                                                  (int) fb_w, (int) fb_h);
 
+            if (wp == NULL)
+                wp = (uint32_t *) g_wp;
             for (uint64_t y = 0; y < fb_h; y++)
                 memcpy(back + y * fb_pitch, wp + y * fb_w,
                        (size_t) fb_w * 4);
+            if (wp != (const uint32_t *) g_wp)
+                free(wp);
         } else if (!console_desktop || !gen9) {
             uint32_t *bp = (uint32_t *) back;
 
