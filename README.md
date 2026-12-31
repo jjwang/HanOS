@@ -9,6 +9,8 @@
 
 HanOS targets x86-64 and is written in C. The filesystem, pipes, terminal, and block driver run as userspace servers. The servers communicate over a small IPC layer.
 
+![HanOS desktop](assets/hanos-desktop.png)
+
 Current features:
 
 - Boot Limine into long mode; run SMP, an APIC-timer scheduler, HPET, and RTC.
@@ -130,6 +132,29 @@ Programs live in the initrd and on the ext2 data partition. The shell looks in `
 - `ls`, `cat`, `wc`, `pwd`, `rm`, `echo`, `edit`
 - `dmesg [keyword...]`, `usb`, `lspci`
 - `help`, `hansh`
+
+### Benchmarks
+
+`osbench` measures operating system primitives and prints a scored evaluation report. The suite covers:
+
+- Measure syscall latency.
+- Measure fork, exec, and wait time.
+- Measure pipe IPC latency and throughput.
+- Measure memory allocation, mapping, and copy bandwidth.
+- Measure file metadata, read/write throughput, and directory traversal.
+
+Options:
+
+- `-q` runs shorter iterations for a quick check.
+- `-o FILE` writes the report to FILE and stdout.
+- `-d PATH` sets the directory used by the file tests.
+
+The report compares each result with a fixed reference score and summarizes per-category and overall grades.
+
+```
+/bin/osbench
+/bin/osbench -q -o /data/osbench.txt
+```
 
 ## Hardware
 

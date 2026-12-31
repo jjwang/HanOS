@@ -9,6 +9,8 @@
 
 汉操作系统 (HanOS) 面向 x86-64，用 C 编写。文件系统、管道、终端运行在用户态。块设备驱动运行在用户态。服务进程通过 IPC 层通信。
 
+![HanOS 桌面](assets/hanos-desktop.png)
+
 当前功能：
 
 - 用 Limine 引导进入长模式。支持 SMP、APIC 定时器调度、HPET、RTC。
@@ -117,6 +119,29 @@ musl 的构建说明见 `3rdparty/musl/README.md`。
 - `ls`、`cat`、`wc`、`pwd`、`rm`、`echo`、`edit`
 - `dmesg [关键词...]`、`usb`、`lspci`
 - `help`、`hansh`
+
+### 基准测试
+
+`osbench` 测量操作系统基础操作。它输出带评分的评估报告。测试项：
+
+- 测量系统调用延迟。
+- 测量 fork、exec 与 wait 耗时。
+- 测量管道 IPC 延迟与吞吐。
+- 测量内存分配、映射与拷贝带宽。
+- 测量文件元数据、读写吞吐与目录遍历。
+
+选项：
+
+- `-q`：缩短迭代次数，用于快速检查。
+- `-o FILE`：把报告写入 FILE 与 stdout。
+- `-d PATH`：设置文件测试目录。
+
+报告对比每项结果与固定参考基线。报告汇总分类评分与总体等级。
+
+```
+/bin/osbench
+/bin/osbench -q -o /data/osbench.txt
+```
 
 ## 硬件
 
