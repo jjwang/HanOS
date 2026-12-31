@@ -80,7 +80,7 @@ ASM_OBJS  := $(ASM_FILES:.asm=.o)
 HONOS_RT  := $(RUNTIME_OBJS)
 
 SERVERS   := servers/block servers/ext2 servers/epoll servers/event servers/fat32 servers/input servers/memfd servers/misc servers/mm servers/net servers/pipe servers/process servers/signalfd servers/tty servers/vfs
-BINS      := bin/cat bin/echo bin/hansh bin/help bin/init bin/ls bin/pwd bin/rm bin/wc bin/edit bin/free bin/mem bin/df bin/gcc bin/g++ bin/c++ bin/login bin/passwd
+BINS      := bin/cat bin/echo bin/hansh bin/help bin/init bin/ls bin/pwd bin/rm bin/wc bin/edit bin/free bin/mem bin/df bin/osbench bin/gcc bin/g++ bin/c++ bin/login bin/passwd
 CELF      := $(SERVERS) $(BINS)
 
 # The console server links libvterm, so it builds through its own rule.
