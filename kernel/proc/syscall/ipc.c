@@ -21,6 +21,7 @@
 #include <arch/x64/cpu.h>
 #include <arch/x64/smp.h>
 #include <bootinfo.h>
+#include <device/display/fb.h>
 #include <ipc/ipc.h>
 #include <ipc/irq.h>
 #include <ipc/object.h>
@@ -375,16 +376,34 @@ int64_t k_bootinfo(void *ubi)
 {
     process_t *t = sched_get_current_process();
 
-    if (t == NULL || t->bootinfo == NULL) {
+    if (t == NULL) {
         cpu_set_errno(ENOENT);
         return -1;
     }
 
-    if (copy_to_user(ubi, t->bootinfo, sizeof(bootinfo_t)) != 0) {
+    if (t->bootinfo != NULL) {
+        if (copy_to_user(ubi, t->bootinfo, sizeof(bootinfo_t)) != 0) {
+            cpu_set_errno(EFAULT);
+            return -1;
+        }
+        cpu_set_errno(0);
+        return 0;
+    }
+
+    bootinfo_t bi;
+    fb_info_t *fb = fb_get();
+
+    memset(&bi, 0, sizeof(bi));
+    bi.magic = BOOTINFO_MAGIC;
+    if (fb != NULL) {
+        bi.fb_width = fb->width;
+        bi.fb_height = fb->height;
+        bi.fb_pitch = fb->pitch;
+    }
+    if (copy_to_user(ubi, &bi, sizeof(bi)) != 0) {
         cpu_set_errno(EFAULT);
         return -1;
     }
-
     cpu_set_errno(0);
     return 0;
 }

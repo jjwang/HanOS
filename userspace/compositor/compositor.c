@@ -46,6 +46,7 @@
 #define DOCK_GAP 10
 #define DOCK_PAD 6
 #define DOCK_MAG 64
+#define DOCK_RESERVE (DOCK_ICON + 2 * DOCK_PAD)
 
 /* Global menu bar height. */
 #define MENUBAR_H 24
@@ -2087,11 +2088,12 @@ static void win_maximize(struct surface *s)
         tx = 0;
         ty = MENUBAR_H + TITLE_H;
         tw = g_desk_w;
-        th = g_desk_h - MENUBAR_H - TITLE_H;
+        th = g_desk_h - MENUBAR_H - TITLE_H - DOCK_RESERVE;
+        if (th < TITLE_H)
+            th = TITLE_H;
         fvpw = tw;
         fvph = th;
-        xdg_configure_size(s, g_desk_w,
-                           g_desk_h - MENUBAR_H - TITLE_H, true);
+        xdg_configure_size(s, g_desk_w, th, true);
     } else {
         s->maximized = false;
         tx = s->save_x;
@@ -6016,6 +6018,12 @@ static void render(void)
 
 static void query_display_size(void)
 {
+    bootinfo_t bi;
+
+    if (sys_bootinfo(&bi) == 0 && bi.fb_width >= 64 && bi.fb_height >= 64) {
+        g_desk_w = (int) bi.fb_width;
+        g_desk_h = (int) bi.fb_height;
+    }
     int64_t ep = sys_service_endpoint(9);
 
     for (int attempt = 0; attempt < 10; attempt++) {
