@@ -205,12 +205,20 @@ static char name_buf[PLAYER_NAME_MAX + 1];
 static int name_len;
 static struct wl_keyboard *kbd;
 static uint32_t kb_mods;
+static uint64_t name_blink_ns;
+static bool name_cursor_on = true;
 static uint64_t mono_ns(void)
 {
     struct timespec ts;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void name_cursor_reset(void)
+{
+    name_blink_ns = mono_ns();
+    name_cursor_on = true;
 }
 
 static void leaderboard_path(char *buf, size_t n)
@@ -231,6 +239,21 @@ static bool lb_insert(int lv, const char *name, long score, long time_ms)
 {
     if (lv < 0 || lv >= 3)
         return false;
+    int old = -1;
+
+    for (int i = 0; i < score_count[lv]; i++) {
+        if (strcmp(scores[lv][i].name, name) == 0) {
+            old = i;
+            break;
+        }
+    }
+    if (old >= 0) {
+        if (!lb_better(score, time_ms, &scores[lv][old]))
+            return false;
+        for (int i = old; i + 1 < score_count[lv]; i++)
+            scores[lv][i] = scores[lv][i + 1];
+        score_count[lv]--;
+    }
     int pos = score_count[lv];
 
     for (int i = 0; i < score_count[lv]; i++) {
@@ -331,10 +354,9 @@ static void name_commit(void)
 {
     if (name_len == 0)
         snprintf(name_buf, sizeof(name_buf), "Player");
-    if (lb_qualifies(level, last_score, last_time_ms)) {
-        lb_insert(level, name_buf, last_score, last_time_ms);
+    if (lb_qualifies(level, last_score, last_time_ms)
+        && lb_insert(level, name_buf, last_score, last_time_ms))
         leaderboard_save();
-    }
     name_entry = false;
     dirty = 1;
 }
@@ -523,6 +545,7 @@ static void reveal(int sr, int sc)
             name_entry = true;
             name_len = 0;
             name_buf[0] = '\0';
+            name_cursor_reset();
         }
         slog("minesweeper: won\n");
         result_dialog = true;
@@ -768,6 +791,7 @@ static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t,
     int ch = evdev_key_ascii(key, shift, 0);
 
     if (name_entry) {
+        name_cursor_reset();
         if (ch == '\n' || ch == '\r') {
             name_commit();
             return;
@@ -938,6 +962,42 @@ static void draw_text(int x, int y, const char *s, uint32_t fg)
     draw_text_scaled(x, y, s, fg, 1);
 }
 
+static void draw_text_bold(int x, int y, const char *s, uint32_t fg)
+{
+    draw_text(x, y, s, fg);
+    draw_text(x + 1, y, s, fg);
+}
+
+static void draw_text_right(int xr, int y, const char *s, uint32_t fg)
+{
+    draw_text(xr - text_width(s, 1), y, s, fg);
+}
+
+static void draw_text_fit(int x, int y, int maxw, const char *s, uint32_t fg)
+{
+    char buf[PLAYER_NAME_MAX + 2];
+    int pen = 0, n = 0;
+
+    while (*s && n + 1 < (int) sizeof(buf)) {
+        const char *st = s;
+        uint32_t cp = utf8_next(&s);
+        struct mglyph *e = glyph_get(cp, 13);
+        int adv = (e != NULL && e->adv > 0) ? e->adv : 8;
+
+        if (pen + adv > maxw)
+            break;
+        int bytes = (int) (s - st);
+
+        if (n + bytes >= (int) sizeof(buf))
+            break;
+        memcpy(buf + n, st, (size_t) bytes);
+        n += bytes;
+        pen += adv;
+    }
+    buf[n] = '\0';
+    draw_text(x, y, buf, fg);
+}
+
 static void draw_text_centered(int x, int w, int y, const char *s,
                                uint32_t fg, int scale)
 {
@@ -1045,7 +1105,7 @@ static void dialog_rect(int *dx, int *dy, int *dw, int *dh)
     if (name_entry)
         h = 190;
     else if (scores_open)
-        h = 280;
+        h = 340;
     if (w > 360)
         w = 360;
     if (w < 220)
@@ -1284,15 +1344,132 @@ static void draw_name_dialog(void)
 
     if (name_len > 0) {
         draw_text(tx, iy + 8, name_buf, 0xFFFFFFFF);
-        tx += name_len * 8;
+        tx += text_width(name_buf, 1);
     } else {
         draw_text(tx + 6, iy + 8, tr("Enter name", "输入名字"), 0xFF8A93A3);
     }
-    fill_rect(tx, iy + 6, 2, ih - 12, 0xFFFFFFFF);
+    if (name_cursor_on)
+        fill_rect(tx, iy + 6, 2, ih - 12, 0xFFFFFFFF);
     dialog_button_rect(0, &bx, &by, &bw, &bh);
     draw_dialog_button(bx, by, bw, bh, tr("Save", "保存"), true);
     dialog_button_rect(1, &bx, &by, &bw, &bh);
     draw_dialog_button(bx, by, bw, bh, tr("Skip", "跳过"), false);
+}
+
+static void fill_alpha_rect(int x, int y, int w, int h, uint32_t rgb,
+                            uint32_t alpha)
+{
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            blend_px(x + i, y + j, rgb, alpha);
+}
+
+static uint32_t rgb_lerp(uint32_t a, uint32_t b, float t)
+{
+    if (t < 0.0f)
+        t = 0.0f;
+    if (t > 1.0f)
+        t = 1.0f;
+    uint32_t ar = (a >> 16) & 0xff, ag = (a >> 8) & 0xff, ab = a & 0xff;
+    uint32_t br = (b >> 16) & 0xff, bg = (b >> 8) & 0xff, bb = b & 0xff;
+    uint32_t r = (uint32_t) (ar + (float) ((int) br - (int) ar) * t);
+    uint32_t g = (uint32_t) (ag + (float) ((int) bg - (int) ag) * t);
+    uint32_t bl = (uint32_t) (ab + (float) ((int) bb - (int) ab) * t);
+
+    return (r << 16) | (g << 8) | bl;
+}
+
+static bool trophy_inside(float x, float y)
+{
+    float ax = x < 0.0f ? -x : x;
+    float hx = (ax - 6.3f) / 2.7f;
+    float hy = (y + 4.4f) / 2.8f;
+    float rho2 = hx * hx + hy * hy;
+
+    if (rho2 >= 0.4624f && rho2 <= 1.0f)
+        return true;
+    if (y >= -9.0f && y <= -7.7f && ax <= 6.6f)
+        return true;
+    if (y > -7.7f && y <= 1.3f) {
+        float t = (y + 7.7f) / 9.0f;
+        float hw = 6.2f - 3.1f * t;
+
+        if (ax <= hw)
+            return true;
+    }
+    if (y > 1.3f && y <= 4.9f) {
+        float hw = 1.15f + (y - 1.3f) * 0.08f;
+
+        if (ax <= hw)
+            return true;
+    }
+    float dx = ax - (5.4f - 1.1f);
+
+    if (dx < 0.0f)
+        dx = 0.0f;
+    float dy = y - 6.5f;
+
+    if (dy < 0.0f)
+        dy = -dy;
+    dy -= (1.75f - 1.1f);
+    if (dy < 0.0f)
+        dy = 0.0f;
+    return dx * dx + dy * dy <= 1.21f;
+}
+
+static void draw_trophy(int cx, int cy, int place)
+{
+    uint32_t top, base, lo;
+
+    if (place == 1) {
+        top = 0xFFFFF0A6;
+        base = 0xFFE8B93A;
+        lo = 0xFFA86B08;
+    } else if (place == 2) {
+        top = 0xFFFFFFFF;
+        base = 0xFFDCE3EA;
+        lo = 0xFF8F9AA8;
+    } else {
+        top = 0xFFFFD6AE;
+        base = 0xFFD28E55;
+        lo = 0xFF8E4F22;
+    }
+    for (int y = cy - 11; y <= cy + 11; y++)
+        for (int x = cx - 11; x <= cx + 11; x++) {
+            int hits = 0;
+
+            for (int sy = 0; sy < 3; sy++)
+                for (int sx = 0; sx < 3; sx++) {
+                    float px = (float) x + ((float) sx + 0.5f) / 3.0f
+                        - (float) cx;
+                    float py = (float) y + ((float) sy + 0.5f) / 3.0f
+                        - (float) cy;
+
+                    if (trophy_inside(px, py))
+                        hits++;
+                }
+            if (hits == 0)
+                continue;
+            float ly = (float) y + 0.5f - (float) cy;
+            float lx = (float) x + 0.5f - (float) cx;
+            float t = (ly + 9.2f) / 17.6f;
+
+            if (t < 0.0f)
+                t = 0.0f;
+            if (t > 1.0f)
+                t = 1.0f;
+            uint32_t c = t < 0.5f
+                ? rgb_lerp(top, base, t * 2.0f)
+                : rgb_lerp(base, lo, (t - 0.5f) * 2.0f);
+            float spec = 0.52f - lx * 0.035f - ly * 0.02f;
+
+            if (spec < 0.0f)
+                spec = 0.0f;
+            if (spec > 1.0f)
+                spec = 1.0f;
+            c = rgb_lerp(c, 0xFFFFFF, spec * 0.22f);
+            blend_px(x, y, c, (uint32_t) (hits * 255 / 9 + 1));
+        }
 }
 
 static const char *mode_names(int lv)
@@ -1305,28 +1482,88 @@ static const char *mode_names(int lv)
 static void draw_scores_dialog(void)
 {
     int dx, dy, dw, dh;
-    char title[48], line[64];
+    char title[64], line[64];
 
     dialog_rect(&dx, &dy, &dw, &dh);
     draw_dialog_panel(dx, dy, dw, dh);
     snprintf(title, sizeof(title), g_zh ? "%s 排行榜" : "%s High Scores", mode_names(level));
-    draw_text_centered(dx, dw, dy + 14, title, 0xFFE8ECF2, 1);
-    draw_text(dx + 16, dy + 40, tr("#  Name         Score   Time", "#  名字        得分   时间"),
-              0xFF9AA4B2);
-    fill_round_rect(dx + 16, dy + 53, dw - 32, 1, 0, 0x4A5262, 160);
+    int ttw = text_width(title, 1);
+
+    draw_text_bold(dx + (dw - ttw) / 2, dy + 14, title, 0xFFF0F3F8);
+    int tx = dx + 16, tw = dw - 32;
+    int ty = dy + 44;
+    int hh = 26;
+    int avail = dh - 44 - 28;
+    int rh = (avail - hh) / MAX_SCORES;
+
+    if (rh > 22)
+        rh = 22;
+    if (rh < 18)
+        rh = 18;
+    int th = hh + rh * MAX_SCORES;
+
+    fill_round_rect(tx, ty, tw, th, 10, 0x222730, 255);
+    fill_round_rect(tx, ty, tw, hh, 10, 0x343B49, 255);
+    fill_rect(tx, ty + hh - 10, tw, 10, 0xFF343B49);
+    int cx1 = tx + 44;
+    int cx2 = tx + tw - 70 - 76;
+    int cx3 = tx + tw - 76;
+
+    for (int i = 1; i <= MAX_SCORES; i++) {
+        if (i <= score_count[level] && i <= 3) {
+            uint32_t tint = i == 1 ? 0xF2C94C : (i == 2 ? 0xD9DEE5 : 0xD08B52);
+
+            fill_alpha_rect(tx + 1, ty + hh + (i - 1) * rh, tw - 2, rh - 1,
+                            tint, 14);
+        } else if (i % 2 == 0 && i <= score_count[level]) {
+            fill_alpha_rect(tx + 1, ty + hh + (i - 1) * rh, tw - 2, rh - 1,
+                            0xFFFFFF, 9);
+        }
+    }
+    int hy = ty + (hh - 13) / 2;
+    const char *hrank = "#";
+    const char *hname = tr("Name", "名字");
+    const char *hscore = tr("Score", "得分");
+    const char *htime = tr("Time", "时间");
+    int rw = text_width(hrank, 1);
+
+    draw_text_bold(tx + (cx1 - tx - rw) / 2, hy, hrank, 0xFFC8D0DC);
+    draw_text_bold(cx1 + 8, hy, hname, 0xFFC8D0DC);
+    int sw = text_width(hscore, 1);
+    draw_text_bold(cx2 + 70 - 8 - sw, hy, hscore, 0xFFC8D0DC);
+    int tmw = text_width(htime, 1);
+    draw_text_bold(cx3 + 76 - 8 - tmw, hy, htime, 0xFFC8D0DC);
+
     for (int i = 0; i < score_count[level]; i++) {
         score_entry_t *e = &scores[level][i];
-        int y = dy + 56 + i * 16;
+        int ry = ty + hh + i * rh;
+        int cy = ry + rh / 2;
+        int ytext = ry + (rh - 13) / 2;
 
-        snprintf(line, sizeof(line), "%2d %-10s %5ld %4ld.%03ld",
-                 i + 1, e->name, e->score, e->time_ms / 1000,
+        if (i < 3) {
+            draw_trophy(tx + 22, cy, i + 1);
+        } else {
+            snprintf(line, sizeof(line), "%d", i + 1);
+            int w = text_width(line, 1);
+
+            draw_text(tx + (44 - w) / 2, ytext, line, 0xFF9AA4B2);
+        }
+        draw_text_fit(cx1 + 8, ytext, cx2 - cx1 - 16, e->name,
+                      0xFFF0F3F8);
+        snprintf(line, sizeof(line), "%ld", e->score);
+        draw_text_right(cx2 + 70 - 8, ytext, line,
+                        i == 0 ? 0xFFFFD86B : 0xFFE8ECF2);
+        snprintf(line, sizeof(line), "%ld.%03ld", e->time_ms / 1000,
                  e->time_ms % 1000);
-        draw_text(dx + 12, y, line,
-                  i == 0 ? 0xFFE8D47A : 0xFFD8DEE8);
+        draw_text_right(cx3 + 76 - 8, ytext, line, 0xFFB8C2D0);
     }
-    if (score_count[level] == 0)
-        draw_text_centered(dx, dw, dy + 80, tr("No scores yet", "暂无记录"),
-                           0xFF9AA4B2, 1);
+    if (score_count[level] == 0) {
+        const char *msg = tr("No scores yet", "暂无记录");
+        int mw = text_width(msg, 1);
+        int my = ty + hh + (th - hh - 13) / 2;
+
+        draw_text(tx + (tw - mw) / 2, my, msg, 0xFF9AA4B2);
+    }
     draw_text_centered(dx, dw, dy + dh - 22, tr("Click to close", "点击关闭"),
                        0xFF9AA4B2, 1);
 }
@@ -1495,6 +1732,16 @@ int main(void)
             if (t / 100 != elapsed_ms / 100)
                 dirty = 1;
             elapsed_ms = t;
+        }
+        if (name_entry) {
+            bool on = ((mono_ns() - name_blink_ns) / 500000000ull) % 2 == 0;
+
+            if (on != name_cursor_on) {
+                name_cursor_on = on;
+                dirty = 1;
+            }
+        } else if (!name_cursor_on) {
+            name_cursor_on = true;
         }
         if (configured && pending_resize && !buf_busy) {
             pending_resize = 0;

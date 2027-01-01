@@ -173,6 +173,8 @@ static struct surface *g_drag;
 static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
+static int g_apple_hover = -1;  /* Apple dropdown item under the pointer */
+static int g_app_hover = -1;    /* app dropdown item under the pointer */
 static bool g_menu_open;        /* Apple menu dropdown open */
 static float g_dock_mag[DOCK_MAX_APPS]; /* eased Dock hover scale 0..1 */
 static char g_bounce_id[DOCK_MAX_APPS][64];
@@ -279,6 +281,8 @@ static void dock_drawn_geom(int i, int n, const char *id, uint32_t now,
                             int *ox, int *oy, int *osz);
 static void draw_dock(uint32_t * desk, int rw);
 static void draw_menubar(uint32_t * desk, int rw);
+static struct surface *menu_focus_surface(void);
+static void update_menu_hover(void);
 static void draw_login(uint32_t * desk, int rw);
 static void draw_about(uint32_t * desk, int rw);
 static void login_key(uint8_t ch);
@@ -559,6 +563,12 @@ static void tty_key_route(bool on)
     m.tag = TTY_KEY_ROUTE;
     m.words[0] = on ? 1 : 0;
     sys_ipc_send(g_tty_ep, &m);
+}
+
+static void session_restore_key_route(void)
+{
+    tty_key_route(g_focus != NULL && g_focus->app_id[0]
+                  && strcmp(g_focus->app_id, "terminal") == 0);
 }
 
 static void focus_surface(struct surface *s)
@@ -2330,6 +2340,80 @@ static void pointer_scroll(int32_t wheel)
         wl_pointer_send_frame(sc->pointer);
 }
 
+static void update_menu_hover(void)
+{
+    int ah = -1, ph = -1;
+    int y0 = MENUBAR_H + 4;
+    struct surface *f = menu_focus_surface();
+
+    if (!g_logged_in) {
+        if (g_apple_hover != -1 || g_app_hover != -1) {
+            g_apple_hover = -1;
+            g_app_hover = -1;
+            g_dirty = true;
+        }
+        return;
+    }
+    bool any_open = g_menu_open || (f != NULL && g_open_menu >= 0
+                                    && g_open_menu < f->menu_count);
+
+    if (any_open && g_ptr_y < MENUBAR_H) {
+        if (g_ptr_x < 30) {
+            if (!g_menu_open) {
+                g_menu_open = true;
+                g_open_menu = -1;
+                g_apple_hover = -1;
+                g_app_hover = -1;
+                g_dirty = true;
+            }
+        } else if (f != NULL) {
+            int hit = -1;
+
+            for (int i = 0; i < g_mb_menucount && i < f->menu_count; i++) {
+                if (g_ptr_x >= g_mb_menux[i] - 4
+                    && g_ptr_x < g_mb_menux[i] + g_mb_menuw[i] + 8) {
+                    hit = i;
+                    break;
+                }
+            }
+            if (hit >= 0 && (g_menu_open || g_open_menu != hit)) {
+                g_menu_open = false;
+                g_open_menu = hit;
+                g_apple_hover = -1;
+                g_app_hover = -1;
+                g_dirty = true;
+            }
+        }
+    }
+    if (g_menu_open && g_ptr_x >= 8 && g_ptr_x < 8 + 210
+        && g_ptr_y >= y0 && g_ptr_y < y0 + MENU_N * 26) {
+        int r = (g_ptr_y - y0) / 26;
+
+        if (r >= 0 && r < MENU_N)
+            ah = r;
+    }
+    if (f != NULL && g_open_menu >= 0 && g_open_menu < f->menu_count) {
+        int mi = g_open_menu;
+        int dx = g_mb_menux[mi] < 8 ? 8 : g_mb_menux[mi];
+        int rows = f->menu_defs[mi].item_count;
+
+        if (rows > 16)
+            rows = 16;
+        if (g_ptr_x >= dx && g_ptr_x < dx + 220 && g_ptr_y >= y0
+            && g_ptr_y < y0 + rows * 26) {
+            int r = (g_ptr_y - y0) / 26;
+
+            if (r >= 0 && r < rows)
+                ph = r;
+        }
+    }
+    if (ah != g_apple_hover || ph != g_app_hover) {
+        g_apple_hover = ah;
+        g_app_hover = ph;
+        g_dirty = true;
+    }
+}
+
 static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
@@ -2406,6 +2490,7 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
         g_dock_hover = dh;
         g_dirty = true;
     }
+    update_menu_hover();
 
     if (g_drag != NULL && (buttons & 0x1)) {
         g_drag->x = clamp_i(g_ptr_x - g_drag_ox, 0,
@@ -3121,6 +3206,11 @@ static int chrome_text( uint32_t * desk, int rw, int x, int y, int px,
                         const char *s, uint32_t fg, int maxw)
 {
     return chrome_text_alpha(desk, rw, x, y, px, s, fg, maxw, 255);
+}
+
+static int chrome_text_width(const char *s, int px)
+{
+    return chrome_text_alpha(NULL, 0, 0, 0, px, s, 0, 0, 0);
 }
 
 static void draw_chrome(uint32_t * desk, int rw, struct surface *s)
@@ -4875,6 +4965,7 @@ static void language_toggle(void)
 static void session_lock(void)
 {
     g_logged_in = false;
+    tty_key_route(false);
     g_login_state = LOGIN_PASS;
     g_login_field[0] = '\0';
     g_login_first[0] = '\0';
@@ -4915,6 +5006,9 @@ static bool menubar_press(int32_t x, int32_t y)
 {
     struct surface *f = g_focus;
     int mx = 8, my = MENUBAR_H, mw = 210, ih = 26;
+
+    g_apple_hover = -1;
+    g_app_hover = -1;
 
     if (y < MENUBAR_H) {
         if (x < 30) {
@@ -5020,26 +5114,43 @@ static void brush_seg(uint32_t * desk, int rw, float x0, float y0, float x1,
 /* The Han character drawn as calligraphy: a flowing water radical on the left,
  * then on the right the top horizontal that turns into a falling sweep, closed
  * by the crossing na stroke. Tapered ends read like a brush. */
-static void draw_han(uint32_t * desk, int rw, int ox, int oy, uint32_t col)
+static void draw_han_scaled(uint32_t * desk, int rw, float ox, float oy,
+                            float s, uint32_t col)
 {
-    /* Water radical: two drops and an upward flick. */
-    brush_seg(desk, rw, ox + 4.0f, oy + 3.3f, ox + 5.0f, oy + 4.7f, 1.3f, 1.0f,
-              col);
-    brush_seg(desk, rw, ox + 4.2f, oy + 6.6f, ox + 5.1f, oy + 8.0f, 1.2f, 0.9f,
-              col);
-    brush_seg(desk, rw, ox + 2.7f, oy + 12.4f, ox + 6.9f, oy + 9.8f, 1.3f, 0.7f,
-              col);
-    /* Top horizontal, left to right, turning down-left. */
-    brush_seg(desk, rw, ox + 8.6f, oy + 3.4f, ox + 12.8f, oy + 3.2f, 1.5f, 1.3f,
-              col);
-    brush_seg(desk, rw, ox + 12.8f, oy + 3.2f, ox + 9.4f, oy + 8.2f, 1.3f,
-              1.1f, col);
-    brush_seg(desk, rw, ox + 9.4f, oy + 8.2f, ox + 7.3f, oy + 13.6f, 1.1f, 0.8f,
-              col);
-    /* The na: its left head sits up near the left end of the top stroke, then
-     * sweeps down-right and thickens. */
-    brush_seg(desk, rw, ox + 8.2f, oy + 5.6f, ox + 14.6f, oy + 13.8f, 1.0f,
-              1.6f, col);
+    brush_seg(desk, rw, ox + 4.0f * s, oy + 3.3f * s,
+              ox + 5.0f * s, oy + 4.7f * s, 1.3f * s, 1.0f * s, col);
+    brush_seg(desk, rw, ox + 4.2f * s, oy + 6.6f * s,
+              ox + 5.1f * s, oy + 8.0f * s, 1.2f * s, 0.9f * s, col);
+    brush_seg(desk, rw, ox + 2.7f * s, oy + 12.4f * s,
+              ox + 6.9f * s, oy + 9.8f * s, 1.3f * s, 0.7f * s, col);
+    brush_seg(desk, rw, ox + 8.6f * s, oy + 3.4f * s,
+              ox + 12.8f * s, oy + 3.2f * s, 1.5f * s, 1.3f * s, col);
+    brush_seg(desk, rw, ox + 12.8f * s, oy + 3.2f * s,
+              ox + 9.4f * s, oy + 8.2f * s, 1.3f * s, 1.1f * s, col);
+    brush_seg(desk, rw, ox + 9.4f * s, oy + 8.2f * s,
+              ox + 7.3f * s, oy + 13.6f * s, 1.1f * s, 0.8f * s, col);
+    brush_seg(desk, rw, ox + 8.2f * s, oy + 5.6f * s,
+              ox + 14.6f * s, oy + 13.8f * s, 1.0f * s, 1.6f * s, col);
+}
+
+static void draw_logo_at(uint32_t * desk, int rw, int x0, int y0, int sz)
+{
+    int b = sz / 20;
+    int r = (sz * 3 + 10) / 20;
+    int ri = (sz * 2 + 10) / 20;
+    float s = (float) sz / 20.0f;
+
+    if (b < 1)
+        b = 1;
+    if (r < 2)
+        r = 2;
+    if (ri < 1)
+        ri = 1;
+    chrome_round_rect(desk, rw, x0, y0, sz, sz, r, 0xFF8E241A);
+    chrome_round_rect(desk, rw, x0 + b, y0 + b, sz - 2 * b, sz - 2 * b,
+                      ri, 0xFFC0392B);
+    draw_han_scaled(desk, rw, (float) x0 + 2.0f * s, (float) y0 + 1.0f * s,
+                    s, 0xFFFFFFFF);
 }
 
 /* Draw the brand mark: a vermilion seal with the Han character reversed out. */
@@ -5051,11 +5162,7 @@ static void draw_logo(uint32_t * desk, int rw, uint32_t col)
     int x0 = 16 - sz / 2;
     int y0 = MENUBAR_H / 2 - sz / 2;
 
-    /* Darker edge frame, then the vermilion field. */
-    chrome_round_rect(desk, rw, x0, y0, sz, sz, 3, 0xFF8E241A);
-    chrome_round_rect(desk, rw, x0 + 1, y0 + 1, sz - 2, sz - 2, 2, 0xFFC0392B);
-
-    draw_han(desk, rw, x0 + 2, y0 + 1, 0xFFFFFFFF);
+    draw_logo_at(desk, rw, x0, y0, sz);
 }
 
 static void draw_menubar(uint32_t * desk, int rw)
@@ -5084,6 +5191,9 @@ static void draw_menubar(uint32_t * desk, int rw)
             f = NULL;
     }
 
+    if (g_menu_open)
+        chrome_round_rect(desk, rw, 4, 2, 24, MENUBAR_H - 4, 6,
+                          0x30000000);
     draw_logo(desk, rw, ink);
 
     const char *name =
@@ -5096,6 +5206,9 @@ static void draw_menubar(uint32_t * desk, int rw)
     chrome_text(desk, rw, 33, ytext, 14, name, ink, 300);
     int pen = 32 + namew;
 
+    bool live_open = (f != NULL && g_open_menu >= 0
+                      && g_open_menu < f->menu_count);
+
     /* Top level menu labels published by the focused client. Record their
      * extents so a press maps back to the same slots drawn here. */
     g_mb_menucount = 0;
@@ -5104,9 +5217,13 @@ static void draw_menubar(uint32_t * desk, int rw)
                     0x33303038);
         pen += 22;
         for (int i = 0; i < f->menu_count && i < MB_MAXMENU; i++) {
-            int w = chrome_text(desk, rw, pen, ytext, 14,
-                                f->menu_defs[i].label, ink, 200);
+            int w = chrome_text_width(f->menu_defs[i].label, 14);
 
+            if (live_open && g_open_menu == i)
+                chrome_round_rect(desk, rw, pen - 6, 2, w + 12,
+                                  MENUBAR_H - 4, 6, 0x30000000);
+            chrome_text(desk, rw, pen, ytext, 14, f->menu_defs[i].label, ink,
+                        200);
             g_mb_menux[i] = pen;
             g_mb_menuw[i] = w;
             pen += w + 18;
@@ -5126,9 +5243,6 @@ static void draw_menubar(uint32_t * desk, int rw)
             snprintf(cb, sizeof(cb), "%02d:%02d", tm->tm_hour, tm->tm_min);
     }
     chrome_text(desk, rw, g_desk_w - 52, (MENUBAR_H - 14) / 2, 14, cb, ink, 48);
-
-    bool live_open = (f != NULL && g_open_menu >= 0
-                      && g_open_menu < f->menu_count);
 
     if (live_open) {
         int mi = g_open_menu;
@@ -5153,12 +5267,16 @@ static void draw_menubar(uint32_t * desk, int rw)
 
         for (int i = 0; i < MENU_N; i++) {
             int iy = MENUBAR_H + 4 + i * 26;
+            bool hov = (g_apple_hover == i);
             struct dock_icon *mic = icon_get(menu_icon_ids[i]);
 
+            if (hov)
+                chrome_round_rect(desk, rw, 12, iy + 1, 202, 24, 6,
+                                  (a << 24) | 0x0A84FF);
             if (mic != NULL)
                 draw_icon_alpha(desk, rw, 19, iy + 5, 16, mic, (int) a);
             chrome_text_alpha(desk, rw, 42, iy + 5, 14,
-                              menu_label(i), ink, 170, a);
+                              menu_label(i), hov ? 0xFFFFFF : ink, 170, a);
         }
     }
     if (g_app_fade.a > 0.004f && g_app_cache.valid) {
@@ -5167,9 +5285,17 @@ static void draw_menubar(uint32_t * desk, int rw)
 
         chrome_round_rect(desk, rw, dx, MENUBAR_H, 220, rows * 26 + 8, 10,
                           (a << 24) | 0xF2F2F5);
-        for (int i = 0; i < rows; i++)
-            chrome_text_alpha(desk, rw, dx + 14, MENUBAR_H + 4 + i * 26 + 5,
-                              14, g_app_cache.labels[i], ink, 200, a);
+        for (int i = 0; i < rows; i++) {
+            int iy = MENUBAR_H + 4 + i * 26;
+            bool hov = (g_app_hover == i);
+
+            if (hov)
+                chrome_round_rect(desk, rw, dx + 4, iy + 1, 212, 24, 6,
+                                  (a << 24) | 0x0A84FF);
+            chrome_text_alpha(desk, rw, dx + 14, iy + 5, 14,
+                              g_app_cache.labels[i], hov ? 0xFFFFFF : ink,
+                              200, a);
+        }
     }
 }
 
@@ -5235,7 +5361,7 @@ static void draw_login(uint32_t * desk, int rw)
         chrome_text(desk, rw, cx - 7, ay - 14, 24, "r", 0xFFFFFFFF, 40);
     }
     const char *user = "root";
-    int uw = (int) strlen(user) * 9;
+    int uw = chrome_text_width(user, 20);
 
     chrome_text(desk, rw, cx - uw / 2, y0 + 122, 20, user,
                 0xFFFFFFFF, 120);
@@ -5283,38 +5409,101 @@ static void draw_login(uint32_t * desk, int rw)
                 by + br + glyph, 0xFFFFFFFF);
     if (g_login_msg[0]) {
         uint32_t col = g_login_msg_bad ? 0xFFFF6B6B : 0xFFD0D5DE;
-        int len = (int) strlen(g_login_msg);
-        int tx = cx - len * 4;
+        int tw = chrome_text_width(g_login_msg, 12);
+        int tx = cx - tw / 2;
 
         chrome_text(desk, rw, tx, y0 + 228, 12, g_login_msg, col, 320);
     } else {
         const char *hint = tr("Press Enter to sign in", "按回车登录");
-        int tx = cx - (int) strlen(hint) * 4;
+        int tw = chrome_text_width(hint, 12);
+        int tx = cx - tw / 2;
 
         chrome_text(desk, rw, tx, y0 + 228, 12, hint, 0xFFC3C9D4, 320);
     }
 }
 
+#ifndef HANOS_VERSION
+#define HANOS_VERSION "0.1.2"
+#endif
+
 static void draw_about(uint32_t * desk, int rw)
 {
     if (!g_about_open)
         return;
-    int w = 340, h = 180;
+    int w = 420, h = 360;
     int x0 = (g_desk_w - w) / 2, y0 = (g_desk_h - h) / 2;
-    uint32_t ink = 0xFF1C1C20;
+    int cx = g_desk_w / 2;
+    uint32_t ink = 0xFF1D1D1F;
+    uint32_t muted = 0xFF6B7078;
 
-    chrome_round_rect(desk, rw, x0 - 8, y0 - 8, w + 16, h + 16, 18,
-                      0x50000000);
-    chrome_round_rect(desk, rw, x0, y0, w, h, 14, 0xF4F7F9FC);
-    chrome_circle(desk, rw, x0 + 46, y0 + 46, 18, 0xFFC0392B);
-    chrome_text(desk, rw, x0 + 39, y0 + 34, 16, "H", 0xFFFFFFFF, 30);
-    chrome_text(desk, rw, x0 + 78, y0 + 26, 20, "HanOS", ink, 180);
-    chrome_text(desk, rw, x0 + 78, y0 + 56, 12,
-                tr("Wayland desktop shell", "Wayland 桌面外壳"), 0xFF4A4D55, 220);
-    chrome_text(desk, rw, x0 + 30, y0 + 108, 12,
-                tr("Microkernel system", "微内核系统"), ink, 240);
-    chrome_text(desk, rw, x0 + 30, y0 + 134, 12,
-                tr("Click anywhere to close", "点击任意处关闭"), 0xFF6A6E77, 260);
+    chrome_round_rect(desk, rw, x0 - 18, y0 - 14, w + 36, h + 40, 30,
+                      0x14000000);
+    chrome_round_rect(desk, rw, x0 - 10, y0 - 8, w + 20, h + 24, 24,
+                      0x22000000);
+    chrome_round_rect(desk, rw, x0 - 4, y0 - 3, w + 8, h + 12, 20,
+                      0x38000000);
+    chrome_round_rect(desk, rw, x0 - 1, y0 - 1, w + 2, h + 2, 19,
+                      0x22000000);
+    chrome_round_rect(desk, rw, x0, y0, w, h, 18, 0xFFF6F7F9);
+
+    int ix = cx - 32, iy = y0 + 28;
+
+    chrome_round_rect(desk, rw, ix - 2, iy - 2, 68, 68, 12, 0x22000000);
+    draw_logo_at(desk, rw, ix, iy, 64);
+
+    const char *name = "HanOS";
+    int nw = chrome_text_width(name, 24);
+    int nx = cx - nw / 2;
+
+    chrome_text(desk, rw, nx, y0 + 100, 24, name, ink, 200);
+    chrome_text(desk, rw, nx + 1, y0 + 100, 24, name, ink, 200);
+    const char *sub = tr("Microkernel Operating System", "微内核操作系统");
+    int sw = chrome_text_width(sub, 13);
+
+    chrome_text(desk, rw, cx - sw / 2, y0 + 134, 13, sub, muted, 300);
+    char ver[96];
+
+    snprintf(ver, sizeof(ver), "%s %s", tr("Version", "版本"),
+             HANOS_VERSION);
+    int vw = chrome_text_width(ver, 12);
+
+    chrome_round_rect(desk, rw, cx - vw / 2 - 12, y0 + 154, vw + 24, 22, 11,
+                      0x12000000);
+    chrome_text(desk, rw, cx - vw / 2, y0 + 159, 12, ver, 0xFF3A3A3C, 300);
+
+    int card_x = x0 + 30, card_y = y0 + 188, card_w = w - 60, card_h = 108;
+
+    chrome_round_rect(desk, rw, card_x, card_y, card_w, card_h, 12,
+                      0x0B000000);
+    const char *labels[4] = {
+        tr("Version", "版本"), tr("Kernel", "内核"),
+        tr("Graphics", "图形"), tr("Architecture", "架构")
+    };
+    const char *values[4] = {
+        HANOS_VERSION, tr("HanOS Microkernel", "HanOS 微内核"),
+        tr("Wayland compositor", "Wayland 合成器"), "x86_64"
+    };
+
+    for (int i = 0; i < 4; i++) {
+        int ry = card_y + 4 + i * 25;
+
+        if (i > 0)
+            chrome_fill_alpha(desk, rw, card_x + 14, ry, card_w - 28, 1,
+                              0x1A000000);
+        chrome_text(desk, rw, card_x + 14, ry + 6, 12, labels[i], muted, 140);
+        int valw = chrome_text_width(values[i], 12);
+
+        chrome_text(desk, rw, card_x + card_w - 14 - valw, ry + 6, 12,
+                    values[i], ink, 220);
+    }
+    const char *copy = "© HanOS Project";
+    int cw = chrome_text_width(copy, 11);
+
+    chrome_text(desk, rw, cx - cw / 2, y0 + 314, 11, copy, 0xFF8A8F98, 200);
+    const char *hint = tr("Click anywhere to close", "点击任意处关闭");
+    int hw = chrome_text_width(hint, 11);
+
+    chrome_text(desk, rw, cx - hw / 2, y0 + 332, 11, hint, 0xFF9A9FA8, 220);
 }
 
 static void login_submit(void)
@@ -5353,6 +5542,7 @@ static void login_submit(void)
             return;
         }
         g_logged_in = true;
+        session_restore_key_route();
         gpu_backdrop_set(true);
         g_login_hover = false;
         g_login_down = false;
@@ -5396,6 +5586,7 @@ static void login_submit(void)
     }
     if (pw_verify(hash, g_login_field)) {
         g_logged_in = true;
+        session_restore_key_route();
         gpu_backdrop_set(true);
         g_login_hover = false;
         g_login_down = false;

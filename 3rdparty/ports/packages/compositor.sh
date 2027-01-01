@@ -6,6 +6,7 @@ set -e
 SRC="$ROOT/userspace/compositor"
 "$PORTS/cc-dynamic" -I"$ROOT/userspace/include" -I"$ROOT/include" \
     -I"$STAGE/include" -I"$STAGE/include/freetype2" -L"$STAGE/lib" \
+    -DHANOS_VERSION=\"$(sh "$ROOT/scripts/version.sh")\" \
     "$SRC/compositor.c" "$SRC/xdg-shell-protocol.c" \
     "$SRC/xdg-decoration-protocol.c" "$SRC/viewporter-protocol.c" \
     "$SRC/hanos-appmenu-protocol.c" \
