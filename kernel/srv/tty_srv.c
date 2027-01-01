@@ -126,7 +126,8 @@ bool tty_server_deliver_gui(uint32_t key, uint32_t pressed, uint32_t super)
     return ipc_send(tty_ep, &m) == 0;
 }
 
-void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons)
+void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons,
+                                int32_t wheel)
 {
     if (!tty_active || tty_ep == NULL)
         return;
@@ -138,6 +139,7 @@ void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons)
     m.words[0] = (uint64_t) (int64_t) dx;
     m.words[1] = (uint64_t) (int64_t) dy;
     m.words[2] = buttons;
+    m.words[3] = (uint64_t) (int64_t) wheel;
     ipc_send(tty_ep, &m);
 }
 

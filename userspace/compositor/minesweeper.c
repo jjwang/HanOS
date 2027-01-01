@@ -18,11 +18,14 @@
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "hanos-appmenu-client-protocol.h"
-#include "../servers/gpu_rain_font.h"
+#include "evdev_ascii.h"
+#include <ft2build.h>
+#include FT_FREETYPE_H
 
 #define INIT_W 360
 #define INIT_H 400
 #define HEADER_H 46
+#define GPU_FONT_H 14
 static int win_w = INIT_W, win_h = INIT_H;
 #define MAXB 16
 
@@ -56,6 +59,285 @@ static void new_button_rect(int *bx, int *by, int *bw, int *bh);
 static void dialog_rect(int *dx, int *dy, int *dw, int *dh);
 static void dialog_button_rect(int which, int *bx, int *by, int *bw, int *bh);
 static uint32_t rng = 0x12345678;
+static bool g_zh;
+static void slog(const char *s);
+static const char *tr(const char *en, const char *zh) { return g_zh ? zh : en; }
+
+static FT_Library g_ft;
+static FT_Face g_face;
+static FT_Face g_cjk;
+
+struct mglyph {
+    bool used;
+    FT_Face face;
+    uint32_t cp;
+    int px;
+    int w, h, pitch, left, top, adv;
+    uint8_t *bm;
+};
+
+#define MGLYPH_N 512
+static struct mglyph g_glyphs[MGLYPH_N];
+static int g_glyph_next;
+
+static void font_init(void)
+{
+    if (FT_Init_FreeType(&g_ft) != 0)
+        return;
+    if (FT_New_Face(g_ft, "/usr/share/fonts/Inter.ttf", 0, &g_face) != 0
+        && FT_New_Face(g_ft, "/data/usr/share/fonts/Inter.ttf", 0,
+                       &g_face) != 0)
+        g_face = NULL;
+    if (FT_New_Face(g_ft, "/data/usr/share/fonts/NotoSansSC.ttf", 0,
+                    &g_cjk) != 0
+        && FT_New_Face(g_ft, "/usr/share/fonts/NotoSansSC.ttf", 0,
+                       &g_cjk) != 0)
+        g_cjk = NULL;
+}
+
+static uint32_t utf8_next(const char **ps)
+{
+    const uint8_t *p = (const uint8_t *) *ps;
+    uint32_t c = *p++;
+
+    if (c >= 0x80) {
+        if ((c & 0xE0) == 0xC0)
+            c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
+        else if ((c & 0xF0) == 0xE0) {
+            c = ((c & 0x0F) << 12) | ((*p++ & 0x3F) << 6);
+            c |= *p++ & 0x3F;
+        } else if ((c & 0xF8) == 0xF0) {
+            c = ((c & 0x07) << 18) | ((*p++ & 0x3F) << 12);
+            c |= (*p++ & 0x3F) << 6;
+            c |= *p++ & 0x3F;
+        } else {
+            c = 0xFFFD;
+        }
+    }
+    *ps = (const char *) p;
+    return c;
+}
+
+static FT_Face face_for(uint32_t cp)
+{
+    if ((cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0x3000 && cp <= 0x30FF)
+        || (cp >= 0xFF00 && cp <= 0xFFEF))
+        return g_cjk != NULL ? g_cjk : g_face;
+    return g_face != NULL ? g_face : g_cjk;
+}
+
+static struct mglyph *glyph_get(uint32_t cp, int px)
+{
+    for (int i = 0; i < MGLYPH_N; i++)
+        if (g_glyphs[i].used && g_glyphs[i].cp == cp
+            && g_glyphs[i].px == px)
+            return &g_glyphs[i];
+    FT_Face f = face_for(cp);
+
+    if (f == NULL)
+        return NULL;
+    if (FT_Set_Pixel_Sizes(f, 0, (FT_UInt) px) != 0)
+        return NULL;
+    if (FT_Load_Char(f, cp, FT_LOAD_RENDER) != 0)
+        return NULL;
+    FT_GlyphSlot g = f->glyph;
+    FT_Bitmap *bm = &g->bitmap;
+    struct mglyph *e = &g_glyphs[g_glyph_next];
+
+    g_glyph_next = (g_glyph_next + 1) % MGLYPH_N;
+    if (e->used && e->bm != NULL)
+        free(e->bm);
+    e->used = true;
+    e->face = f;
+    e->cp = cp;
+    e->px = px;
+    e->w = (int) bm->width;
+    e->h = (int) bm->rows;
+    e->pitch = (int) bm->pitch;
+    e->left = g->bitmap_left;
+    e->top = g->bitmap_top;
+    e->adv = g->advance.x >> 6;
+    e->bm = NULL;
+    if (bm->pixel_mode == FT_PIXEL_MODE_GRAY && e->w > 0 && e->h > 0
+        && e->pitch > 0 && bm->buffer != NULL) {
+        size_t sz = (size_t) e->pitch * (size_t) e->h;
+
+        e->bm = malloc(sz);
+        if (e->bm != NULL)
+            memcpy(e->bm, bm->buffer, sz);
+    }
+    return e;
+}
+
+static void put_px_blend(int x, int y, uint32_t fg, uint32_t cov)
+{
+    if (x < 0 || x >= win_w || y < 0 || y >= win_h || cov == 0)
+        return;
+    uint32_t bg = px[y * win_w + x];
+    uint32_t r = (((fg >> 16) & 0xff) * cov
+                  + ((bg >> 16) & 0xff) * (255 - cov)) / 255;
+    uint32_t g = (((fg >> 8) & 0xff) * cov
+                  + ((bg >> 8) & 0xff) * (255 - cov)) / 255;
+    uint32_t b = ((fg & 0xff) * cov + (bg & 0xff) * (255 - cov)) / 255;
+
+    px[y * win_w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+#define MAX_SCORES 10
+#define PLAYER_NAME_MAX 15
+
+typedef struct {
+    char name[PLAYER_NAME_MAX + 2];
+    long score;
+    long time_ms;
+} score_entry_t;
+
+static score_entry_t scores[3][MAX_SCORES];
+static int score_count[3];
+static bool timing;
+static uint64_t start_ns;
+static long elapsed_ms;
+static long last_score;
+static long last_time_ms;
+static bool name_entry;
+static bool scores_open;
+static char name_buf[PLAYER_NAME_MAX + 1];
+static int name_len;
+static struct wl_keyboard *kbd;
+static uint32_t kb_mods;
+static uint64_t mono_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void leaderboard_path(char *buf, size_t n)
+{
+    const char *xdg = getenv("XDG_STATE_HOME");
+
+    if (xdg == NULL || xdg[0] == '\0')
+        xdg = "/data/root/.local/state";
+    snprintf(buf, n, "%s/minesweeper/leaderboard", xdg);
+}
+
+static bool lb_better(long score, long time_ms, const score_entry_t * e)
+{
+    return score > e->score || (score == e->score && time_ms < e->time_ms);
+}
+
+static bool lb_insert(int lv, const char *name, long score, long time_ms)
+{
+    if (lv < 0 || lv >= 3)
+        return false;
+    int pos = score_count[lv];
+
+    for (int i = 0; i < score_count[lv]; i++) {
+        if (lb_better(score, time_ms, &scores[lv][i])) {
+            pos = i;
+            break;
+        }
+    }
+    if (pos >= MAX_SCORES)
+        return false;
+    if (score_count[lv] < MAX_SCORES)
+        score_count[lv]++;
+    for (int i = score_count[lv] - 1; i > pos; i--)
+        scores[lv][i] = scores[lv][i - 1];
+    snprintf(scores[lv][pos].name, sizeof(scores[lv][pos].name), "%s",
+             name);
+    scores[lv][pos].score = score;
+    scores[lv][pos].time_ms = time_ms;
+    return true;
+}
+
+static bool lb_qualifies(int lv, long score, long time_ms)
+{
+    if (lv < 0 || lv >= 3)
+        return false;
+    if (score_count[lv] < MAX_SCORES)
+        return true;
+    return lb_better(score, time_ms, &scores[lv][MAX_SCORES - 1]);
+}
+
+static void leaderboard_load(void)
+{
+    char path[256];
+
+    leaderboard_path(path, sizeof(path));
+    FILE *f = fopen(path, "r");
+
+    if (f == NULL)
+        return;
+    char line[128];
+
+    while (fgets(line, sizeof(line), f) != NULL) {
+        int mode;
+        long score, time_ms;
+        char nm[64];
+
+        if (sscanf(line, "%d %ld %ld %63[^\n]", &mode, &score, &time_ms,
+                   nm) == 4 && mode >= 0 && mode < 3 && score > 0) {
+            size_t n = strlen(nm);
+
+            while (n > 0 && (nm[n - 1] == '\r' || nm[n - 1] == '\n'))
+                nm[--n] = '\0';
+            if (n > PLAYER_NAME_MAX)
+                nm[PLAYER_NAME_MAX] = '\0';
+            lb_insert(mode, nm, score, time_ms);
+        }
+    }
+    fclose(f);
+}
+
+static void leaderboard_save(void)
+{
+    char path[256];
+
+    leaderboard_path(path, sizeof(path));
+    FILE *f = fopen(path, "w");
+
+    if (f == NULL) {
+        slog("minesweeper: leaderboard save FAIL\n");
+        return;
+    }
+    for (int lv = 0; lv < 3; lv++)
+        for (int i = 0; i < score_count[lv]; i++)
+            fprintf(f, "%d %ld %ld %s\n", lv, scores[lv][i].score,
+                    scores[lv][i].time_ms, scores[lv][i].name);
+    if (fclose(f) != 0)
+        slog("minesweeper: leaderboard close FAIL\n");
+}
+
+static long level_base(int lv)
+{
+    return lv == 2 ? 6000 : (lv == 1 ? 3000 : 1000);
+}
+
+static long level_penalty(int lv)
+{
+    return lv == 2 ? 20 : (lv == 1 ? 10 : 5);
+}
+
+static long calc_score(int lv, long time_ms)
+{
+    long s = level_base(lv) - (time_ms / 1000) * level_penalty(lv);
+
+    return s < 1 ? 1 : s;
+}
+
+static void name_commit(void)
+{
+    if (name_len == 0)
+        snprintf(name_buf, sizeof(name_buf), "Player");
+    if (lb_qualifies(level, last_score, last_time_ms)) {
+        lb_insert(level, name_buf, last_score, last_time_ms);
+        leaderboard_save();
+    }
+    name_entry = false;
+    dirty = 1;
+}
 
 static void slog(const char *s)
 {
@@ -104,6 +386,12 @@ static void new_game(int lv)
         nmines = 10;
     }
     result_dialog = false;
+    name_entry = false;
+    scores_open = false;
+    timing = false;
+    elapsed_ms = 0;
+    last_score = 0;
+    last_time_ms = 0;
     memset(mine, 0, sizeof(mine));
     memset(open_cell, 0, sizeof(open_cell));
     memset(flag, 0, sizeof(flag));
@@ -171,11 +459,18 @@ static void reveal(int sr, int sc)
         return;
     if (open_cell[sr][sc] || flag[sr][sc])
         return;
-    if (!placed)
+    if (!placed) {
+        start_ns = mono_ns();
+        timing = true;
         place_mines(sr, sc);
+    }
     if (mine[sr][sc]) {
         over = true;
         won = false;
+        if (timing) {
+            elapsed_ms = (long) ((mono_ns() - start_ns) / 1000000ull);
+            timing = false;
+        }
         open_cell[sr][sc] = 1;
         lost_r = sr;
         lost_c = sc;
@@ -218,6 +513,17 @@ static void reveal(int sr, int sc)
     if (opened >= rows * cols - nmines) {
         over = true;
         won = true;
+        if (timing) {
+            elapsed_ms = (long) ((mono_ns() - start_ns) / 1000000ull);
+            timing = false;
+        }
+        last_time_ms = elapsed_ms;
+        last_score = calc_score(level, last_time_ms);
+        if (lb_qualifies(level, last_score, last_time_ms)) {
+            name_entry = true;
+            name_len = 0;
+            name_buf[0] = '\0';
+        }
         slog("minesweeper: won\n");
         result_dialog = true;
     }
@@ -263,8 +569,10 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
 static void top_close(void *d, struct xdg_toplevel *t)
 {
     (void) d; (void) t;
-    if (result_dialog) {
+    if (result_dialog || name_entry || scores_open) {
         result_dialog = false;
+        name_entry = false;
+        scores_open = false;
         dirty = 1;
         return;
     }
@@ -321,11 +629,33 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t s, uint32_t t,
     (void) d; (void) p; (void) s; (void) t;
     if (state != WL_POINTER_BUTTON_STATE_PRESSED)
         return;
+    if (scores_open) {
+        if (button == 0x110) {
+            scores_open = false;
+            dirty = 1;
+        }
+        return;
+    }
     if (result_dialog) {
         if (button != 0x110)
             return;
         int bx, by, bw, bh;
 
+        if (name_entry) {
+            dialog_button_rect(0, &bx, &by, &bw, &bh);
+            if (ptr_x >= bx && ptr_x < bx + bw && ptr_y >= by
+                && ptr_y < by + bh) {
+                name_commit();
+                return;
+            }
+            dialog_button_rect(1, &bx, &by, &bw, &bh);
+            if (ptr_x >= bx && ptr_x < bx + bw && ptr_y >= by
+                && ptr_y < by + bh) {
+                name_entry = false;
+                dirty = 1;
+            }
+            return;
+        }
         dialog_button_rect(0, &bx, &by, &bw, &bh);
         if (ptr_x >= bx && ptr_x < bx + bw && ptr_y >= by
             && ptr_y < by + bh) {
@@ -408,12 +738,89 @@ static const struct wl_pointer_listener pl = {
     ptr_axis_rel_dir
 };
 
+static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
+                      uint32_t size)
+{
+    (void) d; (void) k; (void) fmt; (void) size;
+    if (fd >= 0 && (dpy == NULL || fd != wl_display_get_fd(dpy)))
+        close(fd);
+}
+
+static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s,
+                     struct wl_surface *sf, struct wl_array *keys)
+{
+    (void) d; (void) k; (void) s; (void) sf; (void) keys;
+}
+
+static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s,
+                     struct wl_surface *sf)
+{
+    (void) d; (void) k; (void) s; (void) sf;
+}
+
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t,
+                   uint32_t key, uint32_t state)
+{
+    (void) d; (void) k; (void) s; (void) t;
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
+        return;
+    int shift = (kb_mods & 1) != 0;
+    int ch = evdev_key_ascii(key, shift, 0);
+
+    if (name_entry) {
+        if (ch == '\n' || ch == '\r') {
+            name_commit();
+            return;
+        }
+        if (ch == '\b' || ch == 127) {
+            if (name_len > 0) {
+                name_buf[--name_len] = '\0';
+                dirty = 1;
+            }
+            return;
+        }
+        if (ch == 27) {
+            name_entry = false;
+            dirty = 1;
+            return;
+        }
+        if (ch >= 32 && ch < 127 && name_len < PLAYER_NAME_MAX) {
+            name_buf[name_len++] = (char) ch;
+            name_buf[name_len] = '\0';
+            dirty = 1;
+        }
+    } else if (scores_open && (ch == 27 || ch == '\n' || ch == '\r')) {
+        scores_open = false;
+        dirty = 1;
+    }
+}
+
+static void kb_mod(void *d, struct wl_keyboard *k, uint32_t s, uint32_t a,
+                   uint32_t b, uint32_t c, uint32_t g)
+{
+    (void) d; (void) k; (void) s; (void) b; (void) c; (void) g;
+    kb_mods = a;
+}
+
+static void kb_rep(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay)
+{
+    (void) d; (void) k; (void) rate; (void) delay;
+}
+
+static const struct wl_keyboard_listener kbl = {
+    kb_keymap, kb_enter, kb_leave, kb_key, kb_mod, kb_rep
+};
+
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 {
     (void) d;
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && ptr == NULL) {
         ptr = wl_seat_get_pointer(s);
         wl_pointer_add_listener(ptr, &pl, NULL);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && kbd == NULL) {
+        kbd = wl_seat_get_keyboard(s);
+        wl_keyboard_add_listener(kbd, &kbl, NULL);
     }
 }
 
@@ -429,7 +836,12 @@ static void menu_activated(void *d, struct hanos_menu_v1 *m, uint32_t id)
     (void) d; (void) m;
     if (id == 10)
         new_game(level);
-    else if (id == 11)
+    else if (id == 20) {
+        if (!name_entry) {
+            scores_open = true;
+            dirty = 1;
+        }
+    } else if (id == 11)
         new_game(0);
     else if (id == 12)
         new_game(1);
@@ -478,54 +890,58 @@ static void fill_rect(int x, int y, int w, int h, uint32_t c)
             put_px(x + i, y + j, c);
 }
 
-static void draw_char(int x, int y, char ch, uint32_t fg)
+static int text_width(const char *s, int scale)
 {
-    uint8_t c = (uint8_t) ch;
+    int w = 0;
+    int px = 13 * scale;
 
-    if (c < 0x20 || c > 0x7e)
-        c = '?';
-    const unsigned char *g = gpu_font_ascii[c - 0x20];
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        struct mglyph *e = glyph_get(cp, px);
 
-    for (int row = 0; row < GPU_FONT_H; row++)
-        for (int col = 0; col < GPU_FONT_W; col++)
-            if (g[row] & (0x80 >> col))
-                put_px(x + col, y + row, fg);
-}
-
-static void draw_char_scaled(int x, int y, char ch, uint32_t fg, int scale)
-{
-    uint8_t c = (uint8_t) ch;
-
-    if (c < 0x20 || c > 0x7e)
-        c = '?';
-    const unsigned char *g = gpu_font_ascii[c - 0x20];
-
-    for (int row = 0; row < GPU_FONT_H; row++)
-        for (int col = 0; col < GPU_FONT_W; col++)
-            if (g[row] & (0x80 >> col))
-                for (int sy = 0; sy < scale; sy++)
-                    for (int sx = 0; sx < scale; sx++)
-                        put_px(x + col * scale + sx, y + row * scale + sy,
-                               fg);
-}
-
-static void draw_text(int x, int y, const char *s, uint32_t fg)
-{
-    for (int i = 0; s[i]; i++)
-        draw_char(x + i * 8, y, s[i], fg);
+        w += (e != NULL && e->adv > 0) ? e->adv : 8 * scale;
+    }
+    return w;
 }
 
 static void draw_text_scaled(int x, int y, const char *s, uint32_t fg,
                              int scale)
 {
-    for (int i = 0; s[i]; i++)
-        draw_char_scaled(x + i * 8 * scale, y, s[i], fg, scale);
+    int px = 13 * scale;
+    int pen = x;
+
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        struct mglyph *e = glyph_get(cp, px);
+
+        if (e == NULL) {
+            pen += 8 * scale;
+            continue;
+        }
+        if (e->bm != NULL) {
+            int gx = pen + e->left;
+            int gy = y + (14 * scale - 3 * scale) - e->top;
+
+            for (int ty = 0; ty < e->h; ty++)
+                for (int tx = 0; tx < e->w; tx++) {
+                    uint32_t cov = e->bm[ty * e->pitch + tx];
+
+                    put_px_blend(gx + tx, gy + ty, fg, cov);
+                }
+        }
+        pen += e->adv > 0 ? e->adv : 8 * scale;
+    }
+}
+
+static void draw_text(int x, int y, const char *s, uint32_t fg)
+{
+    draw_text_scaled(x, y, s, fg, 1);
 }
 
 static void draw_text_centered(int x, int w, int y, const char *s,
                                uint32_t fg, int scale)
 {
-    int tw = (int) strlen(s) * 8 * scale;
+    int tw = text_width(s, scale);
 
     draw_text_scaled(x + (w - tw) / 2, y, s, fg, scale);
 }
@@ -626,10 +1042,14 @@ static void dialog_rect(int *dx, int *dy, int *dw, int *dh)
 {
     int w = win_w - 40, h = 150;
 
-    if (w > 320)
-        w = 320;
-    if (w < 200)
-        w = 200;
+    if (name_entry)
+        h = 190;
+    else if (scores_open)
+        h = 280;
+    if (w > 360)
+        w = 360;
+    if (w < 220)
+        w = 220;
     if (h > win_h - 40)
         h = win_h - 40;
     if (h < 120)
@@ -639,6 +1059,10 @@ static void dialog_rect(int *dx, int *dy, int *dw, int *dh)
     *dw = w;
     *dh = h;
 }
+
+static void draw_result_dialog(void);
+static void draw_name_dialog(void);
+static void draw_scores_dialog(void);
 
 static void dialog_button_rect(int which, int *bx, int *by, int *bw, int *bh)
 {
@@ -664,18 +1088,16 @@ static void paint(void)
     int hs = ui_scale();
     int hy = (HEADER_H - GPU_FONT_H * hs) / 2;
 
-    snprintf(buf, sizeof(buf), "Mines %d", nmines - flags);
+    snprintf(buf, sizeof(buf), g_zh ? "雷 %d" : "Mines %d", nmines - flags);
     draw_text_scaled(12, hy, buf, 0xFFE8ECF2, hs);
     if (won) {
-        const char *msg = "Won";
-        int tw = (int) strlen(msg) * 8 * hs;
-
-        draw_text_scaled((win_w - tw) / 2, hy, msg, 0xFF6FCF7F, hs);
+        draw_text_centered(0, win_w, hy, tr("Won", "胜利"), 0xFF6FCF7F, hs);
     } else if (over) {
-        const char *msg = "Lost";
-        int tw = (int) strlen(msg) * 8 * hs;
-
-        draw_text_scaled((win_w - tw) / 2, hy, msg, 0xFFE5484D, hs);
+        draw_text_centered(0, win_w, hy, tr("Lost", "失败"), 0xFFE5484D, hs);
+    } else {
+        snprintf(buf, sizeof(buf), g_zh ? "时间 %ld.%lds" : "Time %ld.%lds", elapsed_ms / 1000,
+                 (elapsed_ms % 1000) / 100);
+        draw_text_centered(0, win_w, hy, buf, 0xFFB8C0CC, hs);
     }
     int bx, by, bw, bh;
 
@@ -683,7 +1105,7 @@ static void paint(void)
     fill_rect(bx, by, bw, bh, over ? 0xFF0A84FF : 0xFF3A4150);
     fill_rect(bx + 1, by + 1, bw - 2, bh - 2,
               over ? 0xFF2F9BFF : 0xFF484F60);
-    draw_text_scaled(bx + 9, by + 4, "New", 0xFFFFFFFF, hs);
+    draw_text_centered(bx, bw, by + 4, tr("New", "新"), 0xFFFFFFFF, hs);
     for (int r = 0; r < rows; r++)
         for (int c = 0; c < cols; c++) {
             int x = board_x + c * cell, y = board_y + r * cell;
@@ -727,27 +1149,186 @@ static void paint(void)
                 draw_text_scaled(gx, gy, nb, col, ns);
             }
         }
-    if (result_dialog) {
-        int dx, dy, dw, dh, bx, by, bw, bh;
-        const char *title = won ? "You Won!" : "Game Over";
-
-        dialog_rect(&dx, &dy, &dw, &dh);
-        fill_rect(dx - 6, dy - 6, dw + 12, dh + 12, 0xFF0E1117);
-        fill_rect(dx, dy, dw, dh, 0xFF2C323F);
-        fill_rect(dx, dy, dw, 1, 0xFF4A5262);
-        draw_text_centered(dx, dw, dy + 20, title,
-                           won ? 0xFF6FCF7F : 0xFFE5484D, 1);
-        draw_text_centered(dx, dw, dy + 48, "Minesweeper",
-                           0xFFB8C0CC, 1);
-        dialog_button_rect(0, &bx, &by, &bw, &bh);
-        fill_rect(bx, by, bw, bh, 0xFF0A84FF);
-        fill_rect(bx + 1, by + 1, bw - 2, bh - 2, 0xFF2F9BFF);
-        draw_text_centered(bx, bw, by + 9, "New Game", 0xFFFFFFFF, 1);
-        dialog_button_rect(1, &bx, &by, &bw, &bh);
-        fill_rect(bx, by, bw, bh, 0xFF4A5262);
-        fill_rect(bx + 1, by + 1, bw - 2, bh - 2, 0xFF5A6475);
-        draw_text_centered(bx, bw, by + 9, "Close", 0xFFFFFFFF, 1);
+    if (scores_open)
+        draw_scores_dialog();
+    else if (result_dialog) {
+        if (name_entry)
+            draw_name_dialog();
+        else
+            draw_result_dialog();
     }
+}
+
+static float ms_sqrt(float v)
+{
+    if (v <= 0.0f)
+        return 0.0f;
+    float g = v * 0.5f + 0.5f;
+
+    for (int i = 0; i < 10; i++)
+        g = 0.5f * (g + v / g);
+    return g;
+}
+
+static void blend_px(int x, int y, uint32_t rgb, uint32_t alpha)
+{
+    if (x < 0 || x >= win_w || y < 0 || y >= win_h || alpha == 0)
+        return;
+    if (alpha > 255)
+        alpha = 255;
+    uint32_t d = px[y * win_w + x];
+    uint32_t ia = 255 - alpha;
+    uint32_t r = (((rgb >> 16) & 0xff) * alpha
+                  + ((d >> 16) & 0xff) * ia) / 255;
+    uint32_t g = (((rgb >> 8) & 0xff) * alpha
+                  + ((d >> 8) & 0xff) * ia) / 255;
+    uint32_t b = ((rgb & 0xff) * alpha + (d & 0xff) * ia) / 255;
+
+    px[y * win_w + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+static void fill_round_rect(int x, int y, int w, int h, int r, uint32_t rgb,
+                            uint32_t alpha)
+{
+    float rf = (float) r;
+
+    if (w <= 0 || h <= 0)
+        return;
+    for (int j = y; j < y + h; j++)
+        for (int i = x; i < x + w; i++) {
+            float cx = i + 0.5f, cy = j + 0.5f;
+            float qx = 0.0f, qy = 0.0f;
+
+            if (cx < x + rf)
+                qx = x + rf - cx;
+            else if (cx > x + w - rf)
+                qx = cx - (x + w - rf);
+            if (cy < y + rf)
+                qy = y + rf - cy;
+            else if (cy > y + h - rf)
+                qy = cy - (y + h - rf);
+            float dist = ms_sqrt(qx * qx + qy * qy);
+            float cov = rf + 0.5f - dist;
+
+            if (cov <= 0.0f)
+                continue;
+            if (cov > 1.0f)
+                cov = 1.0f;
+            blend_px(i, j, rgb, (uint32_t) (cov * (float) alpha + 0.5f));
+        }
+}
+
+static void draw_dialog_panel(int dx, int dy, int dw, int dh)
+{
+    fill_round_rect(dx - 12, dy - 9, dw + 24, dh + 27, 24, 0x000000, 28);
+    fill_round_rect(dx - 7, dy - 5, dw + 14, dh + 17, 20, 0x000000, 44);
+    fill_round_rect(dx - 3, dy - 2, dw + 6, dh + 9, 17, 0x000000, 64);
+    fill_round_rect(dx - 1, dy - 1, dw + 2, dh + 2, 15, 0x454C59, 255);
+    fill_round_rect(dx, dy, dw, dh, 14, 0x2C323F, 255);
+    fill_round_rect(dx + 1, dy + 1, dw - 2, 18, 12, 0x353C4A, 140);
+}
+
+static void draw_dialog_button(int bx, int by, int bw, int bh,
+                               const char *label, bool primary)
+{
+    fill_round_rect(bx, by, bw, bh, 8,
+                    primary ? 0x0A84FF : 0x454D5C, 255);
+    fill_round_rect(bx + 1, by + 1, bw - 2, bh - 2, 7,
+                    primary ? 0x2F9BFF : 0x5A6475, 255);
+    draw_text_centered(bx, bw, by + 9, label, 0xFFFFFFFF, 1);
+}
+
+static void draw_result_dialog(void)
+{
+    int dx, dy, dw, dh, bx, by, bw, bh;
+    const char *title = won ? tr("You Won!", "你赢了！") : tr("Game Over", "游戏结束");
+
+    dialog_rect(&dx, &dy, &dw, &dh);
+    draw_dialog_panel(dx, dy, dw, dh);
+    draw_text_centered(dx, dw, dy + 20, title,
+                       won ? 0xFF6FCF7F : 0xFFE5484D, 1);
+    char info[64];
+
+    if (won) {
+        snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03lds" : "Score %ld  Time %ld.%03lds",
+                 last_score, last_time_ms / 1000, last_time_ms % 1000);
+    } else {
+        snprintf(info, sizeof(info), g_zh ? "时间 %ld.%03lds" : "Time %ld.%03lds", elapsed_ms / 1000,
+                 elapsed_ms % 1000);
+    }
+    draw_text_centered(dx, dw, dy + 48, info, 0xFFB8C0CC, 1);
+    dialog_button_rect(0, &bx, &by, &bw, &bh);
+    draw_dialog_button(bx, by, bw, bh, tr("New Game", "新游戏"), true);
+    dialog_button_rect(1, &bx, &by, &bw, &bh);
+    draw_dialog_button(bx, by, bw, bh, tr("Close", "关闭"), false);
+}
+
+static void draw_name_dialog(void)
+{
+    int dx, dy, dw, dh, bx, by, bw, bh;
+
+    dialog_rect(&dx, &dy, &dw, &dh);
+    draw_dialog_panel(dx, dy, dw, dh);
+    draw_text_centered(dx, dw, dy + 18, tr("New High Score!", "新纪录！"),
+                       0xFF6FCF7F, 1);
+    char info[64];
+
+    snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03lds" : "Score %ld  Time %ld.%03lds", last_score,
+             last_time_ms / 1000, last_time_ms % 1000);
+    draw_text_centered(dx, dw, dy + 42, info, 0xFFB8C0CC, 1);
+    int ix = dx + 20, iy = dy + 66, iw = dw - 40, ih = 28;
+
+    fill_round_rect(ix - 1, iy - 1, iw + 2, ih + 2, 8, 0x4A5262, 255);
+    fill_round_rect(ix, iy, iw, ih, 7, 0x1E222B, 255);
+    int tx = ix + 6;
+
+    if (name_len > 0) {
+        draw_text(tx, iy + 8, name_buf, 0xFFFFFFFF);
+        tx += name_len * 8;
+    } else {
+        draw_text(tx + 6, iy + 8, tr("Enter name", "输入名字"), 0xFF8A93A3);
+    }
+    fill_rect(tx, iy + 6, 2, ih - 12, 0xFFFFFFFF);
+    dialog_button_rect(0, &bx, &by, &bw, &bh);
+    draw_dialog_button(bx, by, bw, bh, tr("Save", "保存"), true);
+    dialog_button_rect(1, &bx, &by, &bw, &bh);
+    draw_dialog_button(bx, by, bw, bh, tr("Skip", "跳过"), false);
+}
+
+static const char *mode_names(int lv)
+{
+    if (g_zh)
+        return lv == 2 ? "高级" : (lv == 1 ? "中级" : "初级");
+    return lv == 2 ? "Expert" : (lv == 1 ? "Intermediate" : "Beginner");
+}
+
+static void draw_scores_dialog(void)
+{
+    int dx, dy, dw, dh;
+    char title[48], line[64];
+
+    dialog_rect(&dx, &dy, &dw, &dh);
+    draw_dialog_panel(dx, dy, dw, dh);
+    snprintf(title, sizeof(title), g_zh ? "%s 排行榜" : "%s High Scores", mode_names(level));
+    draw_text_centered(dx, dw, dy + 14, title, 0xFFE8ECF2, 1);
+    draw_text(dx + 16, dy + 40, tr("#  Name         Score   Time", "#  名字        得分   时间"),
+              0xFF9AA4B2);
+    fill_round_rect(dx + 16, dy + 53, dw - 32, 1, 0, 0x4A5262, 160);
+    for (int i = 0; i < score_count[level]; i++) {
+        score_entry_t *e = &scores[level][i];
+        int y = dy + 56 + i * 16;
+
+        snprintf(line, sizeof(line), "%2d %-10s %5ld %4ld.%03ld",
+                 i + 1, e->name, e->score, e->time_ms / 1000,
+                 e->time_ms % 1000);
+        draw_text(dx + 12, y, line,
+                  i == 0 ? 0xFFE8D47A : 0xFFD8DEE8);
+    }
+    if (score_count[level] == 0)
+        draw_text_centered(dx, dw, dy + 80, tr("No scores yet", "暂无记录"),
+                           0xFF9AA4B2, 1);
+    draw_text_centered(dx, dw, dy + dh - 22, tr("Click to close", "点击关闭"),
+                       0xFF9AA4B2, 1);
 }
 
 static int old_size_cache;
@@ -825,6 +1406,12 @@ static void commit_frame(void)
 
 int main(void)
 {
+    const char *lang = getenv("HANOS_LANG");
+
+    if (lang == NULL)
+        lang = getenv("LANG");
+    g_zh = lang != NULL && strncmp(lang, "zh", 2) == 0;
+    font_init();
     setenv("XDG_RUNTIME_DIR", "/tmp", 1);
     for (int i = 0; i < 600 && dpy == NULL; i++) {
         dpy = wl_display_connect("/tmp/wl0");
@@ -853,20 +1440,21 @@ int main(void)
     xdg_surface_add_listener(xdg_surf, &xs_listener, NULL);
     xdg_top = xdg_surface_get_toplevel(xdg_surf);
     xdg_toplevel_add_listener(xdg_top, &top_listener, NULL);
-    xdg_toplevel_set_title(xdg_top, "Minesweeper");
+    xdg_toplevel_set_title(xdg_top, tr("Minesweeper", "扫雷"));
     xdg_toplevel_set_app_id(xdg_top, "minesweeper");
     if (appmenu != NULL) {
         struct hanos_menu_v1 *menu = hanos_appmenu_v1_get_menu(appmenu, surf);
 
         hanos_menu_v1_add_listener(menu, &menu_listener, NULL);
-        hanos_menu_v1_set_title(menu, "Minesweeper");
-        hanos_menu_v1_add_menu(menu, "Game");
-        hanos_menu_v1_add_item(menu, 10, "New Game");
-        hanos_menu_v1_add_item(menu, 30, "Quit");
-        hanos_menu_v1_add_menu(menu, "Level");
-        hanos_menu_v1_add_item(menu, 11, "Beginner");
-        hanos_menu_v1_add_item(menu, 12, "Intermediate");
-        hanos_menu_v1_add_item(menu, 13, "Expert");
+        hanos_menu_v1_set_title(menu, tr("Minesweeper", "扫雷"));
+        hanos_menu_v1_add_menu(menu, tr("Game", "游戏"));
+        hanos_menu_v1_add_item(menu, 10, tr("New Game", "新游戏"));
+        hanos_menu_v1_add_item(menu, 20, tr("High Scores", "排行榜"));
+        hanos_menu_v1_add_item(menu, 30, tr("Quit", "退出"));
+        hanos_menu_v1_add_menu(menu, tr("Level", "难度"));
+        hanos_menu_v1_add_item(menu, 11, tr("Beginner", "初级"));
+        hanos_menu_v1_add_item(menu, 12, tr("Intermediate", "中级"));
+        hanos_menu_v1_add_item(menu, 13, tr("Expert", "高级"));
         hanos_menu_v1_commit(menu);
     }
     wl_surface_commit(surf);
@@ -881,6 +1469,15 @@ int main(void)
         slog("minesweeper: configure FAIL\n");
         return 1;
     }
+    leaderboard_load();
+    if (pending_resize) {
+        pending_resize = 0;
+        if (pending_w >= 240 && pending_h >= 280) {
+            win_w = pending_w;
+            win_h = pending_h;
+            layout_board();
+        }
+    }
 
     if (make_buffer(win_w, win_h) != 0) {
         slog("minesweeper: buffer FAIL\n");
@@ -892,6 +1489,13 @@ int main(void)
     for (;;) {
         if (closed)
             break;
+        if (timing) {
+            long t = (long) ((mono_ns() - start_ns) / 1000000ull);
+
+            if (t / 100 != elapsed_ms / 100)
+                dirty = 1;
+            elapsed_ms = t;
+        }
         if (configured && pending_resize && !buf_busy) {
             pending_resize = 0;
             apply_resize(pending_w, pending_h);

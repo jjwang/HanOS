@@ -26,7 +26,8 @@ bool tty_server_deliver_key(uint8_t key);
 
 /* Relay a decoded pointer delta and button mask to the tty server, which
  * forwards it to the key subscriber (the compositor). */
-void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons);
+void tty_server_deliver_pointer(int32_t dx, int32_t dy, uint32_t buttons,
+                                int32_t wheel);
 
 /* Relay a GUI key event (Super modifier and chords) to the compositor, bypassing
  * the tty input queue. */

@@ -94,6 +94,10 @@ if [ -d "$ROOT/sysroot/root" ]; then
     mkdir -p "$ROOTFS/root"
     cp -a "$ROOT/sysroot/root/." "$ROOTFS/root/"
 fi
+mkdir -p "$ROOTFS/root/.config" "$ROOTFS/root/.cache" \
+    "$ROOTFS/root/.local/share" "$ROOTFS/root/.local/state/bash" \
+    "$ROOTFS/root/.local/state/minesweeper" \
+    "$ROOTFS/root/.local/state/compositor"
 mke2fs -t ext2 -q -F -O ^dir_index,^resize_inode \
     -E offset=$((EXT2_START * 512)) -d "$ROOTFS" "$IMG" ${EXT2_MB}M
 rm -rf "$ROOTFS"

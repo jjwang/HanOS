@@ -315,6 +315,7 @@ static void handle(sys_ipc_msg_t * m, sys_ipc_msg_t * rep)
             nm.words[0] = m->words[0];
             nm.words[1] = m->words[1];
             nm.words[2] = m->words[2];
+            nm.words[3] = m->words[3];
             sys_ipc_send(key_sub, &nm);
         }
         rep->words[0] = 0;

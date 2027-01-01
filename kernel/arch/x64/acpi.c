@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include <arch/x64/acpi.h>
+#include <arch/x64/cpu.h>
 #include <arch/x64/madt.h>
 #include <mm/mm.h>
 #include <lib/klog.h>
@@ -58,6 +59,123 @@ acpi_sdt_t *acpi_get_sdt(const char *sign)
 
     klogw("ACPI: SDT \"%s\" not found\n", sign);
     return NULL;
+}
+
+static uint32_t acpi_rd32(const uint8_t * p)
+{
+    uint32_t v;
+
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static int32_t aml_int(const uint8_t **p, const uint8_t *end)
+{
+    if (*p >= end)
+        return -1;
+    uint8_t op = *(*p)++;
+
+    if (op == 0x00)
+        return 0;
+    if (op == 0x01)
+        return 1;
+    if (op == 0x0A) {
+        if (*p >= end)
+            return -1;
+        return *(*p)++;
+    }
+    if (op == 0x0B) {
+        if (*p + 1 >= end)
+            return -1;
+        int v = (*p)[0] | ((*p)[1] << 8);
+
+        *p += 2;
+        return v;
+    }
+    if (op == 0x0C) {
+        if (*p + 3 >= end)
+            return -1;
+        uint32_t v;
+
+        memcpy(&v, *p, sizeof(v));
+        *p += 4;
+        return (int32_t) v;
+    }
+    return -1;
+}
+
+/* Read the SLP_TYP values from the DSDT \_S5 package when present. */
+static bool acpi_s5_types(acpi_sdt_t * fadt, uint8_t * typa, uint8_t * typb)
+{
+    uint32_t dsdt_phys = acpi_rd32((const uint8_t *) fadt + 40);
+
+    *typa = 0;
+    *typb = 0;
+    if (dsdt_phys == 0)
+        return false;
+    acpi_map(dsdt_phys, sizeof(acpi_sdt_hdr_t));
+    acpi_sdt_t *dsdt = (acpi_sdt_t *) PHYS_TO_VIRT(dsdt_phys);
+
+    if (dsdt->hdr.length < sizeof(acpi_sdt_hdr_t)
+        || dsdt->hdr.length > 1024 * 1024)
+        return false;
+    acpi_map(dsdt_phys, dsdt->hdr.length);
+    const uint8_t *start = (const uint8_t *) dsdt + sizeof(acpi_sdt_hdr_t);
+    const uint8_t *end = (const uint8_t *) dsdt + dsdt->hdr.length;
+
+    for (const uint8_t * q = start; q + 4 <= end; q++) {
+        if (memcmp(q, "_S5_", 4) != 0)
+            continue;
+        const uint8_t *p = q + 4;
+
+        while (p < end && *p != 0x12 && p < q + 32)
+            p++;
+        if (p >= end || *p != 0x12)
+            continue;
+        p++;
+        if (p >= end)
+            continue;
+        uint8_t lead = *p++;
+
+        p += lead >> 6;
+        if (p >= end)
+            continue;
+        p++;                    /* NumElements */
+        int32_t a = aml_int(&p, end);
+        int32_t b = aml_int(&p, end);
+
+        if (a < 0 || b < 0)
+            continue;
+        *typa = (uint8_t) (a & 7);
+        *typb = (uint8_t) (b & 7);
+        return true;
+    }
+    return false;
+}
+
+bool acpi_power_off(void)
+{
+    if (sdt == NULL)
+        return false;
+    acpi_sdt_t *fadt = acpi_get_sdt("FACP");
+
+    if (fadt == NULL || fadt->hdr.length < 72)
+        return false;
+    uint32_t pm1a = acpi_rd32((const uint8_t *) fadt + 64);
+    uint32_t pm1b = acpi_rd32((const uint8_t *) fadt + 68);
+
+    if (pm1a == 0 && pm1b == 0)
+        return false;
+    uint8_t typa, typb;
+
+    (void) acpi_s5_types(fadt, &typa, &typb);
+    asm volatile ("cli":::"memory");
+    if (pm1a != 0)
+        port_outw((uint16_t) pm1a, (uint16_t) (0x2000 | (typa << 10)));
+    if (pm1b != 0)
+        port_outw((uint16_t) pm1b, (uint16_t) (0x2000 | (typb << 10)));
+    for (;;)
+        asm volatile ("hlt");
 }
 
 void acpi_init(struct limine_rsdp_response *rsdp_info)

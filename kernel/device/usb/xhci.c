@@ -2277,7 +2277,7 @@ static void hid_mouse(const uint8_t * rep)
         seen++;
     }
     gpu_cursor_move(dx, dy);
-    tty_server_deliver_pointer(dx, dy, rep[0]);
+    tty_server_deliver_pointer(dx, dy, rep[0], 0);
 }
 
 static void hid_arm(hid_t * d)

@@ -176,6 +176,7 @@
 #define SYSCALL_DISPLAY_COMMIT  0x46A
 #define SYSCALL_DISPLAY_PANELS  0x46B
 #define SYSCALL_SERVICE_ENDPOINT 0x469
+#define SYSCALL_POWEROFF        0x472
 
 /* Size of syscall_funcs, used by the entry stub for the bounds check. */
 #define SYSCALL_TABLE_SIZE      0x480

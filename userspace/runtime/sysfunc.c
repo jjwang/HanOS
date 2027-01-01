@@ -210,13 +210,18 @@ int32_t sys_write(int32_t fd, const void *buf, uint64_t count)
 
 int32_t sys_exec(const char *path, char *const argv[])
 {
+    extern char **environ;
+
     int32_t errno, ret;
     const char *envp[] = {
         "TIME_STYLE=posix-long-iso",
         "TERM=hanos",
         NULL
     };
-    SYSCALL3(SYSCALL_EXECVE, path, argv, envp);
+    const char *const *ep = (environ != NULL && environ[0] != NULL)
+        ? (const char *const *) environ : envp;
+
+    SYSCALL3(SYSCALL_EXECVE, path, argv, ep);
     return ret;
 }
 
@@ -591,6 +596,13 @@ int64_t sys_klog(char *buf, uint64_t len)
 {
     int64_t ret, errno;
     SYSCALL2(SYSCALL_KLOG, (int64_t) (uint64_t) buf, (int64_t) len);
+    return ret;
+}
+
+int32_t sys_power_off(void)
+{
+    int32_t ret, errno;
+    SYSCALL0(SYSCALL_POWEROFF);
     return ret;
 }
 

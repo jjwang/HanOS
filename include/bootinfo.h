@@ -28,7 +28,7 @@
 /* Message tag used by the input server to hand a decoded key to the kernel. */
 #define INPUT_KEY_TAG       0x40
 /* Message tag used by the input server to hand a mouse delta (words[0]=dx,
- * words[1]=dy) to the kernel. */
+ * words[1]=dy, words[2]=buttons, words[3]=wheel) to the kernel. */
 #define INPUT_MOUSE_TAG     0x41
 /* GUI keys bypass the tty queue: words[0]=key, words[1]=pressed, words[2]=super. */
 #define INPUT_GUI_KEY_TAG   0x42

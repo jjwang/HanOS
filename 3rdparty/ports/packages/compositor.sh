@@ -55,9 +55,11 @@ fi
 echo "terminal: $STAGE/bin/terminal"
 
 "$PORTS/cc-dynamic" -I"$ROOT/userspace/include" -I"$ROOT/userspace/servers" \
-    -I"$ROOT/include" -I"$STAGE/include" -L"$STAGE/lib" \
+    -I"$ROOT/include" -I"$STAGE/include" -I"$STAGE/include/freetype2" \
+    -L"$STAGE/lib" \
     "$SRC/minesweeper.c" "$SRC/xdg-shell-protocol.c" "$SRC/hanos-appmenu-protocol.c" \
-    "$ROOT/userspace/runtime/sysfunc.c" -lwayland-client -lffi -o "$STAGE/bin/minesweeper"
+    "$ROOT/userspace/runtime/sysfunc.c" "$STAGE/lib/libfreetype.a" -lpng16 -lz \
+    -lwayland-client -lffi -o "$STAGE/bin/minesweeper"
 "$STRIP" --strip-unneeded "$STAGE/bin/minesweeper"
 echo "minesweeper: $STAGE/bin/minesweeper"
 

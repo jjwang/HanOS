@@ -88,7 +88,8 @@ _Noreturn static void input_kthread(pid_t pid)
                             (int32_t) (int64_t) m.words[1]);
             tty_server_deliver_pointer((int32_t) (int64_t) m.words[0],
                                        (int32_t) (int64_t) m.words[1],
-                                       (uint32_t) m.words[2]);
+                                       (uint32_t) m.words[2],
+                                       (int32_t) (int64_t) m.words[3]);
         } else if (m.tag == INPUT_KEY_TAG) {
             /* The tty server owns /dev/tty. */
             tty_server_deliver_key((uint8_t) m.words[0]);

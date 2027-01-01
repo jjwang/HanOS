@@ -52,7 +52,7 @@
 #define MENUBAR_H 24
 #define LOGIN_CARD_W 400
 #define LOGIN_CARD_H 280
-#define MENU_N 3
+#define MENU_N 4
 #define DOCK_MAX_APPS 12
 #define DOCK_PINNED 2
 
@@ -246,6 +246,8 @@ static int g_mb_menucount;
 static int32_t g_drag_ox, g_drag_oy;
 static int32_t g_ptr_x = DESK_W / 2, g_ptr_y = DESK_H / 2;
 static uint32_t g_ptr_buttons;
+static bool g_ui_press;
+static bool g_zh;
 static uint32_t g_serial = 1;
 
 static int64_t g_tty_ep = -1, g_notify_ep = -1;
@@ -315,6 +317,11 @@ static void clear_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 
 /* Emit a short marker to the serial console; stdout is redirected to a file
  * by init, so test-visible events go through the serial syscall instead. */
+static const char *tr(const char *en, const char *zh)
+{
+    return g_zh ? zh : en;
+}
+
 static void comp_log(const char *fmt, ...)
 {
     char b[128];
@@ -391,12 +398,15 @@ static void surface_remove(struct surface *s)
     g_dirty = true;
 }
 
+static void window_state_save(struct surface *s);
+
 static void surface_free(struct wl_resource *r)
 {
     struct surface *s = wl_resource_get_user_data(r);
 
     if (s == NULL)
         return;
+    window_state_save(s);
     if (!s->ghosted)
         spawn_close_ghost(s);
     surface_remove(s);
@@ -795,8 +805,144 @@ static void handle_gui_key(uint32_t key, uint32_t pressed, uint32_t super)
     }
 }
 
+static void window_state_file(const char *id, char *buf, size_t n)
+{
+    const char *xdg = getenv("XDG_STATE_HOME");
+    char safe[128];
+    size_t j = 0;
+
+    if (xdg == NULL || xdg[0] == '\0')
+        xdg = "/data/root/.local/state";
+    for (size_t i = 0; id[i] != '\0' && j + 1 < sizeof(safe); i++) {
+        char c = id[i];
+
+        safe[j++] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                     || (c >= '0' && c <= '9') || c == '-' || c == '_'
+                     || c == '.') ? c : '_';
+    }
+    safe[j] = '\0';
+    snprintf(buf, n, "%s/compositor/%s.state", xdg, safe);
+}
+
+typedef struct {
+    int nx, ny, nw, nh;
+    int mx, my, mw, mh;
+    bool maximized;
+} window_state_t;
+
+static bool window_state_load_full(const char *id, window_state_t * ws)
+{
+    if (id == NULL || id[0] == '\0')
+        return false;
+    char path[320];
+    FILE *f;
+
+    window_state_file(id, path, sizeof(path));
+    f = fopen(path, "r");
+    if (f == NULL)
+        return false;
+    int maximized = 0;
+
+    if (fscanf(f, "%d %d %d %d %d %d %d %d %d", &ws->nx, &ws->ny,
+               &ws->nw, &ws->nh, &ws->mx, &ws->my, &ws->mw, &ws->mh,
+               &maximized) != 9) {
+        fclose(f);
+        return false;
+    }
+    fclose(f);
+    ws->maximized = maximized != 0;
+    return ws->nw >= 64 && ws->nh >= 64;
+}
+
+static void window_state_save(struct surface *s)
+{
+    if (s == NULL || s->xdg_toplevel == NULL || s->app_id[0] == '\0'
+        || !s->placed || s->is_popup || s->is_subsurf)
+        return;
+    int w = dest_w(s), h = dest_h(s);
+
+    if (w < 64 || h < 64)
+        return;
+    window_state_t ws;
+
+    memset(&ws, 0, sizeof(ws));
+    if (s->maximized) {
+        ws.nx = s->save_x;
+        ws.ny = s->save_y;
+        ws.nw = s->save_vp_dw > 0 ? s->save_vp_dw : s->save_w;
+        ws.nh = s->save_vp_dh > 0 ? s->save_vp_dh : s->save_h;
+        ws.mx = s->x;
+        ws.my = s->y;
+        ws.mw = w;
+        ws.mh = h;
+        ws.maximized = true;
+    } else {
+        ws.nx = s->x;
+        ws.ny = s->y;
+        ws.nw = w;
+        ws.nh = h;
+        ws.mx = 0;
+        ws.my = MENUBAR_H + TITLE_H;
+        ws.mw = g_desk_w;
+        ws.mh = g_desk_h - MENUBAR_H - TITLE_H - DOCK_RESERVE;
+        ws.maximized = false;
+    }
+    if (ws.nw < 64 || ws.nh < 64)
+        return;
+    char path[320];
+    FILE *f;
+
+    window_state_file(s->app_id, path, sizeof(path));
+    f = fopen(path, "w");
+    if (f == NULL)
+        return;
+    fprintf(f, "%d %d %d %d %d %d %d %d %d\n",
+            ws.nx, ws.ny, ws.nw, ws.nh, ws.mx, ws.my, ws.mw, ws.mh,
+            ws.maximized ? 1 : 0);
+    fclose(f);
+}
+
 static void place_surface(struct surface *s)
 {
+    window_state_t ws;
+
+    if (window_state_load_full(s->app_id, &ws)) {
+        if (ws.maximized) {
+            int maxw = ws.mw >= 64 ? ws.mw : g_desk_w;
+            int maxh = ws.mh >= 64 ? ws.mh
+                : g_desk_h - MENUBAR_H - TITLE_H - DOCK_RESERVE;
+            int maxx = g_desk_w - maxw;
+            int maxy = g_desk_h - maxh;
+
+            if (maxx < 0)
+                maxx = 0;
+            if (maxy < MENUBAR_H + TITLE_H)
+                maxy = MENUBAR_H + TITLE_H;
+            s->maximized = true;
+            s->save_x = ws.nx;
+            s->save_y = ws.ny;
+            s->save_vp_dw = 0;
+            s->save_vp_dh = 0;
+            s->save_w = ws.nw;
+            s->save_h = ws.nh;
+            s->x = clamp_i(ws.mx, 0, maxx);
+            s->y = clamp_i(ws.my, MENUBAR_H + TITLE_H, maxy);
+            s->placed = true;
+            return;
+        }
+        int maxx = g_desk_w - ws.nw;
+        int maxy = g_desk_h - ws.nh;
+
+        if (maxx < 0)
+            maxx = 0;
+        if (maxy < MENUBAR_H + TITLE_H)
+            maxy = MENUBAR_H + TITLE_H;
+        s->maximized = false;
+        s->x = clamp_i(ws.nx, 0, maxx);
+        s->y = clamp_i(ws.ny, MENUBAR_H + TITLE_H, maxy);
+        s->placed = true;
+        return;
+    }
     int slot = s->slot % 4;
 
     s->x = 70 + slot * 190;
@@ -1277,9 +1423,37 @@ static void xdg_send_configure(struct surface *s)
     struct wl_array states;
 
     wl_array_init(&states);
-    /* width/height 0 lets the client pick its own size; it draws at its
-     * natural dimensions, which the compositor reads from the buffer. */
-    xdg_toplevel_send_configure(s->xdg_toplevel, 0, 0, &states);
+    /* Restore the last size for this app; 0 lets a new app pick its natural
+     * dimensions, which the compositor reads from the buffer. */
+    window_state_t ws;
+    int cw = 0, ch = 0;
+    bool restored_max = false;
+
+    if (window_state_load_full(s->app_id, &ws)) {
+        int rw = ws.maximized ? ws.mw : ws.nw;
+        int rh = ws.maximized ? ws.mh : ws.nh;
+
+        if (rw < 64)
+            rw = g_desk_w;
+        if (rh < 64)
+            rh = g_desk_h - MENUBAR_H - TITLE_H - DOCK_RESERVE;
+        if (rw > g_desk_w)
+            rw = g_desk_w;
+        if (rh > g_desk_h)
+            rh = g_desk_h;
+        if (rw >= 64 && rh >= 64) {
+            cw = rw;
+            ch = rh;
+            restored_max = ws.maximized;
+        }
+    }
+    if (restored_max) {
+        uint32_t *st = wl_array_add(&states, sizeof(uint32_t));
+
+        if (st != NULL)
+            *st = XDG_TOPLEVEL_STATE_MAXIMIZED;
+    }
+    xdg_toplevel_send_configure(s->xdg_toplevel, cw, ch, &states);
     xdg_surface_send_configure(s->xdg_surface, ++g_serial);
     wl_array_release(&states);
 }
@@ -2133,6 +2307,29 @@ static void gpu_cursor_pos(int32_t x, int32_t y)
     sys_ipc_send(g_gpu_ep, &m);
 }
 
+static void pointer_scroll(int32_t wheel)
+{
+    struct surface *under = surface_at(g_ptr_x, g_ptr_y);
+
+    if (under == NULL || !g_logged_in)
+        return;
+    struct seat_client *sc = seat_for(wl_resource_get_client(under->res),
+                                      false);
+
+    if (sc == NULL || sc->pointer == NULL)
+        return;
+    int32_t value = -wheel * 3;
+
+    if (wl_resource_get_version(sc->pointer) >= 5)
+        wl_pointer_send_axis_source(sc->pointer,
+                                    WL_POINTER_AXIS_SOURCE_WHEEL);
+    wl_pointer_send_axis(sc->pointer, now_ms(),
+                         WL_POINTER_AXIS_VERTICAL_SCROLL,
+                         wl_fixed_from_int(value));
+    if (wl_resource_get_version(sc->pointer) >= 5)
+        wl_pointer_send_frame(sc->pointer);
+}
+
 static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
 {
     g_ptr_x = clamp_i(g_ptr_x + dx, 0, g_desk_w - 1);
@@ -2271,16 +2468,20 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     if (pressed & 0x1) {
         bool mhandled;
 
+        g_ui_press = false;
         if (g_about_open) {
             g_about_open = false;
             g_dirty = true;
         }
         mhandled = menubar_press(g_ptr_x, g_ptr_y);
+        if (mhandled)
+            g_ui_press = true;
 
         if (!mhandled) {
         int di = dock_hit(g_ptr_x, g_ptr_y);
 
         if (di >= 0) {
+            g_ui_press = true;
             struct surface *rep[DOCK_MAX_APPS];
             char ids[DOCK_MAX_APPS][64];
             int dn = dock_collect(rep, ids);
@@ -2376,16 +2577,18 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
         if (g_drag != NULL) {
             comp_log("compositor: drag end at %d,%d\n", g_drag->x,
                      g_drag->y);
+            window_state_save(g_drag);
             fflush(stdout);
         }
         if (g_resize != NULL) {
             xdg_configure_size(g_resize, dest_w(g_resize), dest_h(g_resize),
                                false);
+            window_state_save(g_resize);
             g_resize = NULL;
         }
         g_drag = NULL;
     }
-    if (under != NULL) {
+    if (under != NULL && !g_ui_press) {
         struct seat_client *sc = seat_for(wl_resource_get_client(under->res),
                                           false);
 
@@ -2404,6 +2607,8 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                                        0x111, WL_POINTER_BUTTON_STATE_RELEASED);
         }
     }
+    if (released & 0x1)
+        g_ui_press = false;
     g_ptr_buttons = buttons;
     update_cursor_shape();
 }
@@ -4166,8 +4371,8 @@ static void wallpaper_load(void)
     }
 }
 
-static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
-                      struct dock_icon *ic)
+static void draw_icon_alpha(uint32_t * desk, int rw, int x, int y, int sz,
+                            struct dock_icon *ic, int alpha)
 {
     if (ic == NULL || ic->px == NULL || ic->w <= 0 || ic->h <= 0)
         return;
@@ -4221,6 +4426,10 @@ static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
                 continue;
             if (A > 255)
                 A = 255;
+            if (alpha < 255)
+                A = (uint32_t) ((A * (uint32_t) alpha) / 255u);
+            if (A == 0)
+                continue;
             float inv = 255.0f / ar;
 
             R = (uint32_t) (rr * inv + 0.5f);
@@ -4235,6 +4444,12 @@ static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
             put_premul(desk, rw, x + dx, y + dy, (int) R, (int) G, (int) B,
                        (int) A);
         }
+}
+
+static void draw_icon(uint32_t * desk, int rw, int x, int y, int sz,
+                      struct dock_icon *ic)
+{
+    draw_icon_alpha(desk, rw, x, y, sz, ic, 255);
 }
 
 static struct surface *menu_focus_surface(void)
@@ -4611,7 +4826,70 @@ static void bind_appmenu(struct wl_client *c, void *data, uint32_t v,
         wl_resource_set_implementation(r, &appmenu_impl, NULL, NULL);
 }
 
-static const char *g_menu_items[] = { "About HanOS", "Close Window", "Quit" };
+static const char *menu_label(int idx)
+{
+    static const char *const en[] = {
+        "About HanOS", "Lock", "Power Off", "Language: 中文"
+    };
+    static const char *const zh[] = {
+        "关于 HanOS", "锁定", "关机", "语言：English"
+    };
+
+    return g_zh ? zh[idx] : en[idx];
+}
+
+static void language_apply(void)
+{
+    setenv("HANOS_LANG", g_zh ? "zh" : "en", 1);
+    setenv("LANG", g_zh ? "zh_CN.UTF-8" : "en_US.UTF-8", 1);
+}
+
+static void language_save(void)
+{
+    const char *xdg = getenv("XDG_STATE_HOME");
+
+    if (xdg == NULL || xdg[0] == '\0')
+        xdg = "/data/root/.local/state";
+    char path[256];
+
+    snprintf(path, sizeof(path), "%s/compositor/language", xdg);
+    FILE *f = fopen(path, "w");
+
+    if (f != NULL) {
+        fprintf(f, "%s\n", g_zh ? "zh" : "en");
+        fclose(f);
+    }
+}
+
+static void language_toggle(void)
+{
+    g_zh = !g_zh;
+    language_apply();
+    language_save();
+    g_dirty = true;
+    comp_log("compositor: language %s\n", g_zh ? "zh" : "en");
+}
+
+
+
+static void session_lock(void)
+{
+    g_logged_in = false;
+    g_login_state = LOGIN_PASS;
+    g_login_field[0] = '\0';
+    g_login_first[0] = '\0';
+    g_login_len = 0;
+    g_login_msg[0] = '\0';
+    g_login_msg_bad = false;
+    g_login_hover = false;
+    g_login_down = false;
+    g_login_cursor_on = true;
+    g_menu_open = false;
+    gpu_backdrop_set(false);
+    g_dirty = true;
+    comp_log("compositor: lock\n");
+    fflush(stdout);
+}
 
 static void menu_action(int idx)
 {
@@ -4620,11 +4898,14 @@ static void menu_action(int idx)
         g_menu_open = false;
         g_dirty = true;
     } else if (idx == 1) {
-        super_close(false);
-        g_dirty = true;
+        session_lock();
     } else if (idx == 2) {
-        super_close(true);
-        g_dirty = true;
+        if (sys_power_off() != 0)
+            comp_log("compositor: power off failed\n");
+        return;
+    } else if (idx == 3) {
+        language_toggle();
+        return;
     }
     comp_log("compositor: menu %d\n", idx);
     fflush(stdout);
@@ -4866,9 +5147,19 @@ static void draw_menubar(uint32_t * desk, int rw)
 
         chrome_round_rect(desk, rw, 8, MENUBAR_H, 210, MENU_N * 26 + 8, 10,
                           (a << 24) | 0xF2F2F5);
-        for (int i = 0; i < MENU_N; i++)
-            chrome_text_alpha(desk, rw, 22, MENUBAR_H + 4 + i * 26 + 5, 14,
-                              g_menu_items[i], ink, 190, a);
+        static const char *const menu_icon_ids[MENU_N] = {
+            "menu_about", "menu_lock", "menu_power", "menu_language"
+        };
+
+        for (int i = 0; i < MENU_N; i++) {
+            int iy = MENUBAR_H + 4 + i * 26;
+            struct dock_icon *mic = icon_get(menu_icon_ids[i]);
+
+            if (mic != NULL)
+                draw_icon_alpha(desk, rw, 19, iy + 5, 16, mic, (int) a);
+            chrome_text_alpha(desk, rw, 42, iy + 5, 14,
+                              menu_label(i), ink, 170, a);
+        }
     }
     if (g_app_fade.a > 0.004f && g_app_cache.valid) {
         uint32_t a = (uint32_t) (g_app_fade.a * 255.0f + 0.5f);
@@ -4949,7 +5240,7 @@ static void draw_login(uint32_t * desk, int rw)
     chrome_text(desk, rw, cx - uw / 2, y0 + 122, 20, user,
                 0xFFFFFFFF, 120);
     const char *label =
-        (g_login_state == LOGIN_CONFIRM) ? "Retype Password" : "Enter Password";
+        (g_login_state == LOGIN_CONFIRM) ? tr("Retype Password", "再次输入密码") : tr("Enter Password", "输入密码");
     int fx = x0 + 52, fy = y0 + 160, fw = cw - 104, fh = 42;
 
     chrome_round_rect(desk, rw, fx, fy, fw, fh, 11, 0xA6202430);
@@ -4997,7 +5288,7 @@ static void draw_login(uint32_t * desk, int rw)
 
         chrome_text(desk, rw, tx, y0 + 228, 12, g_login_msg, col, 320);
     } else {
-        const char *hint = "Press Enter to sign in";
+        const char *hint = tr("Press Enter to sign in", "按回车登录");
         int tx = cx - (int) strlen(hint) * 4;
 
         chrome_text(desk, rw, tx, y0 + 228, 12, hint, 0xFFC3C9D4, 320);
@@ -5019,11 +5310,11 @@ static void draw_about(uint32_t * desk, int rw)
     chrome_text(desk, rw, x0 + 39, y0 + 34, 16, "H", 0xFFFFFFFF, 30);
     chrome_text(desk, rw, x0 + 78, y0 + 26, 20, "HanOS", ink, 180);
     chrome_text(desk, rw, x0 + 78, y0 + 56, 12,
-                "Wayland desktop shell", 0xFF4A4D55, 220);
+                tr("Wayland desktop shell", "Wayland 桌面外壳"), 0xFF4A4D55, 220);
     chrome_text(desk, rw, x0 + 30, y0 + 108, 12,
-                "Microkernel system", ink, 240);
+                tr("Microkernel system", "微内核系统"), ink, 240);
     chrome_text(desk, rw, x0 + 30, y0 + 134, 12,
-                "Click anywhere to close", 0xFF6A6E77, 260);
+                tr("Click anywhere to close", "点击任意处关闭"), 0xFF6A6E77, 260);
 }
 
 static void login_submit(void)
@@ -5031,7 +5322,7 @@ static void login_submit(void)
     if (g_login_state == LOGIN_CONFIRM) {
         if (strcmp(g_login_first, g_login_field) != 0) {
             snprintf(g_login_msg, sizeof(g_login_msg),
-                     "Passwords do not match");
+                     tr("Passwords do not match", "两次密码不一致"));
             g_login_msg_bad = true;
             g_login_state = LOGIN_PASS;
             g_login_len = 0;
@@ -5043,7 +5334,7 @@ static void login_submit(void)
 
         if (g_login_first[0] == '\0') {
             snprintf(g_login_msg, sizeof(g_login_msg),
-                     "Password cannot be empty");
+                     tr("Password cannot be empty", "密码不能为空"));
             g_login_msg_bad = true;
             g_login_state = LOGIN_PASS;
             g_login_len = 0;
@@ -5053,7 +5344,7 @@ static void login_submit(void)
         pw_hash_new(g_login_first, hash, sizeof(hash));
         if (!pw_shadow_set("root", hash)) {
             snprintf(g_login_msg, sizeof(g_login_msg),
-                     "Cannot save password to data store");
+                     tr("Cannot save password to data store", "无法保存密码到数据存储"));
             g_login_msg_bad = true;
             g_login_state = LOGIN_PASS;
             g_login_len = 0;
@@ -5079,7 +5370,7 @@ static void login_submit(void)
         hash[0] = '\0';
     if (pw_shadow_unavailable()) {
         snprintf(g_login_msg, sizeof(g_login_msg),
-                 "Password store unavailable");
+                 tr("Password store unavailable", "密码存储不可用"));
         g_login_msg_bad = true;
         g_login_len = 0;
         g_login_field[0] = '\0';
@@ -5097,7 +5388,7 @@ static void login_submit(void)
         g_login_state = LOGIN_CONFIRM;
         g_login_len = 0;
         g_login_field[0] = '\0';
-        snprintf(g_login_msg, sizeof(g_login_msg), "Retype new password");
+        snprintf(g_login_msg, sizeof(g_login_msg), "%s", tr("Retype new password", "请再次输入新密码"));
         g_login_msg_bad = false;
         comp_log("compositor: login confirm\n");
         fflush(stdout);
@@ -5115,7 +5406,7 @@ static void login_submit(void)
         comp_log("compositor: login ok\n");
         fflush(stdout);
     } else {
-        snprintf(g_login_msg, sizeof(g_login_msg), "Incorrect password");
+        snprintf(g_login_msg, sizeof(g_login_msg), "%s", tr("Incorrect password", "密码错误"));
         g_login_msg_bad = true;
         g_login_len = 0;
         g_login_field[0] = '\0';
@@ -5281,6 +5572,12 @@ static void update_cursor_shape(void)
         shape = CURSOR_RESIZE;
     } else if (over_dock || over_bar) {
         shape = CURSOR_HAND;
+    } else if (s != NULL && s->xdg_toplevel != NULL && !s->minimized
+               && id_mentions(s->app_id, "term", "console")
+               && g_ptr_x >= s->x + dest_w(s) - 12
+               && g_ptr_x < s->x + dest_w(s)
+               && g_ptr_y >= s->y && g_ptr_y < s->y + dest_h(s)) {
+        shape = CURSOR_RESIZE;
     } else if (s != NULL && s->xdg_toplevel != NULL && !s->minimized
                && g_ptr_x >= s->x && g_ptr_x < s->x + dest_w(s)
                && g_ptr_y >= s->y && g_ptr_y < s->y + dest_h(s)
@@ -6089,6 +6386,10 @@ static void compositor_handle_notify(const sys_ipc_msg_t * km)
         pointer_move((int32_t) (int64_t) km->words[0],
                      (int32_t) (int64_t) km->words[1],
                      (uint32_t) km->words[2]);
+        int32_t wheel = (int32_t) (int64_t) km->words[3];
+
+        if (wheel != 0)
+            pointer_scroll(wheel);
     } else if (km->tag == TTY_GUI_KEY && g_logged_in) {
         handle_gui_key((uint32_t) km->words[0],
                        (uint32_t) km->words[1],
@@ -6096,9 +6397,47 @@ static void compositor_handle_notify(const sys_ipc_msg_t * km)
     }
 }
 
+static void setup_session_env(void)
+{
+    const char *home = access("/data/root", F_OK) == 0
+        ? "/data/root" : "/root";
+    char path[256];
+
+    setenv("HOME", home, 1);
+    snprintf(path, sizeof(path), "%s/.config", home);
+    setenv("XDG_CONFIG_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.local/share", home);
+    setenv("XDG_DATA_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.local/state", home);
+    setenv("XDG_STATE_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.cache", home);
+    setenv("XDG_CACHE_HOME", path, 1);
+    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+    snprintf(path, sizeof(path), "%s/.local/state/bash/history", home);
+    setenv("HISTFILE", path, 0);
+
+    const char *xdg = getenv("XDG_STATE_HOME");
+    char lpath[256];
+    FILE *lf;
+
+    if (xdg == NULL || xdg[0] == '\0')
+        xdg = "/data/root/.local/state";
+    snprintf(lpath, sizeof(lpath), "%s/compositor/language", xdg);
+    lf = fopen(lpath, "r");
+    if (lf != NULL) {
+        char b[16];
+
+        if (fgets(b, sizeof(b), lf) != NULL)
+            g_zh = strncmp(b, "zh", 2) == 0;
+        fclose(lf);
+    }
+    setenv("HANOS_LANG", g_zh ? "zh" : "en", 1);
+    setenv("LANG", g_zh ? "zh_CN.UTF-8" : "en_US.UTF-8", 1);
+}
+
 int main(int argc, char **argv)
 {
-    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+    setup_session_env();
     struct wl_display *wd = wl_display_create();
 
     if (wd == NULL) {

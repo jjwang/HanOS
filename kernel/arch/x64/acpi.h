@@ -27,6 +27,7 @@
  */
 #pragma once
 #include <stdint.h>
+#include <stdbool.h>
 
 #include <3rd-party/boot/limine.h>
 
@@ -78,3 +79,4 @@ typedef struct[[gnu::packed]] {
 
 void acpi_init(struct limine_rsdp_response *);
 acpi_sdt_t *acpi_get_sdt(const char *sign);
+bool acpi_power_off(void);

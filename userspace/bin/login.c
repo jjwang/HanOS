@@ -109,10 +109,22 @@ int main(void)
     /* Land the session in the persistent home on /data so edits survive a
      * reboot; fall back to the inherited /root when /data is not mounted. */
     const char *home = "/root";
+    char path[256];
 
     if (access("/data/root", F_OK) == 0 && chdir("/data/root") == 0)
         home = "/data/root";
     setenv("HOME", home, 1);
+    snprintf(path, sizeof(path), "%s/.config", home);
+    setenv("XDG_CONFIG_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.local/share", home);
+    setenv("XDG_DATA_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.local/state", home);
+    setenv("XDG_STATE_HOME", path, 1);
+    snprintf(path, sizeof(path), "%s/.cache", home);
+    setenv("XDG_CACHE_HOME", path, 1);
+    setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+    snprintf(path, sizeof(path), "%s/.local/state/bash/history", home);
+    setenv("HISTFILE", path, 0);
 
     const char *sh = pick_shell(shell);
     char *argv[2] = { (char *) sh, NULL };

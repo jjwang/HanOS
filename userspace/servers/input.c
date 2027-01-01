@@ -120,6 +120,20 @@ static void mouse_init(void)
 
     mouse_write(0xF6);          /* default settings */
     mouse_read();
+    /* Sample-rate magic switches IntelliMouse-compatible devices to packets
+     * with a wheel byte. Devices that ignore it stay in three-byte mode. */
+    mouse_write(0xF3);
+    mouse_read();
+    mouse_write(200);
+    mouse_read();
+    mouse_write(0xF3);
+    mouse_read();
+    mouse_write(100);
+    mouse_read();
+    mouse_write(0xF3);
+    mouse_read();
+    mouse_write(80);
+    mouse_read();
     mouse_write(0xF4);          /* enable data reporting */
     mouse_read();
 }
@@ -175,44 +189,50 @@ static void send_arrow(uint64_t key_ep, uint8_t final)
 }
 
 static void send_mouse(uint64_t key_ep, int32_t dx, int32_t dy,
-                       uint32_t buttons)
+                       uint32_t buttons, int32_t wheel)
 {
     sys_ipc_msg_t m = { 0 };
     m.tag = INPUT_MOUSE_TAG;
     m.words[0] = (uint64_t) (int64_t) dx;
     m.words[1] = (uint64_t) (int64_t) dy;
     m.words[2] = buttons;
+    m.words[3] = (uint64_t) (int64_t) wheel;
     sys_ipc_send((int64_t) key_ep, &m);
 }
 
-/* Three-byte PS/2 mouse packet: flags, X delta, Y delta. */
+/* PS/2 mouse packet: flags, X delta, Y delta, optional wheel byte. */
 static uint8_t mouse_cycle;
-static uint8_t mouse_flags;
-static int32_t mouse_dx;
+static uint8_t mouse_packet[5];
+static uint8_t mouse_packet_len = 3;
 
 static void mouse_byte(uint64_t key_ep, uint8_t data)
 {
-    switch (mouse_cycle) {
-    case 0:
+    if (mouse_cycle == 0) {
         /* Bit 3 is always set in the first byte of a packet. */
         if (!(data & 0x08))
             return;
-        mouse_flags = data;
+        mouse_packet[0] = data;
         mouse_cycle = 1;
-        break;
-    case 1:
-        mouse_dx = (mouse_flags & 0x10) ? (int32_t) data - 256 : (int32_t) data;
-        mouse_cycle = 2;
-        break;
-    default:
-    {
-        int32_t dy = (mouse_flags & 0x20) ? (int32_t) data - 256 : (int32_t) data;
-        mouse_cycle = 0;
-        /* PS/2 Y grows upward; screen Y grows downward. */
-        send_mouse(key_ep, mouse_dx, -dy, (uint32_t) (mouse_flags & 0x07));
-        break;
+        return;
     }
+    mouse_packet[mouse_cycle++] = data;
+    if (mouse_cycle < mouse_packet_len)
+        return;
+    mouse_cycle = 0;
+    uint8_t flags = mouse_packet[0];
+    int32_t dx = (flags & 0x10) ? (int32_t) mouse_packet[1] - 256
+        : (int32_t) mouse_packet[1];
+    int32_t dy = (flags & 0x20) ? (int32_t) mouse_packet[2] - 256
+        : (int32_t) mouse_packet[2];
+    int32_t wheel = 0;
+
+    if (mouse_packet_len >= 4) {
+        wheel = mouse_packet[3] & 0x0f;
+        if (wheel >= 8)
+            wheel -= 16;
     }
+    /* PS/2 Y grows upward; screen Y grows downward. */
+    send_mouse(key_ep, dx, -dy, (uint32_t) (flags & 0x07), wheel);
 }
 
 static bool shift;
@@ -541,6 +561,10 @@ int32_t main(void)
 
         if (n > 0 && n < (int) sizeof(b))
             sys_serial_write(b, (size_t) n);
+        if (ack == 0xFA && id == 3)
+            mouse_packet_len = 4;
+        else if (ack == 0xFA && id == 4)
+            mouse_packet_len = 5;
     }
     keyboard_enable();
 

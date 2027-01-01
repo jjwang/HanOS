@@ -230,7 +230,7 @@ typedef struct {
 #define TTY_POLL            0x63        /* out: words[1]=pending key count */
 #define TTY_SETMODE         0x64        /* words[0]=echo, words[1]=canonical */
 #define TTY_KEY_SUBSCRIBE   0x65        /* xfer: subscriber endpoint */
-#define TTY_MOUSE           0x66        /* kernel relay: words[0]=dx, words[1]=dy, words[2]=buttons */
+#define TTY_MOUSE           0x66        /* kernel relay: words[0]=dx, words[1]=dy, words[2]=buttons, words[3]=wheel */
 #define TTY_GUI_KEY         0x67        /* words[0]=key, words[1]=pressed, words[2]=super */
 #define TTY_OUT_SUBSCRIBE   0x68        /* xfer: subscriber endpoint */
 #define TTY_OUT_DATA        0x69        /* words[5]=len; bytes in words[0..4] */

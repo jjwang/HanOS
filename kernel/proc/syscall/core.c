@@ -25,6 +25,7 @@
 #include <arch/x64/apic.h>
 #include <arch/x64/panic.h>
 #include <arch/x64/pci.h>
+#include <arch/x64/acpi.h>
 #include <arch/x64/isr_base.h>
 #include <lib/klog.h>
 #include <printf.h>
@@ -321,6 +322,16 @@ int64_t k_debug_log(char *message)
 
 /* Write a server's bytes to the serial console. Serialised with the kernel log
  * so the two streams do not interleave mid-line. */
+int64_t k_power_off(void)
+{
+    if (!acpi_power_off()) {
+        cpu_set_errno(ENOSYS);
+        return -1;
+    }
+    cpu_set_errno(0);
+    return 0;
+}
+
 int64_t k_serial_write(const char *ubuf, uint64_t len)
 {
     process_t *t = sched_get_current_process();
@@ -5221,7 +5232,8 @@ syscall_ptr_t syscall_funcs[SYSCALL_TABLE_SIZE] = {
     [SYSCALL_USB_BLOCK_INFO] = (syscall_ptr_t) k_usb_block_info,
     [SYSCALL_USB_BLOCK_READ] = (syscall_ptr_t) k_usb_block_read,
     [SYSCALL_USB_BLOCK_WRITE] = (syscall_ptr_t) k_usb_block_write,
-    [SYSCALL_KLOG] = (syscall_ptr_t) k_klog
+    [SYSCALL_KLOG] = (syscall_ptr_t) k_klog,
+    [SYSCALL_POWEROFF] = (syscall_ptr_t) k_power_off
 };
 
 void syscall_init(void)

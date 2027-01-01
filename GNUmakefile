@@ -154,6 +154,7 @@ initrd: $(MUSL_SHARED) $(SYSROOT_STAMP) $(PORTS_DEP)
 	[ -d $(PORTS_STAGE)/share/fonts ] || 3rdparty/ports/packages/fonts.sh
 	mkdir -p initrd initrd/lib
 	cp -rf sysroot/* initrd
+	mkdir -p initrd/root/.config initrd/root/.cache initrd/root/.local/share initrd/root/.local/state/bash initrd/root/.local/state/minesweeper initrd/root/.local/state/compositor
 	mkdir -p initrd/usr/include
 	find $(SYSROOT_STAGE)/usr/include -mindepth 1 -maxdepth 1 ! -name c++ -exec cp -a {} initrd/usr/include/ \;
 	cp -f $(MUSL_SHARED) initrd/lib/ld-musl-x86_64.so.1
@@ -171,6 +172,7 @@ $(INITRD_TAR): initrd
 	rm -rf initrd/etc initrd/usr initrd/root initrd/include initrd/usr/local
 	mkdir -p initrd/etc initrd/usr initrd/root initrd/sbin
 	cp -rf sysroot/* initrd
+	mkdir -p initrd/root/.config initrd/root/.cache initrd/root/.local/share initrd/root/.local/state/bash initrd/root/.local/state/minesweeper initrd/root/.local/state/compositor
 	mkdir -p initrd/usr/include
 	find $(SYSROOT_STAGE)/usr/include -mindepth 1 -maxdepth 1 ! -name c++ -exec cp -a {} initrd/usr/include/ \;
 	mkdir -p initrd/usr/local/bin
