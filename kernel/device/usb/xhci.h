@@ -25,6 +25,7 @@ bool ehci_msc_ready(void);
 uint32_t ehci_msc_sectors(void);
 bool ehci_msc_read(uint32_t lba, uint32_t count, void *buf);
 bool ehci_msc_write(uint32_t lba, uint32_t count, const void *buf);
+void ehci_hotplug_poll(void);
 
 /* Run the bring-up from a dedicated kernel thread so a slow or stuck
  * enumeration cannot block the caller. */
@@ -32,6 +33,10 @@ void usb_hid_start(void);
 
 /* Wake the HID drain thread from the periodic timer. */
 void usb_hid_tick(void);
+
+/* Wake the USB hotplug scan and serial flush threads from the periodic timer. */
+void usb_hotplug_tick(void);
+void usb_ch340_tick(void);
 
 /* USB mass storage (Bulk-Only Transport). usb_msc_ready() reports whether a
  * device was enumerated and its SCSI handshake succeeded; the read/write calls

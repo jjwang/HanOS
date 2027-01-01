@@ -48,7 +48,10 @@ static void pit_callback()
      * is plenty for a pointer. */
     if ((pit_ticks & 1) == 0)
         usb_hid_tick();
-
+    if ((pit_ticks & 3) == 0)
+        usb_ch340_tick();
+    if ((pit_ticks % 500) == 0)
+        usb_hotplug_tick();
 }
 
 uint64_t pit_get_ticks(void)

@@ -130,8 +130,25 @@ static uint8_t *xfer;           /* DMA_DATA */
 static uint64_t xfer_phys;
 
 static bool ehci_inited;
+static bool ehci_ready;
 static bool msc_ready;
 static uint32_t msc_sectors;
+static uint8_t msc_port;
+static volatile int ehci_busy;
+static bool ehci_port_ignored[16];
+static uint8_t ehci_fail_wait[16];
+static void ehci_delay_ms(uint32_t ms);
+
+static void ehci_lock(void)
+{
+    while (__atomic_test_and_set(&ehci_busy, __ATOMIC_ACQUIRE))
+        ehci_delay_ms(1);
+}
+
+static void ehci_unlock(void)
+{
+    __atomic_clear(&ehci_busy, __ATOMIC_RELEASE);
+}
 static uint8_t dev_addr;
 static uint8_t dev_speed;
 static uint8_t dev_port;
@@ -526,11 +543,11 @@ static bool msc_write10(uint32_t lba, uint16_t count)
 }
 
 /* Probe one port, address its device and configure a mass-storage interface. */
-static void ehci_enum_port(uint8_t port)
+static int ehci_enum_port(uint8_t port)
 {
     if (!ehci_port_reset(port)) {
         klogw("USB: EHCI port %u reset failed\n", (uint32_t) port);
-        return;
+        return 0;
     }
 
     uint8_t speed = ehci_port_speed(port);
@@ -543,7 +560,7 @@ static void ehci_enum_port(uint8_t port)
     /* Read the first 8 bytes at the default address to learn bMaxPacketSize0,
      * then set the address and read the full device descriptor. */
     if (!ehci_get_descriptor(0, speed, 8, 1, 0, 8))
-        return;
+        return 0;
 
     mps = (uint16_t) (xfer + 0x1000)[7];
     if (mps != 8 && mps != 16 && mps != 32 && mps != 64)
@@ -557,26 +574,26 @@ static void ehci_enum_port(uint8_t port)
         }
     }
     if (addr == 0 || !ehci_set_address(speed, mps, addr))
-        return;
+        return 0;
     dev_addr = addr;
     ehci_delay_ms(2);
 
     if (!ehci_get_descriptor(addr, speed, mps, 1, 0, 18))
-        return;
+        return 0;
 
     klogi("USB: EHCI port %u device %02x%02x:%02x%02x\n", (uint32_t) port,
           (xfer + 0x1000)[9], (xfer + 0x1000)[8], (xfer + 0x1000)[11],
           (xfer + 0x1000)[10]);
 
     if (!ehci_get_descriptor(addr, speed, mps, 2, 0, 9))
-        return;
+        return 0;
 
     uint16_t total = (uint16_t) (xfer + 0x1000)[2]
         | ((uint16_t) (xfer + 0x1000)[3] << 8);
     if (total > 512)
         total = 512;
     if (!ehci_get_descriptor(addr, speed, mps, 2, 0, total))
-        return;
+        return 0;
 
     /* Walk the configuration descriptors to find the mass-storage interface
      * and its bulk endpoints. */
@@ -612,10 +629,10 @@ static void ehci_enum_port(uint8_t port)
     }
 
     if (!msc || ep_in == 0 || ep_out == 0)
-        return;
+        return 2;
 
     if (!ehci_set_config(addr, speed, mps, cfg_value))
-        return;
+        return 0;
 
     bulk_in_ep = ep_in;
     bulk_out_ep = ep_out;
@@ -625,10 +642,12 @@ static void ehci_enum_port(uint8_t port)
     bulk_out_toggle = false;
 
     if (!msc_read_capacity())
-        return;
+        return 0;
+    msc_port = port;
     msc_ready = true;
 
     klogi("USB: EHCI mass storage %u sectors on port %u\n", msc_sectors, port);
+    return 1;
 }
 
 /* Bring up one EHCI controller and look for a mass-storage device. Machines
@@ -744,14 +763,24 @@ static bool ehci_setup(pci_device_t *dev)
     /* The boot device was configured by the firmware. A controller reset and
      * handoff drop the port state; give the link time to report CCS again. */
     ehci_delay_ms(500);
+    ehci_ready = true;
 
     for (uint8_t port = 1; port <= nports; port++) {
         uint32_t psc = mmio_rd(op + OP_PORTSC(port));
 
-        if (psc & PORTSC_CCS) {
-            ehci_enum_port(port);
-            if (msc_ready)
-                break;
+        if (!(psc & PORTSC_CCS))
+            continue;
+        int r = ehci_enum_port(port);
+
+        if (r == 1)
+            break;
+        if (r == 2)
+            ehci_port_ignored[port] = true;
+        else {
+            ehci_fail_wait[port] = 120;
+            dev_addr = 0;
+            dev_port = 0;
+            dev_speed = 0;
         }
     }
 
@@ -788,6 +817,81 @@ bool ehci_init(void)
     return false;
 }
 
+static void ehci_clear_csc(uint8_t port, uint32_t psc)
+{
+    if (psc & PORTSC_CSC)
+        mmio_wr(op + OP_PORTSC(port), (psc & ~PORTSC_PR) | PORTSC_CSC);
+}
+
+static void ehci_detach(void)
+{
+    if (!msc_ready && msc_port == 0)
+        return;
+    klogw("USB: EHCI mass storage removed from port %u\n",
+          (uint32_t) msc_port);
+    msc_ready = false;
+    msc_sectors = 0;
+    msc_port = 0;
+    dev_addr = 0;
+    dev_port = 0;
+    dev_speed = 0;
+    bulk_in_ep = 0;
+    bulk_out_ep = 0;
+}
+
+void ehci_hotplug_poll(void)
+{
+    if (!ehci_ready)
+        return;
+    ehci_lock();
+    for (uint8_t port = 1; port <= nports; port++) {
+        uint32_t psc = mmio_rd(op + OP_PORTSC(port));
+        bool ccs = (psc & PORTSC_CCS) != 0;
+        bool csc = (psc & PORTSC_CSC) != 0;
+
+        if (!ccs) {
+            if (msc_ready && msc_port == port) {
+                ehci_detach();
+                ehci_clear_csc(port, psc);
+            } else if (csc) {
+                ehci_clear_csc(port, psc);
+            }
+            ehci_port_ignored[port] = false;
+            ehci_fail_wait[port] = 0;
+            continue;
+        }
+        if (csc) {
+            if (msc_ready && msc_port == port)
+                ehci_detach();
+            ehci_port_ignored[port] = false;
+            ehci_fail_wait[port] = 0;
+            ehci_clear_csc(port, psc);
+        }
+        if (msc_ready)
+            continue;
+        if (ehci_port_ignored[port])
+            continue;
+        if (ehci_fail_wait[port] > 0) {
+            ehci_fail_wait[port]--;
+            continue;
+        }
+        int r = ehci_enum_port(port);
+
+        if (r == 1) {
+            ehci_port_ignored[port] = false;
+            ehci_fail_wait[port] = 0;
+        } else if (r == 2) {
+            ehci_port_ignored[port] = true;
+        } else {
+            ehci_fail_wait[port] = 120;
+            dev_addr = 0;
+            dev_port = 0;
+            dev_speed = 0;
+        }
+    }
+    ehci_unlock();
+}
+
 bool ehci_msc_ready(void)
 {
     return msc_ready;
@@ -806,24 +910,33 @@ bool ehci_msc_read(uint32_t lba, uint32_t count, void *buf)
 {
     if (!msc_ready || count == 0)
         return false;
+    ehci_lock();
+    bool ok = true;
+
     for (uint32_t off = 0; off < count;) {
         uint32_t n = count - off;
 
         if (n > EHCI_MSC_MAX_SECTORS)
             n = EHCI_MSC_MAX_SECTORS;
-        if (!msc_read10(lba + off, (uint16_t) n))
-            return false;
+        if (!msc_read10(lba + off, (uint16_t) n)) {
+            ok = false;
+            break;
+        }
         memcpy((uint8_t *) buf + (size_t) off * 512, xfer + 0x9000,
                (size_t) n * 512);
         off += n;
     }
-    return true;
+    ehci_unlock();
+    return ok;
 }
 
 bool ehci_msc_write(uint32_t lba, uint32_t count, const void *buf)
 {
     if (!msc_ready || count == 0)
         return false;
+    ehci_lock();
+    bool ok = true;
+
     for (uint32_t off = 0; off < count;) {
         uint32_t n = count - off;
 
@@ -831,9 +944,12 @@ bool ehci_msc_write(uint32_t lba, uint32_t count, const void *buf)
             n = EHCI_MSC_MAX_SECTORS;
         memcpy(xfer + 0x9000, (const uint8_t *) buf + (size_t) off * 512,
                (size_t) n * 512);
-        if (!msc_write10(lba + off, (uint16_t) n))
-            return false;
+        if (!msc_write10(lba + off, (uint16_t) n)) {
+            ok = false;
+            break;
+        }
         off += n;
     }
-    return true;
+    ehci_unlock();
+    return ok;
 }

@@ -77,6 +77,9 @@ static void usb_delay_ms(uint32_t ms)
 #define PORTSC_PP           (1u << 9)
 #define PORTSC_CSC          (1u << 17)
 #define PORTSC_PRC          (1u << 21)
+#define PORTSC_CHANGE_BITS  ((1u << 17) | (1u << 18) | (1u << 19) \
+                             | (1u << 20) | (1u << 21) | (1u << 22) \
+                             | (1u << 23))
 
 /* TRB types. */
 #define TRB_NORMAL          1
@@ -218,9 +221,13 @@ static uint64_t ctrl_buf_phys;
 typedef struct {
     bool used;
     uint8_t slot;
+    uint8_t port;
     uint8_t dci;
     uint16_t max_packet;
     uint8_t protocol;
+    uint8_t kbd_prev[8];
+    bool kbd_caps;
+    bool kbd_prev_super;
     xhci_trb_t *ring;
     uint64_t ring_phys;
     uint32_t enq;
@@ -258,28 +265,44 @@ static struct {
     uint8_t speed;              /* USB speed for re-addressing */
     uint8_t cfg_value;          /* bConfigurationValue */
     uint8_t iface;              /* mass-storage bInterfaceNumber */
+    xhci_dev_ctx_t *dev_ctx;
 } msc;
 
 /* The block path issues MSC commands from several processes; one BOT pipe
  * cannot interleave. Serialise with a sleeping mutex (busy flag). */
-static volatile int msc_busy;
+static volatile int usb_busy;
 
-static void msc_lock(void)
+static void usb_bus_lock(void)
 {
-    while (__atomic_test_and_set(&msc_busy, __ATOMIC_ACQUIRE))
+    while (__atomic_test_and_set(&usb_busy, __ATOMIC_ACQUIRE))
         usb_delay_ms(1);
 }
 
-static void msc_unlock(void)
+static void usb_bus_unlock(void)
 {
-    __atomic_clear(&msc_busy, __ATOMIC_RELEASE);
+    __atomic_clear(&usb_busy, __ATOMIC_RELEASE);
+}
+
+static void *dma_alloc(uint64_t size, uint64_t * phys);
+static void dma_free(void *virt, uint64_t size)
+{
+    if (virt == NULL)
+        return;
+    pmm_free(VIRT_TO_PHYS((uint64_t) virt), NUM_PAGES(size), __func__,
+             __LINE__);
 }
 
 static bool xhci_inited;
+static bool xhci_ready;
+static bool port_ignored[256];
+static uint8_t port_fail_wait[256];
+static void hid_arm(hid_t * d);
 
 /* Set once the bring-up thread finished enumerating (successfully or not), so
  * a consumer can wait for the mass-storage device instead of racing startup. */
 static volatile bool usb_bringup_done;
+static int usb_hotplug_wait_key;
+static int ch340_wait_key;
 
 /* The HID thread and the mass-storage transfers share one event ring, so a
  * single locked drain serves both. */
@@ -423,6 +446,15 @@ static uint32_t send_command(uint8_t slot, uint32_t type, uint64_t param,
     asm volatile ("mfence":::"memory");
     ring_doorbell(0, 0);
     return wait_command(slot_out);
+}
+
+static void release_slot(uint8_t slot)
+{
+    if (slot == 0)
+        return;
+    (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
+    if (dcbaa != NULL && slot <= max_slots)
+        dcbaa[slot] = 0;
 }
 
 /* Reset one endpoint (clears halt, resets the data toggle). */
@@ -868,7 +900,8 @@ static void msc_recover_full(void)
 
     /* Free the old slot and reset only this port. Other devices on the bus
      * keep their slots and endpoints. */
-    (void) send_command(msc.slot, TRB_DISABLE_SLOT, 0, NULL);
+    release_slot(msc.slot);
+    msc.slot = 0;
     msc.ready = false;
 
     /* A wedged USB3 stick may ignore RxDetect. Power-cycle just this port so
@@ -901,10 +934,13 @@ static void msc_recover_full(void)
     if (cc != CC_SUCCESS || slot == 0)
         return;
 
-    xhci_dev_ctx_t *dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
+    if (msc.dev_ctx == NULL)
+        msc.dev_ctx = dma_alloc(sizeof(*msc.dev_ctx), NULL);
+    xhci_dev_ctx_t *dev_ctx = msc.dev_ctx;
 
     if (dev_ctx == NULL)
         return;
+    memset(dev_ctx, 0, sizeof(*dev_ctx));
     cc = address_device(slot, msc.port, speed, dev_ctx);
     klogi("USB: msc recover address cc=%u\n", (uint32_t) cc);
     if (cc != CC_SUCCESS)
@@ -1237,7 +1273,7 @@ bool usb_msc_read(uint32_t lba, uint32_t count, void *buf)
     if (count == 0 || max == 0)
         return false;
 
-    msc_lock();
+    usb_bus_lock();
     bool ok = true;
 
     /* One BOT command moves up to the bounce-buffer cap (64 KiB on a
@@ -1255,7 +1291,7 @@ bool usb_msc_read(uint32_t lba, uint32_t count, void *buf)
                (size_t) n * 512);
         off += n;
     }
-    msc_unlock();
+    usb_bus_unlock();
     return ok;
 }
 
@@ -1269,7 +1305,7 @@ bool usb_msc_write(uint32_t lba, uint32_t count, const void *buf)
     if (count == 0 || max == 0)
         return false;
 
-    msc_lock();
+    usb_bus_lock();
     bool ok = true;
 
     for (uint32_t off = 0; off < count;) {
@@ -1285,7 +1321,7 @@ bool usb_msc_write(uint32_t lba, uint32_t count, const void *buf)
         }
         off += n;
     }
-    msc_unlock();
+    usb_bus_unlock();
     return ok;
 }
 
@@ -1321,7 +1357,7 @@ static bool xhci_route_usb2(pci_device_t *dev)
  * emit logs. Only TX is implemented; the chip is set to 115200 8N1 with the
  * vendor requests Linux's ch341.c uses. */
 static struct {
-    bool present;
+    volatile bool present;
     uint8_t slot;
     uint8_t out_dci;
     uint8_t burst;
@@ -1333,6 +1369,8 @@ static struct {
     uint8_t *tx;
     uint64_t tx_phys;
     uint32_t tx_cap;
+    uint8_t port;
+    xhci_dev_ctx_t *dev_ctx;
 } ch340;
 
 /* Large enough to hold the kernel log produced before the USB serial adapter
@@ -1456,11 +1494,20 @@ static _Noreturn void ch340_thread(pid_t pid)
 {
     (void) pid;
     for (;;) {
+        sched_wait_key_begin(&ch340_wait_key);
+        sched_wait_key_commit_infinite();
+        if (!ch340.present)
+            continue;
+        usb_bus_lock();
+        if (!ch340.present) {
+            usb_bus_unlock();
+            continue;
+        }
         uint32_t tail = ch340_tail;
         uint32_t head = ch340_head;
 
         if (tail == head) {
-            sched_sleep(1);
+            usb_bus_unlock();
             continue;
         }
         uint32_t n = 0;
@@ -1480,31 +1527,37 @@ static _Noreturn void ch340_thread(pid_t pid)
         (void) wait_transfer_from(ch340.slot, ch340.out_dci, mark);
         /* Drop the chunk even on failure instead of retrying forever. */
         ch340_tail = tail;
-        sched_sleep(1);
+        usb_bus_unlock();
     }
 }
 
-static void ch340_setup(uint16_t vid, uint8_t slot, uint8_t cfg_value,
-                        uint8_t out_addr, uint16_t out_pkt, uint8_t burst)
+static bool ch340_setup(uint16_t vid, uint8_t port, uint8_t slot,
+                        uint8_t cfg_value, uint8_t out_addr, uint16_t out_pkt,
+                        uint8_t burst, xhci_dev_ctx_t * dev_ctx)
 {
     if (ch340.present)
-        return;
+        return false;
     if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0) != CC_SUCCESS) {
         kloge("USB: CH340 set configuration failed\n");
-        return;
+        return false;
     }
-    ch340.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
-                               &ch340.out_ring_phys);
-    ch340.tx_cap = 64;
-    ch340.tx = dma_alloc(ch340.tx_cap, &ch340.tx_phys);
+    if (ch340.out_ring == NULL)
+        ch340.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
+                                   &ch340.out_ring_phys);
+    if (ch340.tx == NULL) {
+        ch340.tx_cap = 128;
+        ch340.tx = dma_alloc(ch340.tx_cap, &ch340.tx_phys);
+    }
     if (ch340.out_ring == NULL || ch340.tx == NULL)
-        return;
+        return false;
     ch340.slot = slot;
+    ch340.port = port;
     ch340.out_dci = (uint8_t) (2 * (out_addr & 0x0f));
     ch340.out_pkt = out_pkt;
     ch340.burst = burst;
     ch340.out_enq = 0;
     ch340.out_cycle = 1;
+    memset(ch340.out_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
     if (vid == 0x0403)
         ftdi_configure(slot);
     else
@@ -1512,11 +1565,595 @@ static void ch340_setup(uint16_t vid, uint8_t slot, uint8_t cfg_value,
     if (!ch340_configure_ep(slot, ch340.out_dci, out_pkt, burst,
                             ch340.out_ring_phys)) {
         kloge("USB: CH340 endpoint configure failed\n");
-        return;
+        ch340.slot = 0;
+        ch340.port = 0;
+        return false;
     }
+    ch340.dev_ctx = dev_ctx;
     ch340.present = true;
     klogi("USB: serial at 115200 8N1 (%s, slot %u)\n",
           vid == 0x0403 ? "FTDI" : "CH34x", slot);
+    return true;
+}
+
+enum {
+    USB_ENUM_FAILED = 0,
+    USB_ENUM_IGNORED,
+    USB_ENUM_ATTACHED,
+};
+
+static int usb_enumerate_port(uint8_t port)
+{
+    uint8_t port_speed = 0;
+    uint8_t slot = 0;
+    uint8_t speed = 0;
+    uint8_t *desc = ctrl_buf;
+    xhci_dev_ctx_t *dev_ctx = NULL;
+    bool addressed = false;
+    uint32_t scan_sc = mmio_rd(op_base + OP_PORTSC(port));
+    bool present = (scan_sc & PORTSC_CCS) != 0;
+    uint8_t scan_speed = (uint8_t) ((scan_sc >> 10) & 0x0f);
+
+    if (present)
+        klogi("USB: port %u scan portsc %08x\n", (uint32_t) port, scan_sc);
+
+    /* A flaky USB2/USB3 device can miss the first Address Device or the
+     * first descriptor read. Reset the port and run the whole handshake
+     * again before giving up, so an intermittent miss does not drop the
+     * device (or the boot disk) for the session. Low-speed ports are dead
+     * endpoints on laptop controllers and their descriptor timeouts would
+     * otherwise delay boot by several seconds. */
+    int max_attempts = (scan_speed >= 2) ? 3 : 1;
+
+    for (int attempt = 0; attempt < max_attempts && !addressed; attempt++) {
+        if (attempt == 2 && present) {
+            /* Last resort: a soft port reset can leave a flaky stick
+             * disconnected. Power-cycle the port like a physical re-plug
+             * and wait for the device to report connection again, then fall
+             * through to the normal reset and address on this attempt. */
+            if (slot != 0) {
+                release_slot(slot);
+                slot = 0;
+            }
+            uint32_t rsc = mmio_rd(op_base + OP_PORTSC(port));
+            uint32_t rkp = rsc & (PORTSC_PP | (1u << 25) | (1u << 26)
+                                  | (1u << 27) | (1u << 30));
+
+            klogi("USB: port %u recovery power-cycle portsc %08x\n",
+                  (uint32_t) port, rsc);
+            mmio_wr(op_base + OP_PORTSC(port), rkp & ~PORTSC_PP);
+            usb_delay_ms(300);
+            mmio_wr(op_base + OP_PORTSC(port), rkp | PORTSC_PP);
+
+            bool back = false;
+
+            for (int32_t i = 0; i < 50; i++) {
+                usb_delay_ms(50);
+                if (mmio_rd(op_base + OP_PORTSC(port)) & PORTSC_CCS) {
+                    back = true;
+                    break;
+                }
+            }
+            klogi("USB: port %u recovery %s portsc %08x\n",
+                  (uint32_t) port, back ? "reconnected" : "absent",
+                  mmio_rd(op_base + OP_PORTSC(port)));
+            if (!back)
+                break;
+        }
+        if (attempt > 0 && slot != 0) {
+            release_slot(slot);
+            slot = 0;
+        }
+
+        if (!port_reset(port, &port_speed)) {
+            klogi("USB: port %u port_reset failed\n", (uint32_t) port);
+            continue;       /* reset failed or link dropped; retry it */
+        }
+        klogi("USB: port %u port_reset ok speed=%u, enable_slot\n",
+              (uint32_t) port, (uint32_t) port_speed);
+
+        /* Give the device time to settle after the port reset. */
+        usb_delay_ms(attempt > 0 ? 60 : 100);
+
+        /* The commands share one EP0 ring; reinit it per device. */
+        memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+        ep0_enq = 0;
+        ep0_cycle = 1;
+
+        slot = 0;
+        uint32_t slot_cc = send_command(0, TRB_ENABLE_SLOT, 0, &slot);
+
+        if (slot_cc != CC_SUCCESS || slot == 0) {
+            kloge("USB: enable slot on port %u failed cc %u\n", port,
+                  slot_cc);
+            continue;       /* retry */
+        }
+
+        uint8_t first = (port_speed >= 1 && port_speed <= 4)
+            ? port_speed : 4;
+
+        speed = first;
+
+        for (uint32_t ci = 0; ci < 4 && !addressed; ci++) {
+            if (dev_ctx == NULL)
+                dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
+            if (dev_ctx == NULL)
+                break;
+            memset(dev_ctx, 0, sizeof(*dev_ctx));
+            memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+            ep0_enq = 0;
+            ep0_cycle = 1;
+            speed = (uint8_t) (first - ci);
+            if (speed < 1)
+                break;
+
+            /* A SuperSpeed device waking from U2 can answer the first
+             * Address Device with a transaction error; retry the same
+             * speed briefly before falling back to a slower one. */
+            uint32_t addr_cc = 0;
+
+            for (int32_t r = 0; r < 3; r++) {
+                addr_cc = address_device(slot, port, speed, dev_ctx);
+                if (addr_cc == CC_SUCCESS)
+                    break;
+                usb_delay_ms(10);
+            }
+
+            if (addr_cc != CC_SUCCESS) {
+                klogi("USB: port %u speed %u address cc %u\n", port,
+                      speed, addr_cc);
+                continue;
+            }
+
+            /* A low-speed device can answer only after its port reset
+             * settles. */
+            usb_delay_ms(50);
+            uint32_t dcc = control_xfer_retry(slot, 0x80, 6, 1 << 8, 0, 18,
+                                              ctrl_buf_phys);
+
+            if (dcc == CC_SUCCESS && desc[0] == 18) {
+                addressed = true;
+            } else {
+                klogw("USB: port %u speed %u descriptor cc %u len %u\n",
+                      port, speed, dcc, (uint32_t)desc[0]);
+            }
+            break;
+        }
+    }
+
+    if (!addressed) {
+        kloge("USB: address device port %u failed\n", port);
+        if (slot != 0)
+            release_slot(slot);
+        if (dev_ctx != NULL)
+            dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+    klogi("USB: port %u addressed as slot %u (speed %u)\n", port, slot,
+          speed);
+
+    klogi("USB: port %u idVendor %02x%02x idProduct %02x%02x maxpkt %u\n",
+          port, desc[9], desc[8], desc[11], desc[10], desc[7]);
+
+    uint16_t vid = (uint16_t) (desc[8] | (desc[9] << 8));
+    uint16_t pid = (uint16_t) (desc[10] | (desc[11] << 8));
+
+    /* Configuration descriptor: read the 9-byte header to learn
+     * wTotalLength, then read exactly that many bytes. A large single
+     * control read of 255 bytes fails on real controllers, and a stalled
+     * transfer can leave the bounce buffer holding stale bytes, which once
+     * classified a U-Disk as an audio device. Validate the header and the
+     * length, retry, then parse only within the reported size. */
+    uint32_t cfg_cc = 0;
+    uint16_t cfg_total = 0;
+    bool cfg_ok = false;
+
+    for (uint32_t attempt = 0; attempt < 6; attempt++) {
+        cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, 9,
+                                    ctrl_buf_phys);
+        if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2) {
+            usb_delay_ms(3);
+            continue;
+        }
+
+        cfg_total = (uint16_t) (desc[2] | (desc[3] << 8));
+        if (cfg_total < 9 || cfg_total > 255) {
+            usb_delay_ms(3);
+            continue;
+        }
+
+        cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, cfg_total,
+                                    ctrl_buf_phys);
+        if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2
+            || (uint16_t) (desc[2] | (desc[3] << 8)) != cfg_total) {
+            usb_delay_ms(3);
+            continue;
+        }
+
+        /* A transfer can report success yet return stale bytes. Walk the
+         * descriptor chain: every bLength must be sane and the walk must
+         * land exactly on wTotalLength, and at least one interface must be
+         * present. A garbage read fails this, so read again. This is what
+         * stops a U-Disk from being classified as an audio device. */
+        uint32_t off = 0;
+        bool chain_ok = true;
+        bool has_iface = false;
+
+        while (off < cfg_total) {
+            uint8_t len = desc[off];
+            uint8_t dt = desc[off + 1];
+
+            if (len < 2 || off + len > cfg_total) {
+                chain_ok = false;
+                break;
+            }
+            if (dt == 4)
+                has_iface = true;
+            off += len;
+        }
+
+        if (chain_ok && off == cfg_total && has_iface) {
+            cfg_ok = true;
+            break;
+        }
+
+        usb_delay_ms(3);
+    }
+    /* A transfer can report success yet leave the bounce buffer stale. Do
+     * not parse a descriptor that never passed validation: classify the
+     * device only from a buffer whose header and length check out. */
+    if (!cfg_ok) {
+        kloge("USB: config descriptor on port %u invalid (cc %u total %u)\n",
+              port, cfg_cc, cfg_total);
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+
+    uint16_t total = (uint16_t) (desc[2] | (desc[3] << 8));
+    uint8_t cfg_value = desc[5];
+    uint8_t hid_iface = 0;
+    uint8_t hid_proto = 0;
+    uint8_t hid_interval = 0;
+    uint8_t hid_ep_addr = 0;
+    uint16_t hid_max_packet = 0;
+    uint8_t iface_class = desc[5];  /* bDeviceClass as the fallback */
+    bool have_iface = false;
+    bool have_hid = false;
+    bool found = false;
+    bool have_msc = false;
+    uint8_t msc_sub = 0, msc_proto = 0;
+    uint8_t msc_iface = 0;
+    uint8_t msc_out_addr = 0, msc_in_addr = 0;
+    uint16_t msc_out_pkt = 0, msc_in_pkt = 0;
+    uint8_t msc_out_burst = 0, msc_in_burst = 0;
+    int32_t msc_last_ep = 0;
+    uint8_t ch340_out_addr = 0;
+    uint16_t ch340_out_pkt = 0;
+
+    for (uint32_t off = 0; off + 1 < total;) {
+        uint8_t len = desc[off];
+        uint8_t dtype = desc[off + 1];
+
+        if (len < 2 || (uint32_t) off + len > total)
+            break;
+        if (dtype == 4) {           /* interface */
+            if (!have_iface) {
+                iface_class = desc[off + 5];
+                have_iface = true;
+            }
+            have_hid = (desc[off + 5] == 3);
+            have_msc = (desc[off + 5] == 8);
+            if (have_hid) {
+                hid_iface = desc[off + 2];
+                hid_proto = desc[off + 7];  /* 1 keyboard, 2 mouse */
+            }
+            if (have_msc) {
+                msc_sub = desc[off + 6];
+                msc_proto = desc[off + 7];
+                msc_iface = desc[off + 2];
+            }
+        } else if (dtype == 5) {    /* endpoint */
+            uint8_t addr = desc[off + 2];
+            uint8_t attr = desc[off + 3] & 0x3;
+            uint16_t pkt = (uint16_t) (desc[off + 4]
+                                       | (desc[off + 5] << 8));
+
+            if (have_hid && (addr & 0x80) && attr == 3) {
+                hid_ep_addr = addr;
+                hid_interval = desc[off + 6];
+                hid_max_packet = pkt;
+                found = true;
+                break;
+            }
+            if (have_msc && attr == 2) {
+                if (addr & 0x80) {
+                    msc_in_addr = addr;
+                    msc_in_pkt = pkt;
+                    msc_last_ep = 1;
+                } else {
+                    msc_out_addr = addr;
+                    msc_out_pkt = pkt;
+                    msc_last_ep = 2;
+                }
+            }
+            if (attr == 2 && !(addr & 0x80)) {
+                ch340_out_addr = addr;
+                ch340_out_pkt = pkt;
+            }
+        } else if (dtype == 0x30) { /* SuperSpeed endpoint companion */
+            if (msc_last_ep == 1)
+                msc_in_burst = desc[off + 2] & 0x0f;
+            else if (msc_last_ep == 2)
+                msc_out_burst = desc[off + 2] & 0x0f;
+        }
+        off += len;
+    }
+
+    if (usb_serial_supported(vid, pid) && ch340_out_addr != 0) {
+        if (ch340.present) {
+            klogi("USB: port %u serial ignored, one present\n",
+                  (uint32_t) port);
+            release_slot(slot);
+            dma_free(dev_ctx, sizeof(*dev_ctx));
+            return USB_ENUM_IGNORED;
+        }
+        if (ch340_setup(vid, port, slot, cfg_value, ch340_out_addr,
+                        ch340_out_pkt, 0, dev_ctx))
+            return USB_ENUM_ATTACHED;
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+
+    if (have_msc && msc_sub == 6 && msc_proto == 0x50
+        && msc_out_addr != 0 && msc_in_addr != 0) {
+        if (msc.ready || msc.port != 0) {
+            klogi("USB: port %u mass storage ignored, one in use\n",
+                  (uint32_t) port);
+            release_slot(slot);
+            dma_free(dev_ctx, sizeof(*dev_ctx));
+            return USB_ENUM_IGNORED;
+        }
+        if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0)
+            != CC_SUCCESS) {
+            kloge("USB: mass storage set configuration failed\n");
+            release_slot(slot);
+            dma_free(dev_ctx, sizeof(*dev_ctx));
+            return USB_ENUM_FAILED;
+        }
+        msc.slot = slot;
+        msc.port = port;
+        msc.speed = speed;
+        msc.cfg_value = cfg_value;
+        msc.iface = msc_iface;
+        msc.out_dci = (uint8_t) (2 * (msc_out_addr & 0x0f));
+        msc.in_dci = (uint8_t) (2 * (msc_in_addr & 0x0f) + 1);
+        msc.out_pkt = msc_out_pkt;
+        msc.in_pkt = msc_in_pkt;
+        msc.out_burst = msc_out_burst;
+        msc.in_burst = msc_in_burst;
+        msc.dev_ctx = dev_ctx;
+        if (msc.out_ring == NULL)
+            msc.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
+                                     &msc.out_ring_phys);
+        if (msc.in_ring == NULL)
+            msc.in_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
+                                    &msc.in_ring_phys);
+        if (msc.cbw == NULL)
+            msc.cbw = dma_alloc(31, &msc.cbw_phys);
+        if (msc.csw == NULL)
+            msc.csw = dma_alloc(13, &msc.csw_phys);
+        if (msc.data == NULL) {
+            msc.data_cap = 64 * 1024;
+            msc.data = dma_alloc(msc.data_cap, &msc.data_phys);
+        }
+        if (msc.out_ring == NULL || msc.in_ring == NULL
+            || msc.cbw == NULL || msc.csw == NULL || msc.data == NULL) {
+            kloge("USB: mass storage allocation failed\n");
+            msc.slot = 0;
+            msc.port = 0;
+            release_slot(slot);
+            if (msc.dev_ctx != NULL) {
+                dma_free(msc.dev_ctx, sizeof(*msc.dev_ctx));
+                msc.dev_ctx = NULL;
+            }
+            return USB_ENUM_FAILED;
+        }
+        msc.out_enq = 0;
+        msc.out_cycle = 1;
+        msc.in_enq = 0;
+        msc.in_cycle = 1;
+        msc.tag = 1;
+        memset(msc.out_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+        memset(msc.in_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+        if (msc_configure(slot, msc.out_dci, msc.out_pkt,
+                          msc.out_ring_phys, msc.in_dci, msc.in_pkt,
+                          msc.in_ring_phys)) {
+            if (msc_scsi_ready() && msc_read_capacity()) {
+                msc.ready = true;
+                klogi("USB: mass storage %u sectors (slot %u)\n",
+                      msc.sectors, slot);
+                msc_inquiry();
+            } else {
+                kloge("USB: mass storage SCSI init failed\n");
+            }
+            return USB_ENUM_ATTACHED;
+        }
+        kloge("USB: mass storage configure failed\n");
+        msc.slot = 0;
+        msc.port = 0;
+        release_slot(slot);
+        if (msc.dev_ctx != NULL) {
+            dma_free(msc.dev_ctx, sizeof(*msc.dev_ctx));
+            msc.dev_ctx = NULL;
+        }
+        return USB_ENUM_FAILED;
+    }
+
+    if (!found
+        || (hid_proto != HID_PROTO_KBD && hid_proto != HID_PROTO_MOUSE)) {
+        klogi("USB: port %u device %04x:%04x class %02x (%s)\n", port,
+              vid, pid, iface_class, usb_class_name(iface_class));
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_IGNORED;
+    }
+
+    hid_t *h = NULL;
+
+    for (int32_t hi = 0; hi < HID_MAX; hi++)
+        if (!hids[hi].used) {
+            h = &hids[hi];
+            break;
+        }
+    if (h == NULL) {
+        klogi("USB: port %u HID device ignored, %d slots in use\n",
+              port, nhids);
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_IGNORED;
+    }
+    if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0) != CC_SUCCESS) {
+        kloge("USB: set configuration on port %u failed\n", port);
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+    ctrl_buf[0] = 0;
+    control_xfer(slot, 0x21, 0x0b, 0, hid_iface, 1, ctrl_buf_phys);
+
+    uint16_t pkt = hid_max_packet ? hid_max_packet : 8;
+    uint8_t dci = (uint8_t) (2 * (hid_ep_addr & 0x0f)
+                             + ((hid_ep_addr & 0x80) ? 1 : 0));
+
+    if (h->ring == NULL)
+        h->ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
+                            &h->ring_phys);
+    if (h->buf == NULL)
+        h->buf = dma_alloc(256, &h->buf_phys);
+    if (h->ring == NULL || h->buf == NULL) {
+        kloge("USB: HID allocation on port %u failed\n", port);
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+    memset(h->ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
+    memset(h->buf, 0, 256);
+    if (!configure_endpoint(slot, dci, 1, pkt, h->ring_phys)) {
+        kloge("USB: configure endpoint on port %u failed\n", port);
+        release_slot(slot);
+        dma_free(dev_ctx, sizeof(*dev_ctx));
+        return USB_ENUM_FAILED;
+    }
+    if (h->dev_ctx != NULL)
+        dma_free(h->dev_ctx, sizeof(*h->dev_ctx));
+    h->slot = slot;
+    h->port = port;
+    h->dci = dci;
+    h->protocol = hid_proto;
+    h->max_packet = pkt > 256 ? 256 : pkt;
+    h->dev_ctx = dev_ctx;
+    h->enq = 0;
+    h->cycle = 1;
+    memset(h->kbd_prev, 0, sizeof(h->kbd_prev));
+    h->kbd_caps = false;
+    h->kbd_prev_super = false;
+    spinlock_acquire(&evt_lock);
+    h->used = true;
+    nhids++;
+    spinlock_release(&evt_lock);
+    hid_arm(h);
+    usb_hid_tick();
+    klogi("USB: HID %s on port %u ep 0x%02x dci %u (packet %u, interval %u)\n",
+          hid_proto == HID_PROTO_KBD ? "keyboard" : "pointer", port,
+          hid_ep_addr, h->dci, pkt, hid_interval);
+    return USB_ENUM_ATTACHED;
+}
+
+static bool port_has_device(uint8_t port)
+{
+    if (msc.port == port)
+        return true;
+    if (ch340.present && ch340.port == port)
+        return true;
+    for (int32_t i = 0; i < HID_MAX; i++)
+        if (hids[i].used && hids[i].port == port)
+            return true;
+    return false;
+}
+
+static void port_detach(uint8_t port)
+{
+    uint8_t hslot[HID_MAX];
+    xhci_dev_ctx_t *hctx[HID_MAX];
+    int hn = 0;
+    bool mouse = false;
+
+    spinlock_acquire(&evt_lock);
+    for (int32_t i = 0; i < HID_MAX; i++) {
+        hid_t *h = &hids[i];
+
+        if (!h->used || h->port != port)
+            continue;
+        h->used = false;
+        hslot[hn] = h->slot;
+        hctx[hn] = h->dev_ctx;
+        if (h->protocol == HID_PROTO_MOUSE)
+            mouse = true;
+        h->slot = 0;
+        h->port = 0;
+        h->dev_ctx = NULL;
+        hn++;
+        if (nhids > 0)
+            nhids--;
+    }
+    spinlock_release(&evt_lock);
+    for (int32_t i = 0; i < hn; i++) {
+        release_slot(hslot[i]);
+        dma_free(hctx[i], sizeof(*hctx[i]));
+    }
+    if (hn > 0)
+        klogw("USB: HID removed from port %u\n", (uint32_t) port);
+    if (mouse)
+        tty_server_deliver_pointer(0, 0, 0, 0);
+    if (ch340.present && ch340.port == port) {
+        uint8_t slot = ch340.slot;
+        xhci_dev_ctx_t *ctx = ch340.dev_ctx;
+
+        ch340.present = false;
+        ch340.slot = 0;
+        ch340.port = 0;
+        ch340.dev_ctx = NULL;
+        release_slot(slot);
+        dma_free(ctx, sizeof(*ctx));
+        klogw("USB: serial removed from port %u\n", (uint32_t) port);
+    }
+    if (msc.port == port) {
+        uint8_t slot = msc.slot;
+        xhci_dev_ctx_t *ctx = msc.dev_ctx;
+
+        msc.ready = false;
+        msc.slot = 0;
+        msc.port = 0;
+        msc.sectors = 0;
+        msc.dev_ctx = NULL;
+        release_slot(slot);
+        dma_free(ctx, sizeof(*ctx));
+        klogw("USB: mass storage removed from port %u\n", (uint32_t) port);
+    }
+}
+
+static void port_ack_change(uint8_t port, uint32_t sc)
+{
+    uint32_t change = sc & PORTSC_CHANGE_BITS;
+
+    if (change == 0)
+        return;
+    uint32_t keep = sc & (PORTSC_PP | (1u << 25) | (1u << 26)
+                          | (1u << 27) | (1u << 30));
+
+    mmio_wr(op_base + OP_PORTSC(port), keep | change);
 }
 
 void usb_hid_init(void)
@@ -1717,423 +2354,27 @@ void usb_hid_init(void)
     /* The boot device was configured by the firmware. A controller reset and
      * handoff drop the port state; give the link time to report CCS again. */
     usb_delay_ms(200);
+    xhci_ready = true;
 
     for (uint8_t port = 1; port <= max_ports; port++) {
-        uint8_t port_speed = 0;
-        uint8_t slot = 0;
-        uint8_t speed = 0;
-        uint8_t *desc = ctrl_buf;
-        xhci_dev_ctx_t *dev_ctx = NULL;
-        bool addressed = false;
-        uint32_t scan_sc = mmio_rd(op_base + OP_PORTSC(port));
-        bool present = (scan_sc & PORTSC_CCS) != 0;
-        uint8_t scan_speed = (uint8_t) ((scan_sc >> 10) & 0x0f);
+        uint32_t sc = mmio_rd(op_base + OP_PORTSC(port));
 
-        if (present)
-            klogi("USB: port %u scan portsc %08x\n", (uint32_t) port, scan_sc);
-
-        /* A flaky USB2/USB3 device can miss the first Address Device or the
-         * first descriptor read. Reset the port and run the whole handshake
-         * again before giving up, so an intermittent miss does not drop the
-         * device (or the boot disk) for the session. Low-speed ports are dead
-         * endpoints on laptop controllers and their descriptor timeouts would
-         * otherwise delay boot by several seconds. */
-        int max_attempts = (scan_speed >= 2) ? 3 : 1;
-
-        for (int attempt = 0; attempt < max_attempts && !addressed; attempt++) {
-            if (attempt == 2 && present) {
-                /* Last resort: a soft port reset can leave a flaky stick
-                 * disconnected. Power-cycle the port like a physical re-plug
-                 * and wait for the device to report connection again, then fall
-                 * through to the normal reset and address on this attempt. */
-                if (slot != 0) {
-                    (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
-                    slot = 0;
-                }
-                uint32_t rsc = mmio_rd(op_base + OP_PORTSC(port));
-                uint32_t rkp = rsc & (PORTSC_PP | (1u << 25) | (1u << 26)
-                                      | (1u << 27) | (1u << 30));
-
-                klogi("USB: port %u recovery power-cycle portsc %08x\n",
-                      (uint32_t) port, rsc);
-                mmio_wr(op_base + OP_PORTSC(port), rkp & ~PORTSC_PP);
-                usb_delay_ms(300);
-                mmio_wr(op_base + OP_PORTSC(port), rkp | PORTSC_PP);
-
-                bool back = false;
-
-                for (int32_t i = 0; i < 50; i++) {
-                    usb_delay_ms(50);
-                    if (mmio_rd(op_base + OP_PORTSC(port)) & PORTSC_CCS) {
-                        back = true;
-                        break;
-                    }
-                }
-                klogi("USB: port %u recovery %s portsc %08x\n",
-                      (uint32_t) port, back ? "reconnected" : "absent",
-                      mmio_rd(op_base + OP_PORTSC(port)));
-                if (!back)
-                    break;
-            }
-            if (attempt > 0 && slot != 0)
-                (void) send_command(slot, TRB_DISABLE_SLOT, 0, NULL);
-
-            if (!port_reset(port, &port_speed)) {
-                klogi("USB: port %u port_reset failed\n", (uint32_t) port);
-                continue;       /* reset failed or link dropped; retry it */
-            }
-            klogi("USB: port %u port_reset ok speed=%u, enable_slot\n",
-                  (uint32_t) port, (uint32_t) port_speed);
-
-            /* Give the device time to settle after the port reset. */
-            usb_delay_ms(attempt > 0 ? 60 : 100);
-
-            /* The commands share one EP0 ring; reinit it per device. */
-            memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
-            ep0_enq = 0;
-            ep0_cycle = 1;
-
-            slot = 0;
-            uint32_t slot_cc = send_command(0, TRB_ENABLE_SLOT, 0, &slot);
-
-            if (slot_cc != CC_SUCCESS || slot == 0) {
-                kloge("USB: enable slot on port %u failed cc %u\n", port,
-                      slot_cc);
-                continue;       /* retry */
-            }
-
-            uint8_t first = (port_speed >= 1 && port_speed <= 4)
-                ? port_speed : 4;
-
-            speed = first;
-
-            for (uint32_t ci = 0; ci < 4 && !addressed; ci++) {
-                dev_ctx = dma_alloc(sizeof(*dev_ctx), NULL);
-
-                if (dev_ctx == NULL)
-                    break;
-
-                memset(ep0_ring, 0, (RING_NUM + 1) * sizeof(xhci_trb_t));
-                ep0_enq = 0;
-                ep0_cycle = 1;
-                speed = (uint8_t) (first - ci);
-                if (speed < 1)
-                    break;
-
-                /* A SuperSpeed device waking from U2 can answer the first
-                 * Address Device with a transaction error; retry the same
-                 * speed briefly before falling back to a slower one. */
-                uint32_t addr_cc = 0;
-
-                for (int32_t r = 0; r < 3; r++) {
-                    addr_cc = address_device(slot, port, speed, dev_ctx);
-                    if (addr_cc == CC_SUCCESS)
-                        break;
-                    usb_delay_ms(10);
-                }
-
-                if (addr_cc != CC_SUCCESS) {
-                    klogi("USB: port %u speed %u address cc %u\n", port,
-                          speed, addr_cc);
-                    continue;
-                }
-
-                /* A low-speed device can answer only after its port reset
-                 * settles. */
-                usb_delay_ms(50);
-                uint32_t dcc = control_xfer_retry(slot, 0x80, 6, 1 << 8, 0, 18,
-                                                  ctrl_buf_phys);
-
-                if (dcc == CC_SUCCESS && desc[0] == 18) {
-                    addressed = true;
-                } else {
-                    klogw("USB: port %u speed %u descriptor cc %u len %u\n",
-                          port, speed, dcc, (uint32_t)desc[0]);
-                }
-                break;
-            }
-        }
-
-        if (!addressed) {
-            kloge("USB: address device port %u failed\n", port);
+        if (!(sc & PORTSC_CCS))
             continue;
+        int r = usb_enumerate_port(port);
+
+        if (r == USB_ENUM_IGNORED)
+            port_ignored[port] = true;
+        else if (r == USB_ENUM_FAILED)
+            port_fail_wait[port] = 120;
+        else {
+            port_ignored[port] = false;
+            port_fail_wait[port] = 0;
         }
-        klogi("USB: port %u addressed as slot %u (speed %u)\n", port, slot,
-              speed);
-
-        klogi("USB: port %u idVendor %02x%02x idProduct %02x%02x maxpkt %u\n",
-              port, desc[9], desc[8], desc[11], desc[10], desc[7]);
-
-        uint16_t vid = (uint16_t) (desc[8] | (desc[9] << 8));
-        uint16_t pid = (uint16_t) (desc[10] | (desc[11] << 8));
-
-        /* Configuration descriptor: read the 9-byte header to learn
-         * wTotalLength, then read exactly that many bytes. A large single
-         * control read of 255 bytes fails on real controllers, and a stalled
-         * transfer can leave the bounce buffer holding stale bytes, which once
-         * classified a U-Disk as an audio device. Validate the header and the
-         * length, retry, then parse only within the reported size. */
-        uint32_t cfg_cc = 0;
-        uint16_t cfg_total = 0;
-        bool cfg_ok = false;
-
-        for (uint32_t attempt = 0; attempt < 6; attempt++) {
-            cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, 9,
-                                        ctrl_buf_phys);
-            if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2) {
-                usb_delay_ms(3);
-                continue;
-            }
-
-            cfg_total = (uint16_t) (desc[2] | (desc[3] << 8));
-            if (cfg_total < 9 || cfg_total > 255) {
-                usb_delay_ms(3);
-                continue;
-            }
-
-            cfg_cc = control_xfer_retry(slot, 0x80, 6, 2 << 8, 0, cfg_total,
-                                        ctrl_buf_phys);
-            if (cfg_cc != CC_SUCCESS || desc[0] != 9 || desc[1] != 2
-                || (uint16_t) (desc[2] | (desc[3] << 8)) != cfg_total) {
-                usb_delay_ms(3);
-                continue;
-            }
-
-            /* A transfer can report success yet return stale bytes. Walk the
-             * descriptor chain: every bLength must be sane and the walk must
-             * land exactly on wTotalLength, and at least one interface must be
-             * present. A garbage read fails this, so read again. This is what
-             * stops a U-Disk from being classified as an audio device. */
-            uint32_t off = 0;
-            bool chain_ok = true;
-            bool has_iface = false;
-
-            while (off < cfg_total) {
-                uint8_t len = desc[off];
-                uint8_t dt = desc[off + 1];
-
-                if (len < 2 || off + len > cfg_total) {
-                    chain_ok = false;
-                    break;
-                }
-                if (dt == 4)
-                    has_iface = true;
-                off += len;
-            }
-
-            if (chain_ok && off == cfg_total && has_iface) {
-                cfg_ok = true;
-                break;
-            }
-
-            usb_delay_ms(3);
-        }
-        /* A transfer can report success yet leave the bounce buffer stale. Do
-         * not parse a descriptor that never passed validation: classify the
-         * device only from a buffer whose header and length check out. */
-        if (!cfg_ok) {
-            kloge("USB: config descriptor on port %u invalid (cc %u total %u)\n",
-                  port, cfg_cc, cfg_total);
-            continue;
-        }
-
-        uint16_t total = (uint16_t) (desc[2] | (desc[3] << 8));
-        uint8_t cfg_value = desc[5];
-        uint8_t hid_iface = 0;
-        uint8_t hid_proto = 0;
-        uint8_t hid_interval = 0;
-        uint8_t hid_ep_addr = 0;
-        uint16_t hid_max_packet = 0;
-        uint8_t iface_class = desc[5];  /* bDeviceClass as the fallback */
-        bool have_iface = false;
-        bool have_hid = false;
-        bool found = false;
-        bool have_msc = false;
-        uint8_t msc_sub = 0, msc_proto = 0;
-        uint8_t msc_iface = 0;
-        uint8_t msc_out_addr = 0, msc_in_addr = 0;
-        uint16_t msc_out_pkt = 0, msc_in_pkt = 0;
-        uint8_t msc_out_burst = 0, msc_in_burst = 0;
-        int32_t msc_last_ep = 0;
-        uint8_t ch340_out_addr = 0;
-        uint16_t ch340_out_pkt = 0;
-
-        for (uint32_t off = 0; off + 1 < total;) {
-            uint8_t len = desc[off];
-            uint8_t dtype = desc[off + 1];
-
-            if (len < 2 || (uint32_t) off + len > total)
-                break;
-            if (dtype == 4) {           /* interface */
-                if (!have_iface) {
-                    iface_class = desc[off + 5];
-                    have_iface = true;
-                }
-                have_hid = (desc[off + 5] == 3);
-                have_msc = (desc[off + 5] == 8);
-                if (have_hid) {
-                    hid_iface = desc[off + 2];
-                    hid_proto = desc[off + 7];  /* 1 keyboard, 2 mouse */
-                }
-                if (have_msc) {
-                    msc_sub = desc[off + 6];
-                    msc_proto = desc[off + 7];
-                    msc_iface = desc[off + 2];
-                }
-            } else if (dtype == 5) {    /* endpoint */
-                uint8_t addr = desc[off + 2];
-                uint8_t attr = desc[off + 3] & 0x3;
-                uint16_t pkt = (uint16_t) (desc[off + 4]
-                                           | (desc[off + 5] << 8));
-
-                if (have_hid && (addr & 0x80) && attr == 3) {
-                    hid_ep_addr = addr;
-                    hid_interval = desc[off + 6];
-                    hid_max_packet = pkt;
-                    found = true;
-                    break;
-                }
-                if (have_msc && attr == 2) {
-                    if (addr & 0x80) {
-                        msc_in_addr = addr;
-                        msc_in_pkt = pkt;
-                        msc_last_ep = 1;
-                    } else {
-                        msc_out_addr = addr;
-                        msc_out_pkt = pkt;
-                        msc_last_ep = 2;
-                    }
-                }
-                if (attr == 2 && !(addr & 0x80)) {
-                    ch340_out_addr = addr;
-                    ch340_out_pkt = pkt;
-                }
-            } else if (dtype == 0x30) { /* SuperSpeed endpoint companion */
-                if (msc_last_ep == 1)
-                    msc_in_burst = desc[off + 2] & 0x0f;
-                else if (msc_last_ep == 2)
-                    msc_out_burst = desc[off + 2] & 0x0f;
-            }
-            off += len;
-        }
-
-        if (usb_serial_supported(vid, pid) && ch340_out_addr != 0
-            && !ch340.present) {
-            ch340_setup(vid, slot, cfg_value, ch340_out_addr, ch340_out_pkt, 0);
-            continue;
-        }
-
-        /* USB mass storage, Bulk-Only Transport. */
-        if (have_msc && msc_sub == 6 && msc_proto == 0x50
-            && msc_out_addr != 0 && msc_in_addr != 0 && !msc.ready) {
-            if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0) != CC_SUCCESS) {
-                kloge("USB: mass storage set configuration failed\n");
-                continue;
-            }
-
-            msc.slot = slot;
-            msc.port = port;
-            msc.speed = speed;
-            msc.cfg_value = cfg_value;
-            msc.iface = msc_iface;
-            msc.out_dci = (uint8_t) (2 * (msc_out_addr & 0x0f));
-            msc.in_dci = (uint8_t) (2 * (msc_in_addr & 0x0f) + 1);
-            msc.out_pkt = msc_out_pkt;
-            msc.in_pkt = msc_in_pkt;
-            msc.out_burst = msc_out_burst;
-            msc.in_burst = msc_in_burst;
-            msc.out_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
-                                     &msc.out_ring_phys);
-
-            msc.in_ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t),
-                                    &msc.in_ring_phys);
-            msc.cbw = dma_alloc(31, &msc.cbw_phys);
-            msc.csw = dma_alloc(13, &msc.csw_phys);
-            msc.data_cap = 64 * 1024;
-            msc.data = dma_alloc(msc.data_cap, &msc.data_phys);
-            msc.out_enq = 0;
-            msc.out_cycle = 1;
-            msc.in_enq = 0;
-            msc.in_cycle = 1;
-            msc.tag = 1;
-
-            if (msc.out_ring != NULL && msc.in_ring != NULL
-                && msc.cbw != NULL && msc.csw != NULL && msc.data != NULL
-                && msc_configure(slot, msc.out_dci, msc.out_pkt,
-                                 msc.out_ring_phys, msc.in_dci, msc.in_pkt,
-                                 msc.in_ring_phys)) {
-                if (msc_scsi_ready() && msc_read_capacity()) {
-                    msc.ready = true;
-                    klogi("USB: mass storage %u sectors (slot %u)\n",
-                          msc.sectors, slot);
-                    msc_inquiry();
-                } else {
-                    kloge("USB: mass storage SCSI init failed\n");
-                }
-            } else {
-                kloge("USB: mass storage configure failed\n");
-            }
-            continue;
-        }
-
-        if (!found
-            || (hid_proto != HID_PROTO_KBD && hid_proto != HID_PROTO_MOUSE)) {
-            klogi("USB: port %u device %04x:%04x class %02x (%s)\n", port,
-                  vid, pid, iface_class, usb_class_name(iface_class));
-            continue;
-        }
-
-        if (nhids >= HID_MAX) {
-            klogi("USB: port %u HID device ignored, %d slots in use\n",
-                  port, nhids);
-            continue;
-        }
-
-        if (control_xfer(slot, 0x00, 9, cfg_value, 0, 0, 0) != CC_SUCCESS) {
-            kloge("USB: set configuration on port %u failed\n", port);
-            continue;
-        }
-
-        /* HID SET_PROTOCOL(boot). */
-        ctrl_buf[0] = 0;
-        control_xfer(slot, 0x21, 0x0b, 0, hid_iface, 1, ctrl_buf_phys);
-
-        hid_t *h = &hids[nhids];
-        uint16_t pkt = hid_max_packet ? hid_max_packet : 8;
-
-        h->slot = slot;
-        /* DCI = 2 * endpoint number + direction (IN = 1). */
-        h->dci = (uint8_t) (2 * (hid_ep_addr & 0x0f)
-                            + ((hid_ep_addr & 0x80) ? 1 : 0));
-        h->protocol = hid_proto;
-        h->max_packet = pkt;
-        h->dev_ctx = dev_ctx;
-        h->ring = dma_alloc((RING_NUM + 1) * sizeof(xhci_trb_t), &h->ring_phys);
-        h->buf = dma_alloc(pkt, &h->buf_phys);
-        h->enq = 0;
-        h->cycle = 1;
-
-        if (h->ring == NULL || h->buf == NULL
-            || !configure_endpoint(slot, h->dci, 1,
-                                   pkt, h->ring_phys)) {
-            kloge("USB: configure endpoint on port %u failed\n", port);
-            continue;
-        }
-
-        h->used = true;
-        nhids++;
-        klogi("USB: HID %s on port %u ep 0x%02x dci %u (packet %u, interval %u)\n",
-              hid_proto == HID_PROTO_KBD ? "keyboard" : "pointer", port,
-              hid_ep_addr, h->dci, pkt, hid_interval);
     }
 
-    if (nhids == 0) {
+    if (nhids == 0)
         klogi("USB: no HID device found\n");
-        return;
-    }
-
-    /* usb_init_thread continues as the HID drain loop; do not spawn a second
-     * periodic thread. */
 }
 
 /* USB HID usage (keyboard/keypad page 0x07) to ASCII, or 0. */
@@ -2213,11 +2454,11 @@ static bool report_has(const uint8_t * rep, uint8_t code)
 }
 
 /* Boot keyboard report: byte 0 modifiers, bytes 2..7 usage codes. */
-static void hid_keyboard(const uint8_t * rep)
+static void hid_keyboard(hid_t * kd, const uint8_t * rep)
 {
-    static uint8_t prev[8];
-    static bool caps;
-    static bool prev_super;
+    uint8_t *prev = kd->kbd_prev;
+    bool caps = kd->kbd_caps;
+    bool prev_super = kd->kbd_prev_super;
     bool shift = (rep[0] & 0x22) != 0;  /* LShift | RShift */
     bool ctrl = (rep[0] & 0x11) != 0;   /* LCtrl | RCtrl */
     bool super = (rep[0] & 0x88) != 0;  /* LGui | RGui */
@@ -2263,6 +2504,8 @@ static void hid_keyboard(const uint8_t * rep)
     }
 
     memcpy(prev, rep, 8);
+    kd->kbd_caps = caps;
+    kd->kbd_prev_super = prev_super;
 }
 
 /* Boot pointer report: byte 0 buttons, byte 1/2 X/Y deltas. */
@@ -2325,14 +2568,14 @@ static uint32_t xhci_drain(void)
             continue;
         }
 
-        for (int32_t i = 0; i < nhids; i++) {
+        for (int32_t i = 0; i < HID_MAX; i++) {
             hid_t *d = &hids[i];
 
-            if (d->slot != slot || d->dci != dci)
+            if (!d->used || d->slot != slot || d->dci != dci)
                 continue;
             if (cc == CC_SUCCESS) {
                 if (d->protocol == HID_PROTO_KBD)
-                    hid_keyboard(d->buf);
+                    hid_keyboard(d, d->buf);
                 else
                     hid_mouse(d->buf);
             }
@@ -2353,8 +2596,23 @@ static int usb_hid_wait_key;
 
 void usb_hid_tick(void)
 {
-    if (nhids > 0)
+    bool any = false;
+
+    for (int32_t i = 0; i < HID_MAX; i++)
+        if (hids[i].used)
+            any = true;
+    if (any)
         sched_wake_key(&usb_hid_wait_key);
+}
+
+void usb_hotplug_tick(void)
+{
+    sched_wake_key(&usb_hotplug_wait_key);
+}
+
+void usb_ch340_tick(void)
+{
+    sched_wake_key(&ch340_wait_key);
 }
 
 /* One thread drains the event ring for every HID device. */
@@ -2362,33 +2620,32 @@ _Noreturn static void usb_hid_thread(pid_t pid)
 {
     (void) pid;
 
-    for (int32_t i = 0; i < nhids; i++)
-        hid_arm(&hids[i]);
-
+    if (xhci_ready) {
+        for (int32_t i = 0; i < HID_MAX; i++)
+            if (hids[i].used)
+                hid_arm(&hids[i]);
+    }
     for (;;) {
-        xhci_drain();
+        if (xhci_ready)
+            xhci_drain();
         sched_wait_key_begin(&usb_hid_wait_key);
         sched_wait_key_commit_infinite();
     }
 }
 
 /* The bring-up can involve resets and control transfers with timeouts, so run
- * it in its own thread and leave it parked afterwards. */
+ * it in its own thread; it then continues as the HID drain loop. */
 static _Noreturn void usb_init_thread(pid_t pid)
 {
     (void) pid;
     usb_hid_init();
-    if (ch340.present) {
-        process_t *t = sched_new("ch340", ch340_thread, false);
+    process_t *t = sched_new("ch340", ch340_thread, false);
 
-        if (t != NULL)
-            sched_add(t);
-    }
+    if (t != NULL)
+        sched_add(t);
     usb_bringup_done = true;
-    if (nhids > 0)
-        usb_hid_thread(pid);
-    for (;;)
-        sched_sleep(1000);
+    sched_wake_key(&usb_hotplug_wait_key);
+    usb_hid_thread(pid);
 }
 
 /* Wait for the bring-up to finish, then report whether the mass-storage device
@@ -2407,35 +2664,85 @@ bool usb_bringup_wait(uint32_t timeout_ms)
     return usb_bringup_done;
 }
 
-/* Re-enumerate the mass storage when it drops. A stick that loses its link
- * (idle power-down, a wedged USB3 link) clears CCS; nothing re-armed it, so
- * /data stayed dead until reboot. This thread retries the full recover, which
- * power-cycles and resets the port, whenever the device was known but is not
- * ready: at once if the port reports connected, otherwise every few seconds to
- * revive a stuck link. */
-static _Noreturn void usb_msc_watchdog(pid_t pid)
+/* Poll the root ports, detach removed devices and enumerate newly attached
+ * ones. Connection changes are acknowledged through PORTSC. A device that
+ * stays connected but fails enumeration retries after a short backoff. */
+static _Noreturn void usb_hotplug_thread(pid_t pid)
 {
     (void) pid;
-    int idle = 0;
+    int msc_wait = 0;
 
+    while (!usb_bringup_done) {
+        sched_wait_key_begin(&usb_hotplug_wait_key);
+        sched_wait_key_commit_infinite();
+    }
     for (;;) {
-        sched_sleep(1000);
-        if (!usb_bringup_done || msc.port == 0 || msc.ready) {
-            idle = 0;
+        sched_wait_key_begin(&usb_hotplug_wait_key);
+        sched_wait_key_commit_infinite();
+        if (!xhci_ready || mmio == NULL || max_ports == 0) {
+            ehci_hotplug_poll();
             continue;
         }
-        bool conn = msc_port_connected();
+        usb_bus_lock();
+        for (uint8_t port = 1; port <= max_ports; port++) {
+            uint32_t sc = mmio_rd(op_base + OP_PORTSC(port));
+            bool ccs = (sc & PORTSC_CCS) != 0;
+            bool csc = (sc & PORTSC_CSC) != 0;
 
-        idle++;
-        if (!conn && (idle % 5) != 0)
-            continue;           /* absent: reset the port every 5 seconds */
-        msc_lock();
-        if (!msc.ready) {
-            klogi("USB: mass storage %s on port %u, re-enumerating\n",
-                  conn ? "back" : "unresponsive", (uint32_t) msc.port);
-            msc_recover_full();
+            if (!ccs) {
+                if (port_has_device(port))
+                    port_detach(port);
+                port_ignored[port] = false;
+                port_fail_wait[port] = 0;
+                port_ack_change(port, sc);
+                continue;
+            }
+            if (csc) {
+                if (port_has_device(port))
+                    port_detach(port);
+                port_ignored[port] = false;
+                port_fail_wait[port] = 0;
+                port_ack_change(port, sc);
+            }
+            if (port_has_device(port))
+                continue;
+            if (port_ignored[port]) {
+                port_ack_change(port, sc);
+                continue;
+            }
+            if (port_fail_wait[port] > 0) {
+                port_fail_wait[port]--;
+                port_ack_change(port, sc);
+                continue;
+            }
+            int r = usb_enumerate_port(port);
+
+            if (r == USB_ENUM_IGNORED)
+                port_ignored[port] = true;
+            else if (r == USB_ENUM_FAILED)
+                port_fail_wait[port] = 120;
+            else
+                port_fail_wait[port] = 0;
         }
-        msc_unlock();
+        if (msc.port != 0 && !msc.ready) {
+            uint32_t sc = mmio_rd(op_base + OP_PORTSC(msc.port));
+
+            if ((sc & PORTSC_CCS) != 0) {
+                if (msc_wait > 0) {
+                    msc_wait--;
+                } else {
+                    klogi("USB: mass storage retry on port %u\n",
+                          (uint32_t) msc.port);
+                    msc_recover_full();
+                    if (!msc.ready)
+                        msc_wait = 8;
+                }
+            }
+        } else {
+            msc_wait = 0;
+        }
+        usb_bus_unlock();
+        ehci_hotplug_poll();
     }
 }
 
@@ -2446,7 +2753,7 @@ void usb_hid_start(void)
     if (th != NULL)
         sched_add(th);
 
-    process_t *w = sched_new("usbwatch", usb_msc_watchdog, false);
+    process_t *w = sched_new("usbhot", usb_hotplug_thread, false);
 
     if (w != NULL)
         sched_add(w);
