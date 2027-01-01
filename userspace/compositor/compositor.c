@@ -174,6 +174,9 @@ static struct surface *g_focus;
 static struct surface *g_drag;
 static struct surface *g_resize;
 static struct surface *g_hover;         /* surface under the pointer */
+static struct surface *g_ptr_grab;      /* client surface holding a drag */
+static int g_cursor_shape = CURSOR_ARROW;
+static int g_grab_shape = CURSOR_ARROW;
 static int g_dock_hover = -1;   /* dock tile under the pointer, or -1 */
 static int g_apple_hover = -1;  /* Apple dropdown item under the pointer */
 static int g_app_hover = -1;    /* app dropdown item under the pointer */
@@ -365,6 +368,8 @@ static struct seat_client *seat_for(struct wl_client *c, bool create)
 
 static void surface_remove(struct surface *s)
 {
+    if (g_ptr_grab == s)
+        g_ptr_grab = NULL;
     for (int i = 0; i < g_nsurf; i++) {
         if (g_surf[i] == s) {
             for (int j = i; j + 1 < g_nsurf; j++)
@@ -490,6 +495,8 @@ static void window_minimize(struct surface *s)
     s->anim_kind = 1;
     s->anim_start = now_ms();
     s->anim_p = 0.0f;
+    if (g_ptr_grab == s)
+        g_ptr_grab = NULL;
     if (was_focus) {
         g_focus = NULL;
         tty_key_route(false);
@@ -2519,16 +2526,18 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
     }
 
     struct surface *under = surface_at(g_ptr_x, g_ptr_y);
+    struct surface *ptr_target =
+        (g_ptr_grab != NULL && (g_ptr_buttons & 0x1)) ? g_ptr_grab : under;
 
-    pointer_focus_event(under);
-    if (under != NULL) {
-        struct seat_client *sc = seat_for(wl_resource_get_client(under->res),
+    pointer_focus_event(ptr_target);
+    if (ptr_target != NULL) {
+        struct seat_client *sc = seat_for(wl_resource_get_client(ptr_target->res),
                                           false);
 
         if (sc != NULL && sc->pointer != NULL) {
             int32_t lx, ly;
 
-            surface_local_xy(under, &lx, &ly);
+            surface_local_xy(ptr_target, &lx, &ly);
             wl_pointer_send_motion(sc->pointer, now_ms(),
                                    wl_fixed_from_int(lx),
                                    wl_fixed_from_int(ly));
@@ -2654,6 +2663,8 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                 comp_log("compositor: click focus %dx%d at %d,%d\n",
                          s->w, s->h, s->x, s->y);
             }
+            if (handled || g_drag == s)
+                g_ui_press = true;
             if (handled)
                 fflush(stdout);
         }
@@ -2675,14 +2686,22 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
         }
         g_drag = NULL;
     }
-    if (under != NULL && !g_ui_press) {
-        struct seat_client *sc = seat_for(wl_resource_get_client(under->res),
+    struct surface *btn_target = (g_ptr_grab != NULL) ? g_ptr_grab : under;
+
+    if (btn_target != NULL && !g_ui_press) {
+        struct seat_client *sc = seat_for(wl_resource_get_client(btn_target->res),
                                           false);
 
         if (sc != NULL && sc->pointer != NULL) {
-            if (pressed & 0x1)
+            if (pressed & 0x1) {
                 wl_pointer_send_button(sc->pointer, ++g_serial, now_ms(),
                                        0x110, WL_POINTER_BUTTON_STATE_PRESSED);
+                if (g_ptr_grab == NULL) {
+                    update_cursor_shape();
+                    g_grab_shape = g_cursor_shape;
+                    g_ptr_grab = btn_target;
+                }
+            }
             if (released & 0x1)
                 wl_pointer_send_button(sc->pointer, ++g_serial, now_ms(),
                                        0x110, WL_POINTER_BUTTON_STATE_RELEASED);
@@ -2694,8 +2713,13 @@ static void pointer_move(int32_t dx, int32_t dy, uint32_t buttons)
                                        0x111, WL_POINTER_BUTTON_STATE_RELEASED);
         }
     }
-    if (released & 0x1)
+    if (released & 0x1) {
+        if (g_ptr_grab != NULL) {
+            g_ptr_grab = NULL;
+            pointer_focus_event(surface_at(g_ptr_x, g_ptr_y));
+        }
         g_ui_press = false;
+    }
     g_ptr_buttons = buttons;
     update_cursor_shape();
 }
@@ -4978,6 +5002,7 @@ static void session_lock(void)
     g_login_down = false;
     g_login_cursor_on = true;
     g_menu_open = false;
+    g_ptr_grab = NULL;
     gpu_backdrop_set(false);
     g_dirty = true;
     comp_log("compositor: lock\n");
@@ -5718,7 +5743,6 @@ static void put_premul_argb(uint32_t * desk, int rw, int X, int Y, uint32_t v)
 }
 
 /* Software cursor for the framebuffer path, matching the GPU cursor states. */
-static int g_cursor_shape = CURSOR_ARROW;
 static bool g_mouse_ready;
 
 static void draw_cursor(uint32_t * desk, int rw)
@@ -5753,7 +5777,9 @@ static void update_cursor_shape(void)
     bool over_dock = dock_hit(g_ptr_x, g_ptr_y) >= 0;
     bool over_bar = g_ptr_y < MENUBAR_H;
 
-    if (!g_logged_in) {
+    if (g_ptr_grab != NULL) {
+        shape = g_grab_shape;
+    } else if (!g_logged_in) {
         shape = login_button_hit(g_ptr_x, g_ptr_y) ? CURSOR_HAND
             : CURSOR_ARROW;
     } else if (g_resize != NULL) {
@@ -5770,7 +5796,7 @@ static void update_cursor_shape(void)
                && g_ptr_x >= s->x + dest_w(s) - 12
                && g_ptr_x < s->x + dest_w(s)
                && g_ptr_y >= s->y && g_ptr_y < s->y + dest_h(s)) {
-        shape = CURSOR_RESIZE;
+        shape = CURSOR_VRESIZE;
     } else if (s != NULL && s->xdg_toplevel != NULL && !s->minimized
                && g_ptr_x >= s->x && g_ptr_x < s->x + dest_w(s)
                && g_ptr_y >= s->y && g_ptr_y < s->y + dest_h(s)

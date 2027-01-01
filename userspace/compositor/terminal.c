@@ -382,6 +382,8 @@ static int on_sb_popline(int cols_a, VTermScreenCell *cells, void *user)
     line->cells = NULL;
     line->cols = 0;
     sb_count--;
+    if (view_offset > 0)
+        view_offset--;
     if (view_offset > sb_count)
         view_offset = sb_count;
     return 1;
@@ -658,6 +660,8 @@ static void po_button(void *d, struct wl_pointer *p, uint32_t serial,
     if (button != 0x110u)
         return;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        if (ptr_x < 0 || ptr_x >= term_w || ptr_y < 0 || ptr_y >= term_h)
+            return;
         if (sb_count <= 0 || ptr_x < term_w - SBAR_W - 2)
             return;
         int th = sb_thumb_height();
@@ -912,6 +916,11 @@ static void apply_resize(int w, int h)
         w = 120;
     if (h < 80)
         h = 80;
+    if (w == term_w && h == term_h && px != NULL) {
+        dirty = 1;
+        return;
+    }
+    sb_dragging = false;
     term_w = w;
     term_h = h;
     term_cols = (term_w - PAD_X * 2 - SBAR_W) / FONT_W;
@@ -1145,30 +1154,32 @@ int main(void)
         tty_drain();
         if (dirty && !buf_busy)
             commit_frame();
-        if (!buf_busy)
-            wl_display_flush(dpy);
-        struct pollfd p = {.fd = wl_display_get_fd(dpy), .events = POLLIN };
+        if (wl_display_dispatch_pending(dpy) < 0)
+            break;
+        short events = POLLIN;
+        int fres = wl_display_flush(dpy);
 
-        if (poll(&p, 1, 0) > 0) {
+        if (fres < 0) {
+            if (errno == EAGAIN)
+                events |= POLLOUT;
+            else if (errno != EINTR)
+                break;
+        }
+        struct pollfd p = {.fd = wl_display_get_fd(dpy), .events = events };
+        int timeout = (dirty || buf_busy) ? 2 : 8;
+        int pr = poll(&p, 1, timeout);
+
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (pr > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
             if (wl_display_dispatch(dpy) < 0) {
                 if (errno == EINTR)
                     continue;
                 break;
             }
-        } else if (wl_display_dispatch_pending(dpy) < 0) {
-            break;
-        }
-        if (dirty || buf_busy) {
-            if (poll(&p, 1, 2) > 0 && wl_display_dispatch(dpy) < 0)
-                break;
-        } else if (tty_out >= 0) {
-            sys_ipc_msg_t m;
-
-            if (sys_ipc_recv_timeout(tty_out, &m, 16) == 0)
-                tty_handle_msg(&m);
-        } else if (poll(&p, 1, 16) > 0
-                   && wl_display_dispatch(dpy) < 0) {
-            break;
         }
     }
     tty_send(TTY_SETMODE, 1, 1);
