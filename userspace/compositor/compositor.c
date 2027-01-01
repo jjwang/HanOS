@@ -50,6 +50,8 @@
 
 /* Global menu bar height. */
 #define MENUBAR_H 24
+#define ABOUT_W 420
+#define ABOUT_H 360
 #define LOGIN_CARD_W 400
 #define LOGIN_CARD_H 280
 #define MENU_N 4
@@ -5430,7 +5432,7 @@ static void draw_about(uint32_t * desk, int rw)
 {
     if (!g_about_open)
         return;
-    int w = 420, h = 360;
+    int w = ABOUT_W, h = ABOUT_H;
     int x0 = (g_desk_w - w) / 2, y0 = (g_desk_h - h) / 2;
     int cx = g_desk_w / 2;
     uint32_t ink = 0xFF1D1D1F;
@@ -5888,10 +5890,10 @@ static void pack_damage(void)
                     g->y + g->h + 12);
         }
         if (g_about_open || g_prev_about) {
-            int ax = (g_desk_w - 340) / 2 - 8;
-            int ay = (g_desk_h - 180) / 2 - 8;
+            int ax = (g_desk_w - ABOUT_W) / 2 - 20;
+            int ay = (g_desk_h - ABOUT_H) / 2 - 16;
 
-            cur_add(ax, ay, ax + 356, ay + 196);
+            cur_add(ax, ay, ax + ABOUT_W + 40, ay + ABOUT_H + 44);
         }
     }
     if (g_mouse_ready && (!g_win_active || g_hw_rain)) {

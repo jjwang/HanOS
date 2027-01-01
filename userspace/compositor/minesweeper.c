@@ -957,6 +957,72 @@ static void draw_text_scaled(int x, int y, const char *s, uint32_t fg,
     }
 }
 
+static int digit_cell(int scale)
+{
+    int px = 13 * scale;
+    int w = 0;
+
+    for (int d = 0; d < 10; d++) {
+        struct mglyph *e = glyph_get((uint32_t) ('0' + d), px);
+        int adv = (e != NULL && e->adv > 0) ? e->adv : 8 * scale;
+
+        if (adv > w)
+            w = adv;
+    }
+    return w > 0 ? w : 8 * scale;
+}
+
+static int text_width_tabular(const char *s, int scale)
+{
+    int w = 0;
+    int px = 13 * scale;
+    int cell = digit_cell(scale);
+
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        struct mglyph *e = glyph_get(cp, px);
+
+        if (cp >= '0' && cp <= '9')
+            w += cell;
+        else
+            w += (e != NULL && e->adv > 0) ? e->adv : 8 * scale;
+    }
+    return w;
+}
+
+static void draw_text_tabular_scaled(int x, int y, const char *s,
+                                     uint32_t fg, int scale)
+{
+    int px = 13 * scale;
+    int cell = digit_cell(scale);
+    int pen = x;
+
+    while (*s) {
+        uint32_t cp = utf8_next(&s);
+        struct mglyph *e = glyph_get(cp, px);
+        int digit = cp >= '0' && cp <= '9';
+        int adv = digit ? cell
+            : ((e != NULL && e->adv > 0) ? e->adv : 8 * scale);
+
+        if (e == NULL) {
+            pen += adv;
+            continue;
+        }
+        if (e->bm != NULL) {
+            int gx = pen + e->left + (digit ? (cell - e->adv) / 2 : 0);
+            int gy = y + (14 * scale - 3 * scale) - e->top;
+
+            for (int ty = 0; ty < e->h; ty++)
+                for (int tx = 0; tx < e->w; tx++) {
+                    uint32_t cov = e->bm[ty * e->pitch + tx];
+
+                    put_px_blend(gx + tx, gy + ty, fg, cov);
+                }
+        }
+        pen += adv;
+    }
+}
+
 static void draw_text(int x, int y, const char *s, uint32_t fg)
 {
     draw_text_scaled(x, y, s, fg, 1);
@@ -1155,9 +1221,15 @@ static void paint(void)
     } else if (over) {
         draw_text_centered(0, win_w, hy, tr("Lost", "失败"), 0xFFE5484D, hs);
     } else {
-        snprintf(buf, sizeof(buf), g_zh ? "时间 %ld.%lds" : "Time %ld.%lds", elapsed_ms / 1000,
+        snprintf(buf, sizeof(buf), "%02ld.%ld", elapsed_ms / 1000,
                  (elapsed_ms % 1000) / 100);
-        draw_text_centered(0, win_w, hy, buf, 0xFFB8C0CC, hs);
+        char line[64];
+
+        snprintf(line, sizeof(line), "%s%s%s", tr("Time ", "时间 "), buf,
+                 tr(" sec", "秒"));
+        int tw = text_width_tabular(line, hs);
+
+        draw_text_tabular_scaled((win_w - tw) / 2, hy, line, 0xFFB8C0CC, hs);
     }
     int bx, by, bw, bh;
 
@@ -1310,10 +1382,10 @@ static void draw_result_dialog(void)
     char info[64];
 
     if (won) {
-        snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03lds" : "Score %ld  Time %ld.%03lds",
+        snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03ld秒" : "Score %ld  Time %ld.%03ld sec",
                  last_score, last_time_ms / 1000, last_time_ms % 1000);
     } else {
-        snprintf(info, sizeof(info), g_zh ? "时间 %ld.%03lds" : "Time %ld.%03lds", elapsed_ms / 1000,
+        snprintf(info, sizeof(info), g_zh ? "时间 %ld.%03ld秒" : "Time %ld.%03ld sec", elapsed_ms / 1000,
                  elapsed_ms % 1000);
     }
     draw_text_centered(dx, dw, dy + 48, info, 0xFFB8C0CC, 1);
@@ -1333,7 +1405,7 @@ static void draw_name_dialog(void)
                        0xFF6FCF7F, 1);
     char info[64];
 
-    snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03lds" : "Score %ld  Time %ld.%03lds", last_score,
+    snprintf(info, sizeof(info), g_zh ? "得分 %ld  时间 %ld.%03ld秒" : "Score %ld  Time %ld.%03ld sec", last_score,
              last_time_ms / 1000, last_time_ms % 1000);
     draw_text_centered(dx, dw, dy + 42, info, 0xFFB8C0CC, 1);
     int ix = dx + 20, iy = dy + 66, iw = dw - 40, ih = 28;
